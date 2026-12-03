@@ -660,6 +660,13 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      */
     func serve(nodeId: String, service: String) async throws  -> ServiceEndpoint
     
+    /**
+     * Like `serve`, on a chosen loopback port (0 picks a free one). Apps
+     * that store absolute URLs keep one port per service across launches;
+     * a port already in use is an error rather than a different port.
+     */
+    func serveOn(nodeId: String, service: String, port: UInt16) async throws  -> ServiceEndpoint
+    
     func serverInfo() async throws  -> ConnectServerInfo
     
     func sessionToken()  -> String?
@@ -961,6 +968,27 @@ open func serve(nodeId: String, service: String)async throws  -> ServiceEndpoint
             rustFutureFunc: {
                 uniffi_palveni_connect_ffi_fn_method_connectclient_serve(
                         self.uniffiCloneHandle(),FfiConverterString.lower(nodeId),FfiConverterString.lower(service)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_u64,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_u64,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_u64,
+            liftFunc: FfiConverterTypeServiceEndpoint_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Like `serve`, on a chosen loopback port (0 picks a free one). Apps
+     * that store absolute URLs keep one port per service across launches;
+     * a port already in use is an error rather than a different port.
+     */
+open func serveOn(nodeId: String, service: String, port: UInt16)async throws  -> ServiceEndpoint  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_serve_on(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(nodeId),FfiConverterString.lower(service),FfiConverterUInt16.lower(port)
                 )
             },
             pollFunc: ffi_palveni_connect_ffi_rust_future_poll_u64,
@@ -2661,6 +2689,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_serve() != 30298) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_serve_on() != 10074) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_server_info() != 21722) {

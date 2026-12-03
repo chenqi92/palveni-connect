@@ -509,12 +509,24 @@ impl ConnectClient {
         node_id: String,
         service: String,
     ) -> Result<Arc<ServiceEndpoint>, ConnectError> {
+        self.serve_on(node_id, service, 0).await
+    }
+
+    /// Like `serve`, on a chosen loopback port (0 picks a free one). Apps
+    /// that store absolute URLs keep one port per service across launches;
+    /// a port already in use is an error rather than a different port.
+    pub async fn serve_on(
+        &self,
+        node_id: String,
+        service: String,
+        port: u16,
+    ) -> Result<Arc<ServiceEndpoint>, ConnectError> {
         let connector = self.connector().await?;
         let endpoint = connector
             .serve(
                 &node_id,
                 &service,
-                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
             )
             .await?;
         Ok(Arc::new(ServiceEndpoint { inner: endpoint }))
