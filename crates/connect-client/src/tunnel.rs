@@ -47,6 +47,8 @@ pub struct Connector {
     api: ControlApi,
     device_id: String,
     certificates: Arc<RwLock<Vec<String>>>,
+    /// One shared tunnel per node, for [`Connector::tunnel`].
+    shared: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Tunnel>>>,
 }
 
 impl Connector {
@@ -84,7 +86,41 @@ impl Connector {
             api,
             device_id: device_id.to_owned(),
             certificates: Arc::new(RwLock::new(Vec::new())),
+            shared: Arc::default(),
         })
+    }
+
+    /// The live shared tunnel to a node, opening one (with every service the
+    /// account may use) when there is none or the last one closed. Several
+    /// services of one node share it, so a device holds one tunnel per node.
+    pub async fn tunnel(&self, node_id: &str) -> Result<Tunnel, ClientError> {
+        let mut shared = self.shared.lock().await;
+        if let Some(tunnel) = shared.get(node_id)
+            && !tunnel.is_closed()
+        {
+            return Ok(tunnel.clone());
+        }
+        let tunnel = self.open(node_id, None).await?;
+        shared.insert(node_id.to_owned(), tunnel.clone());
+        Ok(tunnel)
+    }
+
+    /// Forgets a node's shared tunnel (after it failed), closing it.
+    pub async fn drop_tunnel(&self, node_id: &str) {
+        if let Some(tunnel) = self.shared.lock().await.remove(node_id) {
+            tunnel.close();
+        }
+    }
+
+    /// A loopback port for one service of a node that keeps working across
+    /// tunnel losses; see [`ServiceEndpoint`].
+    pub async fn serve(
+        &self,
+        node_id: &str,
+        service: &str,
+        bind: SocketAddr,
+    ) -> Result<ServiceEndpoint, ClientError> {
+        ServiceEndpoint::start(self.clone(), node_id, service, bind).await
     }
 
     /// Device certificates from node owners (for locked nodes), presented
@@ -194,6 +230,9 @@ impl Connector {
     }
 
     pub async fn close(&self) {
+        for (_, tunnel) in self.shared.lock().await.drain() {
+            tunnel.close();
+        }
         self.endpoint.close().await;
     }
 }
@@ -458,5 +497,167 @@ async fn renew(
             }
             Ok(_) | Err(_) => return,
         }
+    }
+}
+
+/// A loopback port for one service of a node, for apps.
+///
+/// The port stays the same for the endpoint's lifetime, so the app can keep
+/// using `http://127.0.0.1:<port>` as the source's address. Every accepted
+/// connection goes through the node's current shared tunnel; when that tunnel
+/// has closed (the app was suspended, the network changed, the grant could not
+/// be renewed) the next connection opens a new one. Nothing is opened until
+/// the first connection arrives, unless [`ServiceEndpoint::warm_up`] is called.
+#[derive(Clone)]
+pub struct ServiceEndpoint {
+    local_addr: SocketAddr,
+    state: Arc<EndpointState>,
+    _task: Arc<AbortOnDrop>,
+}
+
+struct EndpointState {
+    connector: Connector,
+    node_id: String,
+    service: String,
+    last_error: std::sync::Mutex<Option<String>>,
+    stop: CancellationToken,
+}
+
+impl EndpointState {
+    fn remember(&self, error: &ClientError) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+    }
+
+    /// Opens a stream, retrying once on a fresh tunnel if the shared one died.
+    async fn open_stream(&self) -> Result<(SendStream, RecvStream), ClientError> {
+        let tunnel = self.connector.tunnel(&self.node_id).await?;
+        match tunnel.open_stream(&self.service).await {
+            Ok(stream) => Ok(stream),
+            Err(ClientError::Closed(_) | ClientError::Timeout(_)) => {
+                self.connector.drop_tunnel(&self.node_id).await;
+                let tunnel = self.connector.tunnel(&self.node_id).await?;
+                tunnel.open_stream(&self.service).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceEndpoint")
+            .field("local_addr", &self.local_addr)
+            .field("node_id", &self.state.node_id)
+            .field("service", &self.state.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceEndpoint {
+    async fn start(
+        connector: Connector,
+        node_id: &str,
+        service: &str,
+        bind: SocketAddr,
+    ) -> Result<Self, ClientError> {
+        let listener = TcpListener::bind(bind)
+            .await
+            .map_err(ClientError::transport)?;
+        let local_addr = listener.local_addr().map_err(ClientError::transport)?;
+        let state = Arc::new(EndpointState {
+            connector,
+            node_id: node_id.to_owned(),
+            service: service.to_owned(),
+            last_error: std::sync::Mutex::new(None),
+            stop: CancellationToken::new(),
+        });
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = task_state.stop.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut tcp, _)) = accepted else {
+                    continue;
+                };
+                let _ = tcp.set_nodelay(true);
+                let state = task_state.clone();
+                tokio::spawn(async move {
+                    match state.open_stream().await {
+                        Ok((send, recv)) => {
+                            let mut quic = tokio::io::join(recv, send);
+                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut quic).await;
+                        }
+                        Err(error) => {
+                            warn!(node = %state.node_id, service = %state.service, %error, "cannot reach the service");
+                            state.remember(&error);
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            local_addr,
+            state,
+            _task: Arc::new(AbortOnDrop(task)),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.state.node_id
+    }
+
+    pub fn service(&self) -> &str {
+        &self.state.service
+    }
+
+    /// Opens (or reuses) the tunnel now and checks the service answers,
+    /// instead of waiting for the first connection.
+    pub async fn warm_up(&self) -> Result<(), ClientError> {
+        let result = self.state.open_stream().await.map(drop);
+        if let Err(error) = &result {
+            self.state.remember(error);
+        }
+        result
+    }
+
+    /// The current tunnel's path, if a tunnel is open.
+    pub async fn path(&self) -> Option<PathInfo> {
+        let shared = self.state.connector.shared.lock().await;
+        shared
+            .get(&self.state.node_id)
+            .filter(|tunnel| !tunnel.is_closed())
+            .map(Tunnel::path)
+    }
+
+    /// Whether the open tunnel may carry data over a relay.
+    pub async fn relay_allowed(&self) -> Option<bool> {
+        let shared = self.state.connector.shared.lock().await;
+        shared
+            .get(&self.state.node_id)
+            .filter(|tunnel| !tunnel.is_closed())
+            .map(Tunnel::relay_allowed)
+    }
+
+    /// The last error a connection through this endpoint ran into.
+    pub fn last_error(&self) -> Option<String> {
+        self.state
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stops listening; connections in flight finish.
+    pub fn stop(&self) {
+        self.state.stop.cancel();
     }
 }

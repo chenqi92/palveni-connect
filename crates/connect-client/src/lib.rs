@@ -13,4 +13,6 @@ pub mod tunnel;
 
 pub use control::ControlApi;
 pub use error::ClientError;
-pub use tunnel::{Connector, ConnectorOptions, Forward, PathInfo, PathKind, Tunnel};
+pub use tunnel::{
+    Connector, ConnectorOptions, Forward, PathInfo, PathKind, ServiceEndpoint, Tunnel,
+};

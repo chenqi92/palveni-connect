@@ -497,3 +497,51 @@ async fn password_guessing_is_rate_limited() {
         Err(ClientError::Api { status: 429, .. })
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_endpoints_survive_tunnel_loss_and_share_one_tunnel() {
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    let services = vec![echo_service().await, bulk_service(4096).await];
+    let home = home_node(&world, &alice, services).await;
+    let phone = device(&alice, ConnectorOptions::default()).await;
+
+    // Two services of one node, each on its own stable loopback port.
+    let echo = phone
+        .connector
+        .serve(&home.id, "echo", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let bulk = phone
+        .connector
+        .serve(&home.id, "bulk", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(echo_via(echo.local_addr(), b"first").await, b"first");
+    let mut socket = tokio::net::TcpStream::connect(bulk.local_addr())
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    within(
+        "bulk",
+        tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut received),
+    )
+    .await
+    .unwrap();
+    assert_eq!(received.len(), 4096);
+    // Both went through one tunnel.
+    home.wait_for("one tunnel", |status| status.tunnels == 1)
+        .await;
+    assert!(echo.path().await.is_some());
+
+    // The tunnel is lost (as when an app is suspended); the port stays the
+    // same and the next connection opens a new tunnel by itself.
+    let port = echo.local_addr();
+    phone.connector.drop_tunnel(&home.id).await;
+    home.wait_for("tunnel gone", |status| status.tunnels == 0)
+        .await;
+    assert_eq!(echo.local_addr(), port);
+    assert_eq!(echo_via(port, b"again").await, b"again");
+    assert!(echo.last_error().is_none());
+    home.node.shutdown().await;
+}
