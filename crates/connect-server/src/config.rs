@@ -18,21 +18,36 @@
 //! quic_bind = "0.0.0.0:7842"
 //! public_url = "https://signal.example.com:3341"
 //!
-//! [relay.data]                      # full bandwidth; still off until an admin switches it on
+//! [relay.data]                      # still off until an admin switches it on
 //! http_bind = "0.0.0.0:3350"
 //! https_bind = "0.0.0.0:3351"
 //! public_url = "https://relay.example.com:3351"
+//! bytes_per_second = 6250000        # per connection; the default (50 Mbit/s)
+//!
+//! [internal]                        # optional; the operator's own systems only
+//! bind = "10.0.0.57:7271"
+//! allow = ["10.0.0.0/24"]
 //! ```
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use palveni_connect_proto::api::RelayTier;
 use serde::Deserialize;
+
+use crate::cidr::{Cidr, is_private_address};
 
 /// Default per-client rate of the signal relay: enough for handshakes and
 /// hole punching, far too little to stream media.
 pub const DEFAULT_SIGNAL_BYTES_PER_SECOND: u32 = 8 * 1024;
 pub const DEFAULT_SIGNAL_BURST_BYTES: u32 = 128 * 1024;
+/// Default per-client rate of the data relay: 50 Mbit/s, plenty for
+/// high-bitrate media, while a few heavy users cannot take a relay's whole
+/// uplink. Short transfers may run faster for up to four seconds' worth.
+pub const DEFAULT_DATA_BYTES_PER_SECOND: u32 = 50_000_000 / 8;
+pub const DEFAULT_DATA_BURST_BYTES: u32 = 4 * DEFAULT_DATA_BYTES_PER_SECOND;
+/// Configured rates below this are refused as mistakes.
+pub const MIN_BYTES_PER_SECOND: u32 = 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +61,60 @@ pub struct Config {
     /// Other services whose sign-in tickets this server accepts.
     #[serde(default, rename = "identity_provider")]
     pub identity_providers: Vec<IdentityProvider>,
+    /// The internal API for the operator's own systems (see
+    /// [`InternalConfig`]). Without this section it is not served at all.
+    #[serde(default)]
+    pub internal: Option<InternalConfig>,
+}
+
+/// The internal API (`/internal/v1/*`): the operator's own website, on the
+/// same private network, looks up and changes the accounts of its users and
+/// reads the relay figures. It listens on its own address, separate from the
+/// public API, and admits only peers in `allow`.
+///
+/// ```toml
+/// [internal]
+/// bind = "10.0.0.57:7271"     # an address on the private network
+/// allow = ["10.0.0.0/24"]     # peers allowed to connect at all
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalConfig {
+    /// An address on the private network, or all addresses (`0.0.0.0`)
+    /// inside a container whose port is published on such an address only.
+    pub bind: SocketAddr,
+    /// Address ranges allowed to connect, matched against the TCP peer
+    /// address (never a forwarding header). Connections from anywhere else
+    /// are closed before a byte is read. Private ranges only.
+    pub allow: Vec<Cidr>,
+}
+
+impl InternalConfig {
+    /// Whether a peer may connect.
+    pub fn allows(&self, peer: std::net::IpAddr) -> bool {
+        self.allow.iter().any(|range| range.contains(peer))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.allow.is_empty() {
+            anyhow::bail!("internal.allow must list the address ranges allowed to connect");
+        }
+        if let Some(range) = self.allow.iter().find(|range| !range.is_private()) {
+            anyhow::bail!(
+                "internal.allow: {range} is not a private range; the internal API is for the \
+                 private network only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, \
+                 100.64.0.0/10, fc00::/7, loopback or link-local)"
+            );
+        }
+        let ip = self.bind.ip();
+        if !(ip.is_unspecified() || is_private_address(ip)) {
+            anyhow::bail!(
+                "internal.bind: {ip} is not an address on a private network; bind the internal \
+                 API to the private network only"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A service whose users may sign in here with a ticket it signed.
@@ -76,7 +145,9 @@ pub struct IdentityProvider {
     /// Take each account's data-relay mode from its latest ticket: a relay
     /// grant sets it to `on`, a ticket without one to `inherit`, so the
     /// account's channel decides. Accounts an administrator set to `off`
-    /// stay off.
+    /// stay off. Off (the default), tickets never change the mode: it is
+    /// set by administrators or the internal API only, so a leaked ticket
+    /// key can at most sign people in, never grant the data relay.
     #[serde(default)]
     pub relay_from_ticket: bool,
     /// The registration channel (by name) that accounts created through
@@ -169,10 +240,93 @@ pub struct RelayListener {
     /// URL endpoints dial. Defaults to `http://<bound address>`, which only
     /// makes sense for local testing.
     pub public_url: Option<String>,
-    /// Per-client receive rate; `0` means unlimited. Signal relays default to
-    /// [`DEFAULT_SIGNAL_BYTES_PER_SECOND`], data relays to unlimited.
-    pub bytes_per_second: Option<u32>,
+    /// Bytes per second each connection may send through the relay (a
+    /// relay keeps one connection per endpoint). Absent or `0` means the
+    /// default: [`DEFAULT_SIGNAL_BYTES_PER_SECOND`] for the signal relay,
+    /// [`DEFAULT_DATA_BYTES_PER_SECOND`] for the data relay. The data relay
+    /// also takes `"unlimited"`.
+    pub bytes_per_second: Option<RelayRate>,
+    /// How far a connection may run ahead of the rate after a pause. Absent
+    /// or `0` means the default: the tier's default with the default rate,
+    /// otherwise four seconds' worth. Never less than one second's worth.
     pub burst_bytes: Option<u32>,
+}
+
+/// A per-connection rate: bytes per second, or `"unlimited"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRate {
+    BytesPerSecond(u32),
+    Unlimited,
+}
+
+impl<'de> Deserialize<'de> for RelayRate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = RelayRate;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number of bytes per second or \"unlimited\"")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<RelayRate, E> {
+                u32::try_from(value)
+                    .map(RelayRate::BytesPerSecond)
+                    .map_err(|_| E::custom("bytes_per_second is too large (at most 4294967295)"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<RelayRate, E> {
+                let value = u64::try_from(value)
+                    .map_err(|_| E::custom("bytes_per_second cannot be negative"))?;
+                self.visit_u64(value)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<RelayRate, E> {
+                if value.trim().eq_ignore_ascii_case("unlimited") {
+                    Ok(RelayRate::Unlimited)
+                } else {
+                    Err(E::custom(
+                        "bytes_per_second is a number of bytes per second or \"unlimited\"",
+                    ))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The limit a relay applies to each connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    pub bytes_per_second: u32,
+    pub burst_bytes: u32,
+}
+
+impl RelayListener {
+    /// The per-connection limit this listener applies as a relay of `tier`;
+    /// `None` means unlimited.
+    pub fn rate_limit(&self, tier: RelayTier) -> Option<RateLimit> {
+        let (default_rate, default_burst) = match tier {
+            RelayTier::Signal => (DEFAULT_SIGNAL_BYTES_PER_SECOND, DEFAULT_SIGNAL_BURST_BYTES),
+            RelayTier::Data => (DEFAULT_DATA_BYTES_PER_SECOND, DEFAULT_DATA_BURST_BYTES),
+        };
+        let rate = match self.bytes_per_second {
+            Some(RelayRate::Unlimited) => return None,
+            Some(RelayRate::BytesPerSecond(rate)) if rate > 0 => rate,
+            _ => default_rate,
+        };
+        let burst = match self.burst_bytes {
+            Some(burst) if burst > 0 => burst,
+            _ if rate == default_rate => default_burst,
+            _ => rate.saturating_mul(4),
+        };
+        Some(RateLimit {
+            bytes_per_second: rate,
+            burst_bytes: burst.max(rate),
+        })
+    }
 }
 
 /// Configuration of an edge relay (`palveni-connect edge`).
@@ -190,6 +344,12 @@ pub struct RelayListener {
 /// https_bind = "0.0.0.0:443"
 /// quic_bind = "0.0.0.0:7842"
 /// public_url = "https://east1.relay.example.com"
+///
+/// [relay.data]
+/// http_bind = "0.0.0.0:3350"
+/// https_bind = "0.0.0.0:3351"
+/// public_url = "https://east1.relay.example.com:3351"
+/// bytes_per_second = 6250000      # per connection; the default (50 Mbit/s)
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -265,6 +425,19 @@ fn validate_relays(relays: &RelaysConfig) -> anyhow::Result<()> {
         {
             anyhow::bail!("relay.{name}.public_url must be an http(s) URL");
         }
+        match listener.bytes_per_second {
+            Some(RelayRate::Unlimited) if name == "signal" => anyhow::bail!(
+                "relay.signal.bytes_per_second cannot be unlimited: every registered endpoint \
+                 may use the signal relay, which is why it is slow"
+            ),
+            Some(RelayRate::BytesPerSecond(rate)) if rate > 0 && rate < MIN_BYTES_PER_SECOND => {
+                anyhow::bail!(
+                    "relay.{name}.bytes_per_second must be at least {MIN_BYTES_PER_SECOND} (or 0 \
+                     for the default)"
+                )
+            }
+            _ => {}
+        }
         // Endpoints dial the advertised URL; an unspecified address is not one.
         let binds = [Some(listener.http_bind), listener.https_bind];
         if listener.public_url.is_none()
@@ -326,6 +499,12 @@ impl Config {
         if let Some(header) = &self.api.client_ip_header {
             axum::http::HeaderName::try_from(header.as_str())
                 .map_err(|_| anyhow::anyhow!("api.client_ip_header is not a header name"))?;
+        }
+        if let Some(internal) = &self.internal {
+            internal.validate()?;
+            if internal.bind == self.api.bind && internal.bind.port() != 0 {
+                anyhow::bail!("internal.bind must differ from api.bind");
+            }
         }
         validate_relays(&self.relay)
     }
@@ -400,5 +579,177 @@ mod tests {
             let config: Config = toml::from_str(&with(bad)).unwrap();
             assert!(config.validate().is_err(), "{bad}");
         }
+        // Tickets leave the relay mode alone unless asked to.
+        let config: Config = toml::from_str(&with("primuse")).unwrap();
+        assert!(!config.identity_providers[0].relay_from_ticket);
+    }
+
+    /// `deploy/*.toml` with the optional lines this change documents
+    /// switched on.
+    fn uncommented(text: &str, prefixes: &[&str]) -> String {
+        text.lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest) if prefixes.iter().any(|prefix| rest.starts_with(prefix)) => rest,
+                _ => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_deploy_examples_are_valid() {
+        let connect = include_str!("../../../deploy/connect.toml");
+        let edge = include_str!("../../../deploy/edge.toml");
+        let as_is: Config = toml::from_str(connect).unwrap();
+        as_is.validate().unwrap();
+        assert!(as_is.internal.is_none());
+        let options = [
+            "bytes_per_second",
+            "burst_bytes",
+            "[internal]",
+            "bind =",
+            "allow =",
+        ];
+        let switched_on: Config = toml::from_str(&uncommented(connect, &options)).unwrap();
+        switched_on.validate().unwrap();
+        let internal = switched_on.internal.unwrap();
+        assert!(internal.allows("10.0.0.12".parse().unwrap()));
+        assert!(!internal.allows("192.0.2.1".parse().unwrap()));
+        let data = switched_on.relay.data.unwrap();
+        assert_eq!(
+            data.rate_limit(RelayTier::Data),
+            Some(RateLimit {
+                bytes_per_second: DEFAULT_DATA_BYTES_PER_SECOND,
+                burst_bytes: DEFAULT_DATA_BURST_BYTES
+            })
+        );
+        for text in [edge.to_owned(), uncommented(edge, &options)] {
+            let config: EdgeConfig = toml::from_str(&text).unwrap();
+            config.validate().unwrap();
+        }
+    }
+
+    fn internal(section: &str) -> anyhow::Result<Config> {
+        let config: Config = toml::from_str(&format!("data_dir = \"/x\"\n{section}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn the_internal_api_needs_its_section_and_private_ranges() {
+        assert!(internal("").unwrap().internal.is_none());
+        let config = internal(
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = [\"10.0.0.0/24\", \"fd00::/8\"]",
+        )
+        .unwrap();
+        let section = config.internal.unwrap();
+        assert!(section.allows("10.0.0.8".parse().unwrap()));
+        assert!(section.allows("::ffff:10.0.0.8".parse().unwrap()));
+        assert!(!section.allows("10.0.1.8".parse().unwrap()));
+        assert!(!section.allows("203.0.113.8".parse().unwrap()));
+        // Inside a container: all addresses, published on a private one.
+        internal("[internal]\nbind = \"0.0.0.0:7271\"\nallow = [\"10.0.0.12\"]").unwrap();
+        for bad in [
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = []",
+            "[internal]\nbind = \"10.0.0.57:7271\"",
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = [\"0.0.0.0/0\"]",
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = [\"203.0.113.0/24\"]",
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = [\"not a range\"]",
+            "[internal]\nbind = \"203.0.113.5:7271\"\nallow = [\"10.0.0.0/24\"]",
+            "[internal]\nbind = \"127.0.0.1:7270\"\nallow = [\"127.0.0.1\"]",
+            "[internal]\nbind = \"10.0.0.57:7271\"\nallow = [\"10.0.0.0/24\"]\ncors = true",
+        ] {
+            assert!(internal(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn relay(lines: &str) -> anyhow::Result<RelayListener> {
+        let config: Config = toml::from_str(&format!(
+            "data_dir = \"/x\"\n[relay.data]\nhttp_bind = \"127.0.0.1:3350\"\n{lines}\n\
+             [relay.signal]\nhttp_bind = \"127.0.0.1:3340\"\n{lines}"
+        ))?;
+        config.validate()?;
+        config
+            .relay
+            .data
+            .ok_or_else(|| anyhow::anyhow!("no data relay"))
+    }
+
+    #[test]
+    fn relays_limit_each_connection_by_default() {
+        let limit = |bytes_per_second, burst_bytes| RateLimit {
+            bytes_per_second,
+            burst_bytes,
+        };
+        // Absent or 0: the tier's default, 50 Mbit/s for the data relay and
+        // 8 KiB/s (unchanged) for the signal relay.
+        for lines in [
+            "",
+            "bytes_per_second = 0",
+            "bytes_per_second = 0\nburst_bytes = 0",
+        ] {
+            let listener = relay(lines).unwrap();
+            assert_eq!(
+                listener.rate_limit(RelayTier::Data),
+                Some(limit(6_250_000, 25_000_000)),
+                "{lines}"
+            );
+            assert_eq!(
+                listener.rate_limit(RelayTier::Signal),
+                Some(limit(8 * 1024, 128 * 1024)),
+                "{lines}"
+            );
+        }
+        let custom = relay("bytes_per_second = 1250000").unwrap();
+        assert_eq!(
+            custom.rate_limit(RelayTier::Data),
+            Some(limit(1_250_000, 5_000_000))
+        );
+        let with_burst = relay("bytes_per_second = 1250000\nburst_bytes = 100").unwrap();
+        assert_eq!(
+            with_burst.rate_limit(RelayTier::Data),
+            Some(limit(1_250_000, 1_250_000)),
+            "a burst is at least one second's worth"
+        );
+        let burst_only = relay("burst_bytes = 50000000").unwrap();
+        assert_eq!(
+            burst_only.rate_limit(RelayTier::Data),
+            Some(limit(6_250_000, 50_000_000))
+        );
+
+        // "unlimited" only for the data relay.
+        let data_only = |lines: &str| -> anyhow::Result<Config> {
+            let config: Config = toml::from_str(&format!(
+                "data_dir = \"/x\"\n[relay.data]\nhttp_bind = \"127.0.0.1:3350\"\n{lines}"
+            ))?;
+            config.validate()?;
+            Ok(config)
+        };
+        let unlimited = data_only("bytes_per_second = \"unlimited\"").unwrap();
+        assert_eq!(
+            unlimited.relay.data.unwrap().rate_limit(RelayTier::Data),
+            None
+        );
+        assert!(relay("bytes_per_second = \"unlimited\"").is_err());
+        for bad in [
+            "bytes_per_second = 100",
+            "bytes_per_second = -1",
+            "bytes_per_second = \"fast\"",
+            "bytes_per_second = 5000000000",
+        ] {
+            assert!(data_only(bad).is_err(), "{bad}");
+        }
+
+        // An edge's data relay takes the same settings.
+        let edge: EdgeConfig = toml::from_str(
+            "data_dir = \"/x\"\ncontrol_url = \"https://connect.example.com\"\n\
+             [relay.data]\nhttp_bind = \"127.0.0.1:3350\"\nbytes_per_second = 2500000",
+        )
+        .unwrap();
+        edge.validate().unwrap();
+        assert_eq!(
+            edge.relay.data.unwrap().rate_limit(RelayTier::Data),
+            Some(limit(2_500_000, 10_000_000))
+        );
     }
 }

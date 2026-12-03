@@ -16,11 +16,60 @@ pub fn user_for(c: &Connection, provider: &str, subject: &str) -> Result<Option<
     .optional()?)
 }
 
+/// An identity's link to its account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityLink {
+    pub user_id: String,
+    pub created_at: u64,
+    /// The latest sign-in with it; `None` for an account provisioned ahead
+    /// of the person's first sign-in.
+    pub last_seen_at: Option<u64>,
+}
+
+pub fn get(c: &Connection, provider: &str, subject: &str) -> Result<Option<IdentityLink>> {
+    Ok(c.query_row(
+        "SELECT user_id, created_at, last_seen_at FROM external_identities
+         WHERE provider = ?1 AND subject = ?2",
+        params![provider, subject],
+        |row| {
+            Ok(IdentityLink {
+                user_id: row.get(0)?,
+                created_at: row.get(1)?,
+                last_seen_at: row.get(2)?,
+            })
+        },
+    )
+    .optional()?)
+}
+
+/// Links an identity that is signing in right now.
 pub fn link(c: &Connection, provider: &str, subject: &str, user_id: &str, now: u64) -> Result<()> {
+    insert_link(c, provider, subject, user_id, now, Some(now))
+}
+
+/// Links an identity before its first sign-in (provisioned by the operator).
+pub fn link_unseen(
+    c: &Connection,
+    provider: &str,
+    subject: &str,
+    user_id: &str,
+    now: u64,
+) -> Result<()> {
+    insert_link(c, provider, subject, user_id, now, None)
+}
+
+fn insert_link(
+    c: &Connection,
+    provider: &str,
+    subject: &str,
+    user_id: &str,
+    now: u64,
+    seen: Option<u64>,
+) -> Result<()> {
     c.execute(
         "INSERT INTO external_identities (provider, subject, user_id, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?4)",
-        params![provider, subject, user_id, now],
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![provider, subject, user_id, now, seen],
     )
     .map_err(|e| conflict_on_unique(e, "this identity already signs into an account"))?;
     Ok(())

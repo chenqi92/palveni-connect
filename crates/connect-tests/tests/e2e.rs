@@ -371,6 +371,7 @@ async fn the_administration_api_is_off_unless_configured() {
         },
         relay: RelaysConfig::default(),
         identity_providers: Vec::new(),
+        internal: None,
     };
     let server = palveni_connect_server::ConnectServer::start(config)
         .await
@@ -621,6 +622,7 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
             relay_from_ticket: true,
             channel: None,
         }],
+        internal: None,
     };
     let server = palveni_connect_server::ConnectServer::start(config)
         .await

@@ -16,7 +16,12 @@ https_bind = "0.0.0.0:3341"
 quic_bind = "0.0.0.0:7842"
 public_url = "https://east1.relay.example.com:3341"
 
+# 数据中转放在边缘主机上最合适：这里没有数据库，也没有签名密钥，放行谁都要问控制端。
 [relay.data]
 http_bind = "0.0.0.0:3350"
 https_bind = "0.0.0.0:3351"
 public_url = "https://east1.relay.example.com:3351"
+# 每条连接的限速（字节/秒）。不写或写 0 用默认值 6250000（50 Mbit/s）；
+# 写 "unlimited" 则不限速。burst_bytes 是停顿后允许短时超出的量。
+# bytes_per_second = 6250000
+# burst_bytes = 25000000

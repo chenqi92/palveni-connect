@@ -119,12 +119,15 @@ pub struct AuditRow {
     pub actor_name: Option<String>,
     pub action: String,
     pub detail: Option<String>,
+    /// Who made it when that was not an account here, such as an internal
+    /// API token (`internal:<label>[/<site user>]`).
+    pub actor_label: Option<String>,
 }
 
 /// The most recent audit records, newest first.
 pub fn audit(c: &Connection, limit: usize) -> Result<Vec<AuditRow>> {
     let mut statement = c.prepare(
-        "SELECT a.at, a.user_id, u.username, a.action, a.detail
+        "SELECT a.at, a.user_id, u.username, a.action, a.detail, a.actor
          FROM audit a LEFT JOIN users u ON u.id = a.user_id
          ORDER BY a.seq DESC LIMIT ?1",
     )?;
@@ -136,6 +139,7 @@ pub fn audit(c: &Connection, limit: usize) -> Result<Vec<AuditRow>> {
                 actor_name: row.get(2)?,
                 action: row.get(3)?,
                 detail: row.get(4)?,
+                actor_label: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

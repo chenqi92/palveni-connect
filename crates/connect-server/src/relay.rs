@@ -6,8 +6,10 @@
 //!
 //! * **signal**: every registered endpoint of an enabled account, rate
 //!   limited so it covers connection setup and hole punching but not media.
-//! * **data**: full bandwidth, admitted per [`policy::relay_admission`],
-//!   which says no to everyone while the operator switch is off.
+//! * **data**: media bandwidth, admitted per [`policy::relay_admission`],
+//!   which says no to everyone while the operator switch is off. Each
+//!   connection is still limited (50 Mbit/s by default), so one person
+//!   cannot take the whole uplink from everyone else.
 //!
 //! Admission runs when an endpoint connects. Because settings, allowances and
 //! shares change while connections stay open, admitted connections are
@@ -33,10 +35,7 @@ use palveni_connect_proto::api::{RelayDirectory, RelayInfo, TierClients, TierEnd
 use palveni_connect_proto::time::unix_now;
 use tracing::{debug, info, warn};
 
-use crate::config::{
-    DEFAULT_SIGNAL_BURST_BYTES, DEFAULT_SIGNAL_BYTES_PER_SECOND, RelayListener, RelaysConfig,
-    TlsFiles,
-};
+use crate::config::{RateLimit, RelayListener, RelaysConfig, TlsFiles};
 use crate::edge::ControlLink;
 use crate::policy::{self, RelayTier};
 use crate::store::{Store, settings};
@@ -184,6 +183,8 @@ struct RelayInstance {
     url: String,
     server: Server,
     access: Arc<TierAccess>,
+    /// What each connection may send; `None` is unlimited.
+    rate_limit: Option<RateLimit>,
 }
 
 /// The running relays.
@@ -241,6 +242,14 @@ impl Relays {
             signal: info(&self.signal),
             data: info(&self.data),
         }
+    }
+
+    /// The per-connection limit of each relay running here (`None`:
+    /// unlimited).
+    pub fn rate_limits(&self) -> Vec<(RelayTier, Option<RateLimit>)> {
+        self.instances()
+            .map(|relay| (relay.tier, relay.rate_limit))
+            .collect()
     }
 
     /// How many clients each relay has connected right now (a gauge kept by
@@ -388,21 +397,15 @@ async fn spawn(
     let mut relay = RelayConfig::from_http_listener(http_listener)?;
     relay.access = access.clone();
 
-    let default_rate = match tier {
-        RelayTier::Signal => Some((DEFAULT_SIGNAL_BYTES_PER_SECOND, DEFAULT_SIGNAL_BURST_BYTES)),
-        RelayTier::Data => None,
-    };
-    let rate = match listener.bytes_per_second {
-        Some(0) => None,
-        Some(rate) => Some((rate, listener.burst_bytes.unwrap_or(rate.saturating_mul(4)))),
-        None => default_rate,
-    };
-    if let Some((rate, burst)) = rate
-        .and_then(|(rate, burst)| Some((NonZeroU32::new(rate)?, NonZeroU32::new(burst.max(rate)))))
-    {
-        let mut limit = ClientRateLimit::new(rate);
-        limit.max_burst_bytes = burst;
-        relay.limits.client_rx = Some(limit);
+    // The relay reads what each connection sends at this rate (iroh's
+    // per-client limit), whatever the endpoint at the other end.
+    let rate_limit = listener.rate_limit(tier);
+    if let Some(limit) = rate_limit {
+        let rate =
+            NonZeroU32::new(limit.bytes_per_second).context("the relay rate must not be 0")?;
+        let mut client = ClientRateLimit::new(rate);
+        client.max_burst_bytes = NonZeroU32::new(limit.burst_bytes.max(limit.bytes_per_second));
+        relay.limits.client_rx = Some(client);
     }
 
     let mut config = ServerConfig::default();
@@ -446,12 +449,22 @@ async fn spawn(
     // Report the URL the way iroh writes it, so it compares equal to the
     // relay URL endpoints publish.
     let url = relay_url.to_string();
-    info!(tier = tier.as_str(), %url, "relay listening");
+    match rate_limit {
+        Some(limit) => info!(
+            tier = tier.as_str(),
+            %url,
+            bytes_per_second = limit.bytes_per_second,
+            burst_bytes = limit.burst_bytes,
+            "relay listening"
+        ),
+        None => info!(tier = tier.as_str(), %url, "relay listening, connections unlimited"),
+    }
     Ok(RelayInstance {
         tier,
         url,
         server,
         access,
+        rate_limit,
     })
 }
 

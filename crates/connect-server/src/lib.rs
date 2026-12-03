@@ -7,10 +7,12 @@
 pub mod admin_api;
 pub mod api;
 pub mod auth;
+pub mod cidr;
 pub mod config;
 pub mod console;
 pub mod edge;
 pub mod error;
+pub mod internal_api;
 pub mod ops;
 pub mod policy;
 pub mod relay;
@@ -31,7 +33,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::api::AppState;
-use crate::config::Config;
+use crate::config::{Config, RateLimit};
+use crate::internal_api::{AllowListListener, InternalPeer, InternalState};
+use crate::policy::RelayTier;
 use crate::relay::{Decider, Relays};
 use crate::store::Store;
 use crate::store::relay_status::{self, RelayStatus};
@@ -60,9 +64,30 @@ fn warn_about_missing_channels(config: &Config, store: &Store) {
     }
 }
 
+/// With the internal API on, account relay modes are meant to be set
+/// through it; point out providers whose tickets would overwrite them.
+fn warn_about_ticket_relay_modes(config: &Config) {
+    if config.internal.is_none() {
+        return;
+    }
+    for provider in config
+        .identity_providers
+        .iter()
+        .filter(|provider| provider.relay_from_ticket)
+    {
+        warn!(
+            provider = %provider.id,
+            "this identity provider's tickets set the data-relay mode at every sign-in, \
+             overwriting changes made through the internal API; set relay_from_ticket = false \
+             to manage relay access through the internal API only"
+        );
+    }
+}
+
 /// A running server.
 pub struct ConnectServer {
     api_addr: SocketAddr,
+    internal_addr: Option<SocketAddr>,
     relay_directory: RelayDirectory,
     server_key: EndpointKey,
     store: Store,
@@ -100,6 +125,7 @@ impl ConnectServer {
         let server_key = key.public();
         let started_at = unix_now();
         warn_about_missing_channels(&config, &store);
+        warn_about_ticket_relay_modes(&config);
         let own = Arc::new(std::sync::RwLock::new(RelayDirectory::default()));
         let decider = Decider::Local {
             store: store.clone(),
@@ -130,6 +156,16 @@ impl ConnectServer {
             .await
             .with_context(|| format!("cannot bind the API on {}", config.api.bind))?;
         let api_addr = listener.local_addr()?;
+        let internal_listener = match &config.internal {
+            Some(internal) => Some(
+                tokio::net::TcpListener::bind(internal.bind)
+                    .await
+                    .with_context(|| {
+                        format!("cannot bind the internal API on {}", internal.bind)
+                    })?,
+            ),
+            None => None,
+        };
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
 
@@ -143,6 +179,35 @@ impl ConnectServer {
                 warn!(%error, "API server stopped");
             }
         }));
+
+        // The internal API, on its own listener, only when configured.
+        let internal_addr = match (&config.internal, internal_listener) {
+            (Some(internal), Some(listener)) => {
+                let addr = listener.local_addr()?;
+                let state = Arc::new(InternalState::new(
+                    store.clone(),
+                    relay_directory.clone(),
+                    access_changed.clone(),
+                    config.identity_providers.clone(),
+                    internal.clone(),
+                ));
+                let app = internal_api::router(state)
+                    .into_make_service_with_connect_info::<InternalPeer>();
+                let listener = AllowListListener::new(listener, internal.clone());
+                let shutdown = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    let served = axum::serve(listener, app)
+                        .with_graceful_shutdown(shutdown.cancelled_owned())
+                        .await;
+                    if let Err(error) = served {
+                        warn!(%error, "internal API stopped");
+                    }
+                }));
+                info!(%addr, allowed = internal.allow.len(), "internal API listening");
+                Some(addr)
+            }
+            _ => None,
+        };
 
         let (relays_for_task, notify, stop) =
             (relays.clone(), access_changed.clone(), cancel.clone());
@@ -204,6 +269,7 @@ impl ConnectServer {
         info!(%api_addr, key = %server_key, "Palveni Connect is running");
         Ok(Self {
             api_addr,
+            internal_addr,
             relay_directory,
             server_key,
             store,
@@ -220,6 +286,18 @@ impl ConnectServer {
 
     pub fn api_url(&self) -> String {
         format!("http://{}", self.api_addr)
+    }
+
+    /// Where the internal API listens; `None` without an `[internal]`
+    /// section.
+    pub fn internal_addr(&self) -> Option<SocketAddr> {
+        self.internal_addr
+    }
+
+    /// The per-connection limit of each relay this server runs (`None`:
+    /// unlimited).
+    pub fn relay_rate_limits(&self) -> Vec<(RelayTier, Option<RateLimit>)> {
+        self.relays.rate_limits()
     }
 
     /// The relays this server runs itself, regardless of the current

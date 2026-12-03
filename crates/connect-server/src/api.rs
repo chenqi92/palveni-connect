@@ -293,7 +293,7 @@ where
 
 // ------------------------------------------------------------- extractors
 
-fn bearer<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str> {
+pub(crate) fn bearer<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()

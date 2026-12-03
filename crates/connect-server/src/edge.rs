@@ -416,6 +416,12 @@ impl EdgeServer {
         self.relays.directory()
     }
 
+    /// The per-connection limit of each relay this edge runs (`None`:
+    /// unlimited).
+    pub fn rate_limits(&self) -> Vec<(RelayTier, Option<crate::config::RateLimit>)> {
+        self.relays.rate_limits()
+    }
+
     /// Sends a heartbeat now instead of waiting for the next one.
     pub async fn report_now(&self) {
         report(&self.relays, &self.link).await;

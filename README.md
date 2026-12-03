@@ -16,10 +16,11 @@ English | [简体中文](README.zh-CN.md)
 Palveni Connect is a small, self-hostable connection service with one job: letting apps such as [Primuse](https://github.com/chenqi92/primuse) open the Navidrome, Jellyfin, SMB or WebDAV server at home from anywhere, without opening ports on the router, and without the server operator ever seeing the content.
 
 - **Peer to peer first.** Apps and home nodes talk directly over QUIC ([iroh](https://github.com/n0-computer/iroh)) whenever the network allows it; relays only help to set the connection up.
-- **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for setting up connections. The full-bandwidth *data relay* stays off until the operator switches it on and grants an allowance to a registration channel or an account.
+- **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for setting up connections. The *data relay*, fast enough for media, stays off until the operator switches it on and grants an allowance to a registration channel or an account; it limits each connection (50 Mbit/s by default), so one person cannot take a relay's whole uplink.
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
 - **Accounts and per-service sharing.** Nodes join an account with a code shown on the node or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
+- **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, prepares and changes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
 - **No web front end by default.** Administration happens in a terminal console on the server itself, with live figures for every relay. A web console exists, but it is off unless the configuration allows it, and even then it opens only for an hour or four at a time from the terminal console.
 
@@ -32,7 +33,9 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - [Using it from another project](#using-it-from-another-project)
 - [Deploying](#deploying)
 - [Administration](#administration)
+- [Accounts from another site](#accounts-from-another-site)
 - [What the server can see](#what-the-server-can-see)
+- [Isolation](#isolation)
 - [Security model](#security-model)
 - [Install with an AI assistant](#install-with-an-ai-assistant)
 - [Development](#development)
@@ -76,7 +79,7 @@ sequenceDiagram
 3. To reach a node, the app asks the control server for a **grant**: a token signed by the server, valid for 10 minutes, naming the node, the app's own key, the services and whether relayed data is allowed.
 4. The app dials the node through the relay. Inside that end-to-end encrypted connection the two ends tell each other their addresses, then send packets to each other; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
 5. The node checks the grant offline against the server key it pinned at enrollment, checks that it names the key the QUIC handshake just authenticated, and forwards each stream to the service it names, and only to the services listed in its configuration.
-6. If no direct path can be found (for example both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at full speed.
+6. If no direct path can be found (for example both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at media speed, up to the relay's per-connection limit (50 Mbit/s by default).
 
 ## Architecture
 
@@ -85,7 +88,7 @@ flowchart LR
     subgraph Cloud["Your servers"]
         C["Control server<br/>accounts, devices, shares,<br/>grants, relay directory"]
         S["Signal relay<br/>rate limited"]
-        D["Data relay<br/>full speed, off by default"]
+        D["Data relay<br/>media speed, off by default"]
         E["Edge relays<br/>other regions"]
         C --- S
         C --- D
@@ -111,7 +114,7 @@ flowchart LR
 | Protocol | `palveni-connect-proto` | everywhere | identities, grants, device certificates, wire frames, API types |
 | Consoles | `palveni-connect console`, `/admin` | the control server | terminal console (always available locally), web console (off by default) |
 
-**Relay tiers.** The signal relay admits every registered endpoint and limits each connection to 8 KiB/s by default: enough to set up connections, far too little for media. The data relay admits only accounts with an allowance, their own or their registration channel's (and people a node with an allowance was shared with, using the node owner's allowance), and only while the operator has switched it on. A grant carries a `relay` flag; without it the node serves streams only over a direct path. Nodes of entitled owners live on the data relay and are kept off the signal relay.
+**Relay tiers.** The signal relay admits every registered endpoint and limits each connection to 8 KiB/s by default: enough to set up connections, far too little for media. The data relay limits each connection as well, to 50 Mbit/s by default (`bytes_per_second` and `burst_bytes` under `[relay.data]`, on the control server and on edges alike; `"unlimited"` turns the limit off), so a few heavy users cannot crowd out everyone else. It admits only accounts with an allowance, their own or their registration channel's (and people a node with an allowance was shared with, using the node owner's allowance), and only while the operator has switched it on. A grant carries a `relay` flag; without it the node serves streams only over a direct path. Nodes of entitled owners live on the data relay and are kept off the signal relay.
 
 **Edges and route selection.** An edge joins once with a one-time token (`palveni-connect edge invite`), then reports every 10 seconds; only enabled edges that reported recently are listed. Endpoints measure their latency to every listed relay and home on the nearest, with hysteresis, so a node and a phone in different places each pick their own closest relay, without DNS-based routing. Apps can be given several addresses of the same control server (for example on different networks); the client asks all of them and keeps the first that answers with the expected server key.
 
@@ -219,6 +222,7 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<lock public key> \
 | 3340 / 3341 | TCP | signal relay (HTTP / HTTPS) |
 | 7842 | UDP | QUIC address discovery (keep this port number) |
 | 3350 / 3351 | TCP | data relay (unused until switched on) |
+| 7271 | TCP | internal API for the operator's own systems: only with `[internal]`, only on the private network (see [Accounts from another site](#accounts-from-another-site)) |
 
 The home node needs `network_mode: host`: direct connections use the host's UDP sockets and the services it forwards to are usually on the LAN.
 
@@ -258,6 +262,9 @@ palveni-connect channel add early-access --max-accounts 50
 palveni-connect channel invite early-access --uses 10 --days 30
 palveni-connect edge invite east-1 --region east # one-time join token for an edge
 palveni-connect edge list
+palveni-connect internal-token create palveni-site   # service token for the internal API, printed once
+palveni-connect internal-token list              # ids, labels, last use, state; never the tokens
+palveni-connect internal-token revoke palveni-site   # by label or id; stops working at once
 palveni-connect key                              # the grant signing key nodes pin
 ```
 
@@ -298,7 +305,7 @@ palveni-connect channel list
 | `on` | yes, whatever its channel says |
 | `off` | no, whatever its channel or "open to every account" say |
 
-Changes to a channel take effect like changes to an account: running relays re-check within 15 seconds (at once through the administration API), nodes move to or from the data relay at their next sync, and new grants carry the new answer. A node shared with others still uses its owner's allowance. Databases from before channels are migrated in place: accounts that had an allowance are `on`, all others `inherit`. With `relay_from_ticket`, a provider's ticket sets its account to `on` when it grants the relay and back to `inherit` when it does not; an account an administrator set to `off` stays off.
+Changes to a channel take effect like changes to an account: running relays re-check within 15 seconds (at once through the administration API), nodes move to or from the data relay at their next sync, and new grants carry the new answer. A node shared with others still uses its owner's allowance. Databases from before channels are migrated in place: accounts that had an allowance are `on`, all others `inherit`. With `relay_from_ticket = true`, a provider's ticket sets its account to `on` when it grants the relay and back to `inherit` when it does not; an account an administrator set to `off` stays off. It is off by default, and then tickets never change the mode (the recommended setup, see [Accounts from another site](#accounts-from-another-site)).
 
 With `[api] admin = true` the same is available over HTTP to administrators: `GET`/`POST /v1/admin/channels`, `PATCH /v1/admin/channels/{id or name}`, `GET`/`POST /v1/admin/channels/{id or name}/invites`, `DELETE /v1/admin/invites/{id}` (revoke), and `channel` / `dataRelayMode` in `PATCH /v1/admin/users/{id}`.
 
@@ -319,6 +326,62 @@ ssh -L 7270:127.0.0.1:7270 your-server   # then open http://127.0.0.1:7270/admin
 With `web = true` the administration API follows the same window: outside it, `/v1/admin/*` answers 404 too. With `admin = true` alone (no web console), the administration API stays on as configured.
 
 The web console is static, embedded in the binary, loads nothing from elsewhere, runs under a strict Content-Security-Policy, renders data as text only and keeps its token in the tab (no cookies).
+
+## Accounts from another site
+
+When the operator also runs a website with accounts of its own, its users can use Palveni Connect with those accounts, and the website can manage their access. Four pieces work together:
+
+1. **The site as identity provider.** The site signs short-lived sign-in tickets (compact JWS with `alg: EdDSA`, valid at most 15 minutes, accepted once) with an Ed25519 key; the control server knows only the public key, from `[[identity_provider]]`. An app hands a ticket to `POST /v1/auth/exchange`. The first sign-in creates the account, named `<provider id>-<first 10 hex digits of SHA-256(subject)>` (with `-1`, `-2`… appended if that name is taken), without a password.
+2. **A channel for its accounts.** With `channel = "site"` these accounts join a registration channel: its account limit and data-relay policy apply to them, and pausing its sign-ups stops new accounts while existing ones keep signing in.
+3. **Tickets without relay.** With `relay_from_ticket = false` (the default) tickets never change an account's data-relay mode. This is the recommended setup: relay access changes only through the internal API, so a leaked ticket key can create accounts and sign people in, but can never grant the data relay. (The server warns at start-up when the internal API is on and a provider still has `relay_from_ticket = true`.)
+4. **The internal API.** The website looks up, prepares and changes these accounts and reads the relay figures, over the private network only.
+
+```toml
+[[identity_provider]]
+id = "palveni-site"
+public_key = "<64 hex characters>"
+allow_signup = true
+relay_from_ticket = false   # tickets never change the data-relay mode
+channel = "site"            # create it first: palveni-connect channel add site
+
+[internal]
+bind = "10.0.0.57:7271"     # the control server's address on the private network
+allow = ["10.0.0.0/24"]     # who may connect at all; private ranges only
+```
+
+```sh
+palveni-connect channel add site
+palveni-connect internal-token create palveni-site   # printed once: hand it to the website
+```
+
+In Docker, bind `0.0.0.0:7271` inside the container and publish the port on the private address only (`"10.0.0.57:7271:7271"` in `compose.yaml`). Docker's usual port publishing keeps the caller's address; if the allow-list still turns the website away, `RUST_LOG=palveni_connect_server=debug` logs the address the server sees for each refused connection.
+
+**How the internal API is protected.**
+
+- It does not exist without `[internal]`. It has a listener of its own, and the public API never serves its paths.
+- The TCP peer address must lie in `allow`, which accepts only private, shared (100.64.0.0/10), loopback and link-local ranges; `bind` must be such an address too, or all addresses inside a container. Forwarding headers such as `X-Forwarded-For` are never looked at, so do not put a proxy in front of it. Connections from anywhere else are reset before a byte of them is read.
+- Every request carries a service token (`Authorization: Bearer pci_…`), created on the server with `internal-token create`, stored only as a SHA-256 hash, and revoked with `internal-token revoke`, which takes effect at once. Session, node and edge tokens do not work here, and service tokens work nowhere else.
+- Limits: request bodies up to 16 KiB, 10 seconds per request, 64 requests in flight, 600 requests per minute per token; an address that presents a bad token 30 times is refused until ten minutes after its first failure. JSON only, and no CORS: requests a browser marks (`Origin`, `Sec-Fetch-Mode`) are refused.
+- Every change goes to the audit log as `internal:<token label>`, followed by `/<id>` when the request sends `X-Palveni-Actor: <id>`, the website's own id for the person who made the change (ASCII letters, digits and `._-@:+`, at most 64 characters; anything else becomes `_`).
+- It reaches only accounts of identity providers configured here, and changes only their data-relay mode and whether they are disabled. Administrator accounts, registration and the web console stay on the server.
+
+**Endpoints.** `{provider}` is an `[[identity_provider]]` id; `{subject}` is the website's id for the person (the ticket's `sub`, percent-encoded).
+
+| Request | Does |
+|---|---|
+| `GET /internal/v1/identities/{provider}/{subject}` | the account, or 404 |
+| `PUT /internal/v1/identities/{provider}/{subject}` | creates the account before the person's first sign-in, exactly as that sign-in would (201); returns the existing one (200) |
+| `PATCH /internal/v1/identities/{provider}/{subject}` | `dataRelayMode` (`on`, `off` or `inherit`) and `disabled`, either or both |
+| `GET /internal/v1/stats` | the overview figures: accounts, nodes, devices, and every relay with its clients, heartbeat age, uptime, round trip and version |
+| `GET`, `PATCH /internal/v1/settings` | `dataRelayEnabled`, the operator switch of the data relay |
+
+An account comes back with its user id, username, channel, data-relay mode and effective data relay, disabled flag and times, its app devices (name, platform, last seen) and its nodes (name, online, last seen, services), never with addresses, tokens or keys. Changes take effect like changes in the consoles: running relays re-check their connections at once, nodes move to or from the data relay at their next sync, and new grants carry the new answer. A ticket from a provider with `relay_from_ticket = false` leaves a mode set here as it is.
+
+```sh
+curl -sS -X PATCH http://10.0.0.57:7271/internal/v1/identities/palveni-site/42 \
+  -H "Authorization: Bearer $PALVENI_INTERNAL_TOKEN" -H "X-Palveni-Actor: admin-7" \
+  -H "Content-Type: application/json" -d '{"dataRelayMode":"on"}'
+```
 
 ## What the server can see
 
@@ -342,6 +405,17 @@ Like every server, the control server and the relays see the address a connectio
 - **on first use**: a node that enrolled with the code it showed accepts one lock over the tunnel from a device the grant names as the owner's, within 30 minutes of enrolling. For those minutes this trusts the control server to say who the owner is; after the lock is set, nothing the server signs changes it;
 - **afterwards**: only a request signed by a current lock key changes the lock, or local access to the node (`palveni-node lock set`, or `palveni-node lock reset` when the keys are lost).
 
+## Isolation
+
+Many people share one control server and its relays. None of them can reach another's traffic or nodes:
+
+- **Relays forward only end-to-end encrypted packets.** Tunnels are QUIC between the app and the node; a relay sees ciphertext addressed to an endpoint key and holds no key that could open it.
+- **Endpoints authenticate to relays with their own keys.** Every connection to a relay starts with the endpoint proving that it holds the key it claims. A relay hands packets for a key only to the connection that proved it, and marks everything a connection sends with that connection's key, so nobody can receive another person's traffic or send in their name; anything else pushed into a tunnel fails its encryption.
+- **Accounts cannot see each other's nodes.** A node belongs to one account. Another account reaches it only through a share: only the shared services, only until the share ends. Nodes an account may not reach and nodes that do not exist both answer 404.
+- **The node lock keeps even the operator out.** A locked node also requires a device certificate from its owner's lock key, which never reaches the server (see [What the server can see](#what-the-server-can-see)).
+- **The data relay runs best on separate edge hosts.** An edge holds no database and no signing key, only its own token, and asks the control server whom to admit; a lost edge host gives away neither accounts nor the power to grant access.
+- **Per-connection rate limits keep one user from starving others.** The signal relay allows 8 KiB/s per connection and the data relay 50 Mbit/s by default; a relay keeps only the newest connection of each endpoint, so parallel connections do not multiply the allowance.
+
 ## Security model
 
 What each layer limits if something goes wrong:
@@ -350,7 +424,7 @@ What each layer limits if something goes wrong:
 2. **Service credentials.** A tunnel only provides reachability; Navidrome, SMB or WebDAV still ask for their own passwords. Keep them.
 3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash.
 4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end tests `a_compromised_control_server_cannot_open_locked_nodes` and `a_forged_owner_grant_cannot_change_an_existing_lock` sign grants with the real server key and show they neither open a locked node nor change its lock.
-5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads.
+5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. The internal API exists only with `[internal]`, on the private network, for allowed peer addresses with a service token. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads.
 6. **Recovery.** Stop the server, remove `server.key` (a new one is created), re-enroll the nodes (they pinned the old key), and have people sign in again. Grants live at most 10 minutes.
 
 Node lock in practice (apps do the same through the SDK):
@@ -384,10 +458,12 @@ a self-hosted connectivity service, on this Linux server with Docker. Follow the
 - Ask me first for: the public domain name for the control server, the e-mail for the TLS
   certificate, whether this server should also run the data relay, and whether I want an
   edge relay or a home node set up later. Do not guess them.
-- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_, private keys) into
+- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_/pci_, private keys) into
   the chat or into files other than the ones the service reads. Never disable TLS verification.
 - Keep the administration API and the web console off ([api] admin = false, web = false) unless
-  I explicitly ask; if I do, bind the API to 127.0.0.1 and use an SSH tunnel.
+  I explicitly ask; if I do, bind the API to 127.0.0.1 and use an SSH tunnel. Leave out the
+  [internal] section unless I ask for it; if I do, publish it only on the private network
+  address I name and allow only the addresses I name.
 - Show me each file before writing it and each command before running anything that changes
   the system, the firewall or DNS.
 

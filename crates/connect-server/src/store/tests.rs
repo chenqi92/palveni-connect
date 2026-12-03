@@ -4,7 +4,7 @@ use palveni_connect_proto::api::DataRelayMode;
 use rusqlite::{Connection, params};
 
 use super::*;
-use crate::store::{devices, users};
+use crate::store::{devices, identities, internal_tokens, users, views};
 
 /// The schema of version 1 as released (before sign-in tickets were added),
 /// frozen here: migrations must keep working on databases written with it.
@@ -249,6 +249,156 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
+/// The schema of version 3 as released, frozen like [`V1_SCHEMA`]: no
+/// internal API tokens, and audit records name accounts only.
+const V3_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channels (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    note           TEXT,
+    data_relay     INTEGER NOT NULL DEFAULT 0,
+    signup_enabled INTEGER NOT NULL DEFAULT 1,
+    max_accounts   INTEGER,
+    disabled       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_invites (
+    id         TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL UNIQUE,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    max_uses   INTEGER,
+    expires_at INTEGER,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channel_invites_channel ON channel_invites(channel_id);
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash   TEXT NOT NULL,
+    is_admin        INTEGER NOT NULL DEFAULT 0,
+    disabled        INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    channel_id      TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    data_relay_mode TEXT NOT NULL DEFAULT 'inherit'
+                    CHECK (data_relay_mode IN ('inherit', 'on', 'off'))
+);
+CREATE INDEX IF NOT EXISTS users_channel ON users(channel_id);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS devices (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('client', 'node')),
+    endpoint_id   TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    platform      TEXT,
+    token_hash    TEXT UNIQUE,
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER,
+    services_json TEXT,
+    relay_url     TEXT
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS challenges (
+    challenge  TEXT PRIMARY KEY,
+    purpose    TEXT NOT NULL,
+    user_id    TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enrollments (
+    id               TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    poll_secret_hash TEXT NOT NULL,
+    endpoint_id      TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    platform         TEXT,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'claimed')),
+    user_id          TEXT REFERENCES users(id) ON DELETE CASCADE,
+    device_id        TEXT,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enroll_keys (
+    key_hash   TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shares (
+    id              TEXT PRIMARY KEY,
+    node_id         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    services_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    UNIQUE (node_id, grantee_user_id)
+);
+CREATE INDEX IF NOT EXISTS shares_grantee ON shares(grantee_user_id);
+CREATE TABLE IF NOT EXISTS revocations (
+    seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id            TEXT NOT NULL,
+    client_endpoint_id TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revocations_node ON revocations(node_id, seq);
+CREATE TABLE IF NOT EXISTS edges (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    region            TEXT,
+    relays_json       TEXT NOT NULL,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL CHECK (status IN ('invited', 'joined')),
+    invite_hash       TEXT UNIQUE,
+    invite_expires_at INTEGER,
+    token_hash        TEXT UNIQUE,
+    created_at        INTEGER NOT NULL,
+    last_seen_at      INTEGER,
+    version           TEXT
+);
+CREATE TABLE IF NOT EXISTS external_identities (
+    provider     TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    PRIMARY KEY (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS external_identities_user ON external_identities(user_id);
+CREATE TABLE IF NOT EXISTS ticket_uses (
+    provider   TEXT NOT NULL,
+    jti        TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, jti)
+);
+CREATE TABLE IF NOT EXISTS relay_status (
+    source         TEXT PRIMARY KEY,
+    version        TEXT,
+    started_at     INTEGER,
+    reported_at    INTEGER NOT NULL,
+    signal_clients INTEGER,
+    data_clients   INTEGER,
+    control_rtt_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    user_id TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT
+);
+";
+
 /// What version 1 and 2 servers stored for a node: its home relay, and the
 /// public and home-network addresses it reported.
 const OLD_ADDR_JSON: &str = r#"{"relayUrl":"https://east1.relay.example.com/","directAddrs":["203.0.113.77:41641","192.168.77.20:41641","[2001:db8::77]:41641"]}"#;
@@ -361,9 +511,11 @@ fn check_migrated(store: &Store) {
         "channel_invites",
         "external_identities",
         "ticket_uses",
+        "internal_tokens",
     ] {
         assert!(!columns(store, table).is_empty(), "{table}");
     }
+    assert!(columns(store, "audit").contains(&"actor".to_owned()));
     let (alice, bob) = store
         .call_blocking(|c| {
             Ok((
@@ -475,9 +627,99 @@ fn a_fresh_database_has_the_current_schema() {
     // The same columns as a migrated database, in the same order.
     let dir = tempfile::tempdir().unwrap();
     let migrated = Store::open(&version_1_database(&dir, 1)).unwrap();
-    for table in ["users", "channels", "channel_invites", "devices"] {
+    for table in [
+        "users",
+        "channels",
+        "channel_invites",
+        "devices",
+        "audit",
+        "internal_tokens",
+    ] {
         assert_eq!(columns(&fresh, table), columns(&migrated, table), "{table}");
     }
+}
+
+#[test]
+fn a_version_3_database_gains_internal_tokens_and_audit_actors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect.sqlite3");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(V3_SCHEMA).unwrap();
+    c.pragma_update(None, "user_version", 3).unwrap();
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, created_at, data_relay_mode)
+         VALUES ('u_alice', 'alice', '!', 1700000000, 'on')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO external_identities (provider, subject, user_id, created_at, last_seen_at)
+         VALUES ('palveni-site', '42', 'u_alice', 1700000000, 1700000001)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO audit (at, user_id, action, detail)
+         VALUES (1700000000, 'u_alice', 'identity.signup', 'palveni-site')",
+        [],
+    )
+    .unwrap();
+    assert!(!{
+        let mut statement = c.prepare("PRAGMA table_info(audit)").unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|name| name == "actor")
+    });
+    drop(c);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    assert!(columns(&store, "audit").contains(&"actor".to_owned()));
+    assert!(!columns(&store, "internal_tokens").is_empty());
+    store
+        .call_blocking(|c| {
+            // Everything that was there is still there.
+            let alice = users::by_name(c, "alice")?.unwrap();
+            assert_eq!(alice.data_relay_mode, DataRelayMode::On);
+            let link = identities::get(c, "palveni-site", "42")?.unwrap();
+            assert_eq!(link.user_id, "u_alice");
+            assert_eq!(link.last_seen_at, Some(1_700_000_001));
+            // Old records have no service actor; new ones may.
+            let (token, secret) = internal_tokens::create(c, "palveni-site", 1_700_000_100)?;
+            assert!(internal_tokens::authenticate(c, &secret, 1_700_000_101)?.is_some());
+            audit_by(
+                c,
+                1_700_000_102,
+                AuditActor::Service("internal:palveni-site/admin-7"),
+                "user.patch",
+                "u_alice",
+            )?;
+            let rows = views::audit(c, 10)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0].actor_label.as_deref(),
+                Some("internal:palveni-site/admin-7")
+            );
+            assert_eq!(rows[0].actor_id, None);
+            assert_eq!(rows[1].actor_label, None);
+            assert_eq!(rows[1].actor_name.as_deref(), Some("alice"));
+            assert!(token.active());
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    // Opening it again changes nothing.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    assert_eq!(
+        store
+            .call_blocking(|c| internal_tokens::list(c))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

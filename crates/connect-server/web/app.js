@@ -1076,7 +1076,7 @@
     }
     const activity = audit.map((entry) => h('div', { class: 'list-row' },
       h('div', { class: 'grow' }, h('div', { class: 'title' }, h('span', { class: 'action-tag' }, entry.action)),
-        h('div', { class: 'meta' }, (entry.actorName || t('localCommand')) + ' · ' + ago(entry.at)))));
+        h('div', { class: 'meta' }, (entry.actorName || entry.actor || t('localCommand')) + ' · ' + ago(entry.at)))));
     main.append(h('div', { class: 'grid split' },
       card(t('relayDirectory'), 'globe', relayRows.length ? h('div', { class: 'list' }, relayRows) : h('div', { class: 'empty' }, t('noRelays'))),
       card(t('recentActivity'), 'activity', activity.length ? h('div', { class: 'list' }, activity) : h('div', { class: 'empty' }, t('nothingYet')))));
@@ -1456,7 +1456,7 @@
     skeleton.remove();
     const rows = entries.map((entry) => h('tr', null,
       h('td', { class: 'dim' }, when(entry.at)),
-      h('td', null, entry.actorName || h('span', { class: 'dim' }, t('localCommand'))),
+      h('td', null, entry.actorName || entry.actor || h('span', { class: 'dim' }, t('localCommand'))),
       h('td', null, h('span', { class: 'action-tag' }, entry.action)),
       h('td', { class: 'mono dim' }, entry.detail || '')));
     main.append(tableCard(t('audit'), 'audit', [t('time'), t('actor'), t('action'), t('detail')], rows, t('nothingYet')));

@@ -394,7 +394,7 @@ impl App {
             .iter()
             .take(rows)
             .map(|entry| {
-                let who = actor(entry.actor_name.as_deref(), entry.actor_id.as_deref(), lang);
+                let who = actor(entry, lang);
                 Line::from(vec![
                     muted(pad(&ago(lang, now, entry.at), 10)),
                     Span::styled(pad(&truncate(&who, 14), 15), Style::default().fg(TEXT)),
@@ -704,11 +704,7 @@ impl App {
             .map(|entry| {
                 Row::new(vec![
                     Cell::from(muted(date(entry.at))),
-                    Cell::from(actor(
-                        entry.actor_name.as_deref(),
-                        entry.actor_id.as_deref(),
-                        lang,
-                    )),
+                    Cell::from(actor(entry, lang)),
                     Cell::from(Span::styled(
                         entry.action.clone(),
                         Style::default().fg(ACCENT),
@@ -754,11 +750,12 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-fn actor(name: Option<&str>, id: Option<&str>, lang: Lang) -> String {
-    match (name, id) {
-        (Some(name), _) => name.to_owned(),
-        (None, Some(id)) => id.to_owned(),
-        (None, None) => tr(lang, "local command", "本机命令").to_owned(),
+fn actor(entry: &crate::store::views::AuditRow, lang: Lang) -> String {
+    match (&entry.actor_name, &entry.actor_id, &entry.actor_label) {
+        (Some(name), _, _) => name.clone(),
+        (None, Some(id), _) => id.clone(),
+        (None, None, Some(label)) => label.clone(),
+        (None, None, None) => tr(lang, "local command", "本机命令").to_owned(),
     }
 }
 

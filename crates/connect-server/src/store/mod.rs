@@ -10,6 +10,7 @@ pub mod devices;
 pub mod edges;
 pub mod enroll;
 pub mod identities;
+pub mod internal_tokens;
 pub mod relay_status;
 pub mod revocations;
 pub mod sessions;
@@ -32,8 +33,9 @@ use crate::error::{Error, Result};
 /// Version 2 added registration channels and the per-account data-relay
 /// mode (see [`TO_VERSION_2`]). Version 3 keeps only the home relay of each
 /// node and wipes the network addresses earlier versions stored (see
-/// [`TO_VERSION_3`]).
-pub const SCHEMA_VERSION: i64 = 3;
+/// [`TO_VERSION_3`]). Version 4 added the internal API's service tokens and
+/// records who made a change without an account here (see [`TO_VERSION_4`]).
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The current schema. Every statement is idempotent: it creates what an
 /// existing database lacks once its tables were brought up to date by the
@@ -182,8 +184,19 @@ CREATE TABLE IF NOT EXISTS audit (
     at      INTEGER NOT NULL,
     user_id TEXT,
     action  TEXT NOT NULL,
-    detail  TEXT
+    detail  TEXT,
+    actor   TEXT
 );
+CREATE TABLE IF NOT EXISTS internal_tokens (
+    id           TEXT PRIMARY KEY,
+    label        TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS internal_tokens_label ON internal_tokens(label)
+    WHERE revoked_at IS NULL;
 ";
 
 /// Shared handle to the database.
@@ -276,6 +289,13 @@ UPDATE devices SET addr_json = NULL;
 ALTER TABLE devices DROP COLUMN addr_json;
 ";
 
+/// Version 3 to 4: audit records name who made a change when that was not
+/// an account here (an internal API token and the person at the operator's
+/// site who used it). The `internal_tokens` table comes from [`SCHEMA`].
+const TO_VERSION_4: &str = r"
+ALTER TABLE audit ADD COLUMN actor TEXT;
+";
+
 /// Brings the schema up to [`SCHEMA_VERSION`] in one transaction, so a
 /// failed step leaves the database as it was. `PRAGMA user_version` says
 /// which steps an existing database still needs; a database that has tables
@@ -309,6 +329,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let wipes_addresses = (1..=2).contains(&version);
     if wipes_addresses {
         tx.execute_batch(TO_VERSION_3)?;
+    }
+    if (1..=3).contains(&version) {
+        tx.execute_batch(TO_VERSION_4)?;
     }
     tx.execute_batch(SCHEMA)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -362,7 +385,20 @@ pub fn prune_audit(c: &Connection, now: u64) -> Result<usize> {
     )?)
 }
 
-/// Appends an audit record.
+/// Who made a change, as the audit log records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditActor<'a> {
+    /// An account here (an administrator, or the account itself), or
+    /// `None` for the terminal console and the command line.
+    Account(Option<&'a str>),
+    /// A caller without an account here, by label: an internal API token,
+    /// with the operator site's own user when it named one
+    /// (`internal:<token label>[/<site user>]`).
+    Service(&'a str),
+}
+
+/// Appends an audit record made by an account (`None`: the terminal
+/// console or the command line).
 pub fn audit(
     c: &Connection,
     now: u64,
@@ -370,9 +406,24 @@ pub fn audit(
     action: &str,
     detail: &str,
 ) -> Result<()> {
+    audit_by(c, now, AuditActor::Account(user_id), action, detail)
+}
+
+/// Appends an audit record.
+pub fn audit_by(
+    c: &Connection,
+    now: u64,
+    actor: AuditActor<'_>,
+    action: &str,
+    detail: &str,
+) -> Result<()> {
+    let (user_id, label) = match actor {
+        AuditActor::Account(user_id) => (user_id, None),
+        AuditActor::Service(label) => (None, Some(label)),
+    };
     c.execute(
-        "INSERT INTO audit (at, user_id, action, detail) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![now, user_id, action, detail],
+        "INSERT INTO audit (at, user_id, action, detail, actor) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![now, user_id, action, detail, label],
     )?;
     Ok(())
 }
@@ -383,12 +434,15 @@ pub struct AuditEntry {
     pub user_id: Option<String>,
     pub action: String,
     pub detail: Option<String>,
+    /// Who made it, when that was not an account (see [`AuditActor::Service`]).
+    pub actor: Option<String>,
 }
 
 /// The most recent audit records, newest first.
 pub fn recent_audit(c: &Connection, limit: usize) -> Result<Vec<AuditEntry>> {
-    let mut statement =
-        c.prepare("SELECT at, user_id, action, detail FROM audit ORDER BY seq DESC LIMIT ?1")?;
+    let mut statement = c.prepare(
+        "SELECT at, user_id, action, detail, actor FROM audit ORDER BY seq DESC LIMIT ?1",
+    )?;
     let entries = statement
         .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(AuditEntry {
@@ -396,6 +450,7 @@ pub fn recent_audit(c: &Connection, limit: usize) -> Result<Vec<AuditEntry>> {
                 user_id: row.get(1)?,
                 action: row.get(2)?,
                 detail: row.get(3)?,
+                actor: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

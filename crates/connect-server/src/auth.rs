@@ -135,6 +135,15 @@ impl AttemptLimiter {
         Ok(())
     }
 
+    /// Whether `key` is refused for the rest of its window, without
+    /// counting an attempt (for limits that count failures only).
+    pub fn blocked(&self, key: &str) -> bool {
+        let attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        attempts
+            .get(&limiter_key(key))
+            .is_some_and(|(count, since)| *count >= self.limit && since.elapsed() < self.window)
+    }
+
     /// Takes back one attempt (one that succeeded and should not count).
     pub fn refund(&self, key: &str) {
         let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -182,5 +191,11 @@ mod tests {
         assert!(limiter.attempt("bob").is_err());
         limiter.reset("alice");
         limiter.attempt("alice").unwrap();
+        // Looking does not count.
+        assert!(!limiter.blocked("carol"));
+        limiter.attempt("carol").unwrap();
+        assert!(!limiter.blocked("carol"));
+        limiter.attempt("carol").unwrap();
+        assert!(limiter.blocked("carol") && limiter.blocked("CAROL"));
     }
 }

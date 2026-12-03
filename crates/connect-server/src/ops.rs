@@ -20,8 +20,8 @@ use crate::policy::{self, NodeAccess};
 use crate::store::devices::{self, Device};
 use crate::store::users::{self, User};
 use crate::store::{
-    audit, challenges, enroll, new_id, new_secret, revocations, secret_hash, sessions, settings,
-    shares,
+    AuditActor, audit, audit_by, challenges, enroll, new_id, new_secret, revocations, secret_hash,
+    sessions, settings, shares,
 };
 
 /// Grants live ten minutes; clients renew them on the open tunnel.
@@ -607,11 +607,20 @@ pub fn update_settings(
     patch: &SettingsPatch,
     now: u64,
 ) -> Result<Settings> {
+    update_settings_by(c, AuditActor::Account(actor_id), patch, now)
+}
+
+pub fn update_settings_by(
+    c: &Connection,
+    actor: AuditActor<'_>,
+    patch: &SettingsPatch,
+    now: u64,
+) -> Result<Settings> {
     let updated = settings::apply(c, patch)?;
-    audit(
+    audit_by(
         c,
         now,
-        actor_id,
+        actor,
         "settings.update",
         &serde_json::to_string(patch).unwrap_or_default(),
     )?;
@@ -623,6 +632,17 @@ pub fn update_settings(
 pub fn patch_user(
     c: &mut Connection,
     actor_id: Option<&str>,
+    user_id: &str,
+    patch: &palveni_connect_proto::api::AdminUserPatch,
+    now: u64,
+) -> Result<User> {
+    patch_user_by(c, AuditActor::Account(actor_id), user_id, patch, now)
+}
+
+/// [`patch_user`] for any kind of actor.
+pub fn patch_user_by(
+    c: &mut Connection,
+    actor: AuditActor<'_>,
     user_id: &str,
     patch: &palveni_connect_proto::api::AdminUserPatch,
     now: u64,
@@ -647,10 +667,10 @@ pub fn patch_user(
             policy::revoke_all_on_node(&tx, &node, now)?;
         }
     }
-    audit(
+    audit_by(
         &tx,
         now,
-        actor_id,
+        actor,
         "user.patch",
         &format!(
             "{user_id} {}",
@@ -744,6 +764,9 @@ mod channel_tests;
 pub mod channels;
 pub mod edges;
 pub mod identities;
+pub mod internal;
+#[cfg(test)]
+mod internal_tests;
 #[cfg(test)]
 mod tests;
 pub mod web_console;

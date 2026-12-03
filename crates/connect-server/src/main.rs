@@ -20,7 +20,7 @@ use palveni_connect_proto::time::unix_now;
 use palveni_connect_server::config::{Config, EdgeConfig};
 use palveni_connect_server::console::text::date;
 use palveni_connect_server::edge::EdgeServer;
-use palveni_connect_server::store::{Store, settings, users};
+use palveni_connect_server::store::{self as store, Store, settings, users};
 use palveni_connect_server::{ConnectServer, auth, console, ops};
 
 #[derive(Parser)]
@@ -67,6 +67,10 @@ enum Command {
     /// Manage edge relays (relays in other regions).
     #[command(subcommand)]
     Edge(EdgeCommand),
+    /// Manage the service tokens of the internal API (the operator's own
+    /// systems on the private network; needs `[internal]` in the configuration).
+    #[command(subcommand)]
+    InternalToken(InternalTokenCommand),
     /// Run this machine as an edge relay of a control server.
     Relay {
         /// Edge configuration file (not the control server's).
@@ -103,6 +107,19 @@ enum EdgeCommand {
     Remove {
         name: String,
     },
+}
+
+#[derive(Subcommand)]
+enum InternalTokenCommand {
+    /// Create a service token; it is printed once and only its hash is kept.
+    Create {
+        /// Names the caller in the audit log, e.g. `palveni-site`.
+        label: String,
+    },
+    /// Every token with its state (never the tokens themselves).
+    List,
+    /// Revoke a token by id (`it_…`) or label; it stops working at once.
+    Revoke { token: String },
 }
 
 #[derive(Subcommand)]
@@ -264,6 +281,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Settings(command) => settings_command(&config, command),
         Command::Channel(command) => channel_command(&config, command),
         Command::Edge(command) => edge_command(&config, command),
+        Command::InternalToken(command) => internal_token_command(&config, command),
         Command::Console { lang } => {
             let store = open_store(&config)?;
             let key = SecretIdentity::load(&config.key_path())
@@ -324,6 +342,48 @@ fn edge_command(config: &Config, command: EdgeCommand) -> anyhow::Result<()> {
         EdgeCommand::Remove { name } => {
             store.call_blocking(|c| ops::edges::remove(c, None, &name, now))?;
             println!("removed {name}");
+        }
+    }
+    Ok(())
+}
+
+fn internal_token_command(config: &Config, command: InternalTokenCommand) -> anyhow::Result<()> {
+    let store = open_store(config)?;
+    let now = unix_now();
+    match command {
+        InternalTokenCommand::Create { label } => {
+            let (token, secret) =
+                store.call_blocking(|c| ops::internal::create_token(c, &label, now))?;
+            println!("{secret}");
+            eprintln!(
+                "Service token `{}` ({}) for the internal API. It is shown only now; store it \
+                 with the system that calls the API and send it as `Authorization: Bearer <token>`.",
+                token.label, token.id
+            );
+            if config.internal.is_none() {
+                eprintln!(
+                    "The internal API is off: add an [internal] section with `bind` and `allow` \
+                     to the configuration and restart the server."
+                );
+            }
+        }
+        InternalTokenCommand::List => {
+            for token in store.call_blocking(|c| store::internal_tokens::list(c))? {
+                println!(
+                    "{}\t{}\t{}\tcreated={}\tlast_used={}",
+                    token.id,
+                    token.label,
+                    token
+                        .revoked_at
+                        .map_or("active".to_owned(), |at| format!("revoked {}", date(at))),
+                    date(token.created_at),
+                    token.last_used_at.map_or("never".to_owned(), date),
+                );
+            }
+        }
+        InternalTokenCommand::Revoke { token } => {
+            let revoked = store.call_blocking(|c| ops::internal::revoke_token(c, &token, now))?;
+            println!("revoked {} ({})", revoked.id, revoked.label);
         }
     }
     Ok(())
@@ -624,6 +684,22 @@ mod tests {
         assert!(matches!(
             parse(&["palveni-connect", "console", "--config", "x.toml"]).command,
             Command::Console { .. }
+        ));
+    }
+
+    #[test]
+    fn internal_tokens_have_their_own_commands() {
+        assert!(matches!(
+            parse(&["palveni-connect", "internal-token", "create", "palveni-site"]).command,
+            Command::InternalToken(InternalTokenCommand::Create { ref label }) if label == "palveni-site"
+        ));
+        assert!(matches!(
+            parse(&["palveni-connect", "internal-token", "list"]).command,
+            Command::InternalToken(InternalTokenCommand::List)
+        ));
+        assert!(matches!(
+            parse(&["palveni-connect", "internal-token", "revoke", "it_1"]).command,
+            Command::InternalToken(InternalTokenCommand::Revoke { ref token }) if token == "it_1"
         ));
     }
 }

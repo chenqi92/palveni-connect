@@ -9,10 +9,21 @@ use super::open_session;
 use crate::config::IdentityProvider;
 use crate::error::{Error, Result};
 use crate::store::users::{self, User};
-use crate::store::{audit, channels, identities};
+use crate::store::{AuditActor, audit, audit_by, channels, identities};
 
 /// Accounts created through a provider cannot sign in with a password.
 pub const NO_PASSWORD: &str = "!";
+
+/// Subjects as the internal API takes them: what tickets carry in `sub`
+/// (1-256 bytes), without control characters.
+pub fn validate_subject(subject: &str) -> Result<()> {
+    if subject.is_empty() || subject.len() > 256 || subject.chars().any(char::is_control) {
+        return Err(Error::invalid(
+            "the subject is the provider's id for the person: 1-256 bytes, no control characters",
+        ));
+    }
+    Ok(())
+}
 
 /// A readable, stable username for an identity: `<provider>-<10 hex>`.
 fn username_for(provider: &str, subject: &str, attempt: u32) -> String {
@@ -36,13 +47,18 @@ pub fn exchange(
     if !identities::consume_ticket(&tx, &provider.id, &claims.jti, claims.exp)? {
         return Err(Error::Unauthorized);
     }
+    // An account provisioned ahead of time (see [`provision`]) is found
+    // here like any other.
     let user = match identities::user_for(&tx, &provider.id, &claims.sub)? {
         Some(user_id) => users::by_id(&tx, &user_id)?
             .filter(|user| !user.disabled)
             .ok_or(Error::Unauthorized)?,
         None if provider.allow_signup => {
-            let channel_id = match signup_channel(&tx, provider)? {
-                Ok(channel_id) => channel_id,
+            match create_account(&tx, provider, &claims.sub, now, true)? {
+                Ok(user) => {
+                    audit(&tx, now, Some(&user.id), "identity.signup", &provider.id)?;
+                    user
+                }
                 Err(reason) => {
                     audit(
                         &tx,
@@ -57,23 +73,7 @@ pub fn exchange(
                         "new accounts cannot be created through this identity provider right now",
                     ));
                 }
-            };
-            let mut created = None;
-            for attempt in 0..10 {
-                let name = username_for(&provider.id, &claims.sub, attempt);
-                match users::insert_in(&tx, &name, NO_PASSWORD, false, channel_id.as_deref(), now) {
-                    Ok(user) => {
-                        created = Some(user);
-                        break;
-                    }
-                    Err(Error::Conflict(_)) => continue,
-                    Err(error) => return Err(error),
-                }
             }
-            let user = created.ok_or_else(|| Error::internal("no free username"))?;
-            identities::link(&tx, &provider.id, &claims.sub, &user.id, now)?;
-            audit(&tx, now, Some(&user.id), "identity.signup", &provider.id)?;
-            user
         }
         None => {
             // Committing keeps the ticket used.
@@ -90,6 +90,100 @@ pub fn exchange(
     Ok(session)
 }
 
+/// Creates the account of an identity as its first sign-in does: named
+/// `<provider>-<first 10 hex digits of SHA-256(subject)>` (with `-1`, `-2`…
+/// appended while that name is taken), without a password, in the
+/// provider's channel while that accepts sign-ups. `Ok(Err(reason))` when
+/// the channel turns it away. `signing_in` records the link as used now;
+/// otherwise it waits for the first sign-in.
+fn create_account(
+    c: &Connection,
+    provider: &IdentityProvider,
+    subject: &str,
+    now: u64,
+    signing_in: bool,
+) -> Result<std::result::Result<User, &'static str>> {
+    let channel_id = match signup_channel(c, provider)? {
+        Ok(channel_id) => channel_id,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let mut created = None;
+    for attempt in 0..10 {
+        let name = username_for(&provider.id, subject, attempt);
+        match users::insert_in(c, &name, NO_PASSWORD, false, channel_id.as_deref(), now) {
+            Ok(user) => {
+                created = Some(user);
+                break;
+            }
+            Err(Error::Conflict(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let user = created.ok_or_else(|| Error::internal("no free username"))?;
+    if signing_in {
+        identities::link(c, &provider.id, subject, &user.id, now)?;
+    } else {
+        identities::link_unseen(c, &provider.id, subject, &user.id, now)?;
+    }
+    Ok(Ok(user))
+}
+
+/// Creates the account of an identity before the person first signs in, so
+/// the operator can set it up ahead of time (for example grant the data
+/// relay). It is created exactly as that first sign-in would create it
+/// (same name, same channel, same channel limits), whether or not the
+/// provider allows sign-up through tickets, and that sign-in then finds it.
+/// An identity that already has an account keeps it. Returns the account
+/// and whether it was created now.
+pub fn provision(
+    c: &mut Connection,
+    actor: AuditActor<'_>,
+    provider: &IdentityProvider,
+    subject: &str,
+    now: u64,
+) -> Result<(User, bool)> {
+    validate_subject(subject)?;
+    let tx = c.transaction()?;
+    if let Some(user_id) = identities::user_for(&tx, &provider.id, subject)? {
+        let user = users::by_id(&tx, &user_id)?.ok_or(Error::NotFound)?;
+        return Ok((user, false));
+    }
+    match create_account(&tx, provider, subject, now, false)? {
+        Ok(user) => {
+            audit_by(
+                &tx,
+                now,
+                actor,
+                "identity.provision",
+                &format!("{} {}", user.id, provider.id),
+            )?;
+            tx.commit()?;
+            Ok((user, true))
+        }
+        Err(reason) => {
+            audit_by(
+                &tx,
+                now,
+                actor,
+                "identity.provision.refused",
+                &format!("{} {reason}", provider.id),
+            )?;
+            tx.commit()?;
+            let channel = provider.channel.as_deref().unwrap_or_default();
+            Err(Error::Conflict(if reason == CHANNEL_MISSING {
+                format!("the channel `{channel}` of this identity provider does not exist")
+            } else {
+                format!(
+                    "the channel `{channel}` of this identity provider takes no new accounts \
+                     (disabled, sign-up off or full)"
+                )
+            }))
+        }
+    }
+}
+
+const CHANNEL_MISSING: &str = "channel_missing";
+
 /// The channel new accounts from `provider` join: none, or its configured
 /// channel while that accepts sign-ups (exists, enabled, taking sign-ups,
 /// below its account limit). `Err` names why not.
@@ -101,7 +195,7 @@ fn signup_channel(
         return Ok(Ok(None));
     };
     match channels::by_name(c, name)? {
-        None => Ok(Err("channel_missing")),
+        None => Ok(Err(CHANNEL_MISSING)),
         Some(channel) if channels::accepts_signups(c, &channel)? => Ok(Ok(Some(channel.id))),
         Some(_) => Ok(Err("channel_closed")),
     }

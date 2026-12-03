@@ -111,6 +111,10 @@ pub struct AuditView {
     pub actor_name: Option<String>,
     pub action: String,
     pub detail: Option<String>,
+    /// Who made it when that was not an account here, such as an internal
+    /// API token: `internal:<label>[/<site user>]`. Older servers leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,6 +238,7 @@ async fn audit(
                     actor_name: row.actor_name,
                     action: row.action,
                     detail: row.detail,
+                    actor: row.actor_label,
                 })
                 .collect::<Vec<_>>())
         })

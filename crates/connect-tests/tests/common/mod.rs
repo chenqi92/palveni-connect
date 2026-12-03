@@ -78,6 +78,7 @@ impl World {
             },
             relay: relays,
             identity_providers: Vec::new(),
+            internal: None,
         };
         let server = ConnectServer::start(config).await.unwrap();
         Self { dir, server }
