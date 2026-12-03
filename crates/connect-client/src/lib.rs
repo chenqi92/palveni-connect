@@ -18,5 +18,5 @@ pub mod tunnel;
 pub use control::ControlApi;
 pub use error::ClientError;
 pub use tunnel::{
-    Connector, ConnectorOptions, Forward, PathInfo, PathKind, ServiceEndpoint, Tunnel,
+    Connector, ConnectorOptions, Forward, IdleLimits, PathInfo, PathKind, ServiceEndpoint, Tunnel,
 };

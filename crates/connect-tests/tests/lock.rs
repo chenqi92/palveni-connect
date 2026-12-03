@@ -483,7 +483,7 @@ async fn a_forged_owner_grant_cannot_change_an_existing_lock() {
     mallory_claims.client = mallory_phone.identity.public();
     mallory_claims.client_device.clone_from(&mallory_phone.id);
     let refused = raw_tunnel(
-        mallory_phone.connector.endpoint(),
+        &mallory_phone.connector.endpoint().await.unwrap(),
         &reply.node,
         &mallory_claims.sign(&server_key).unwrap(),
         Vec::new(),
@@ -494,7 +494,7 @@ async fn a_forged_owner_grant_cannot_change_an_existing_lock() {
     // For a device the owner did certify: it gets in, and still cannot
     // touch the lock.
     let admitted = raw_tunnel(
-        bob_phone.connector.endpoint(),
+        &bob_phone.connector.endpoint().await.unwrap(),
         &reply.node,
         &forged,
         vec![bob_certificate],

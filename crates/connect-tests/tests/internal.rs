@@ -616,7 +616,14 @@ async fn the_data_relay_limits_each_connection() {
     let alice = world.user("alice", true).await;
     const BULK: usize = 256 * 1024;
     let home = home_node(&world, &alice, vec![bulk_service(BULK).await]).await;
-    let phone = device(&alice, ConnectorOptions { relay_only: true }).await;
+    let phone = device(
+        &alice,
+        ConnectorOptions {
+            relay_only: true,
+            ..ConnectorOptions::default()
+        },
+    )
+    .await;
     allow_data_relay(&alice, "alice").await;
     let data_url = world.server.relays().data[0].url.clone();
     home.wait_for("node homes on the data relay", |status| {

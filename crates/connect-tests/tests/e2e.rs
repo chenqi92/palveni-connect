@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use palveni_connect_client::{ClientError, ConnectorOptions, PathKind};
+use palveni_connect_client::{ClientError, ConnectorOptions, IdleLimits, PathKind};
 use palveni_connect_proto::api::{
     AdminUserPatch, ChannelCreate, ChannelPatch, DataRelayMode, EdgeInvite, EdgePatch,
     GrantRequest, InviteCreate, InviteState, RelayTier, SettingsPatch, ShareRequest,
@@ -96,7 +96,12 @@ async fn owners_reach_their_services_and_nobody_else_does() {
     let reply = alice.grant(&home.id, &request).await.unwrap();
     assert!(reply.node.direct_addrs.is_empty(), "no addresses served");
     assert!(reply.node.relay_url.is_some());
-    let answer = raw_hello(bob_phone.connector.endpoint(), &reply.node, &reply.grant).await;
+    let answer = raw_hello(
+        &bob_phone.connector.endpoint().await.unwrap(),
+        &reply.node,
+        &reply.grant,
+    )
+    .await;
     assert!(
         matches!(
             answer,
@@ -113,7 +118,12 @@ async fn owners_reach_their_services_and_nobody_else_does() {
     let attacker = SecretIdentity::generate().unwrap();
     claims.iss = attacker.public();
     let forged = claims.sign(&attacker).unwrap();
-    let answer = raw_hello(phone.connector.endpoint(), &reply.node, &forged).await;
+    let answer = raw_hello(
+        &phone.connector.endpoint().await.unwrap(),
+        &reply.node,
+        &forged,
+    )
+    .await;
     assert!(
         matches!(
             answer,
@@ -195,7 +205,14 @@ async fn relayed_data_needs_the_data_relay() {
     let services = vec![echo_service().await, bulk_service(BULK).await];
     let home = home_node(&world, &alice, services).await;
     // No direct paths at all: everything has to cross a relay.
-    let phone = device(&alice, ConnectorOptions { relay_only: true }).await;
+    let phone = device(
+        &alice,
+        ConnectorOptions {
+            relay_only: true,
+            ..ConnectorOptions::default()
+        },
+    )
+    .await;
 
     // Data relay off: the tunnel is set up through the signal relay, but
     // the node refuses to carry data without a direct path.
@@ -302,7 +319,14 @@ async fn edge_relays_join_and_carry_tunnels() {
         status.home_relay.as_deref() == Some(data_url.as_str())
     })
     .await;
-    let phone = device(&alice, ConnectorOptions { relay_only: true }).await;
+    let phone = device(
+        &alice,
+        ConnectorOptions {
+            relay_only: true,
+            ..ConnectorOptions::default()
+        },
+    )
+    .await;
     let tunnel = within("open", phone.connector.open(&home.id, None))
         .await
         .unwrap();
@@ -480,7 +504,12 @@ async fn a_compromised_control_server_cannot_open_locked_nodes() {
     claims.client_device = attacker.id.clone();
     let minted = claims.sign(&server_key).unwrap();
     // …and it is refused: no certificate from Alice's lock key names that device.
-    let answer = raw_hello(attacker.connector.endpoint(), &reply.node, &minted).await;
+    let answer = raw_hello(
+        &attacker.connector.endpoint().await.unwrap(),
+        &reply.node,
+        &minted,
+    )
+    .await;
     assert!(
         matches!(
             answer,
@@ -592,6 +621,72 @@ async fn service_endpoints_survive_tunnel_loss_and_share_one_tunnel() {
         matches!(taken, ClientError::PortInUse(p) if p == port.port()),
         "{taken:?}"
     );
+    home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_tunnels_and_the_endpoint_close_and_come_back() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    let home = home_node(&world, &alice, vec![echo_service().await]).await;
+    let idle = IdleLimits {
+        tunnel: Duration::from_millis(600),
+        endpoint: Duration::from_millis(600),
+        check: Duration::from_millis(100),
+    };
+    let phone = device(
+        &alice,
+        ConnectorOptions {
+            idle,
+            ..ConnectorOptions::default()
+        },
+    )
+    .await;
+    let echo = phone
+        .connector
+        .serve(&home.id, "echo", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let port = echo.local_addr();
+
+    // A connection that stays open keeps the tunnel, however quiet it is.
+    let mut held = tokio::net::TcpStream::connect(port).await.unwrap();
+    held.write_all(b"held").await.unwrap();
+    let mut answer = [0u8; 4];
+    within("first echo", held.read_exact(&mut answer))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    held.write_all(b"kept").await.unwrap();
+    within("echo on the held connection", held.read_exact(&mut answer))
+        .await
+        .unwrap();
+    assert_eq!(&answer, b"kept");
+    assert!(phone.connector.is_bound().await);
+    drop(held);
+
+    // Unused, the tunnel closes, and then the endpoint.
+    home.wait_for("idle tunnel closed", |status| status.tunnels == 0)
+        .await;
+    within("idle endpoint closed", async {
+        while phone.connector.is_bound().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    // The next connection binds a new endpoint and opens a new tunnel; the
+    // port stays the same.
+    assert_eq!(echo.local_addr(), port);
+    assert_eq!(echo_via(port, b"back").await, b"back");
+    assert!(phone.connector.is_bound().await);
+
+    // Going to the background closes both at once; both come back on use.
+    phone.connector.close_tunnels().await;
+    assert!(!phone.connector.is_bound().await);
+    assert_eq!(echo_via(port, b"again").await, b"again");
     home.node.shutdown().await;
 }
 

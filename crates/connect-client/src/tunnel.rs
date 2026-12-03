@@ -5,11 +5,16 @@
 //! either as raw streams ([`Tunnel::open_stream`]) or, for existing network
 //! code, through a loopback port ([`Tunnel::forward`]): a media library at
 //! `http://127.0.0.1:<port>` behaves as if it were on the local network.
+//!
+//! Nothing stays busy while the app does not use a node: a shared tunnel
+//! with no stream open for a while is closed, and once no tunnel is left the
+//! endpoint itself (its relay connection and path probing) is closed too.
+//! Both come back on the next connection (see [`IdleLimits`]).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
@@ -44,18 +49,206 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct ConnectorOptions {
     /// Never use direct paths (for tests of the relay rules).
     pub relay_only: bool,
+    pub idle: IdleLimits,
+}
+
+/// When idle parts of a [`Connector`] are closed. They reopen on demand, at
+/// the cost of a new grant and handshake (about a second) on the next
+/// connection.
+#[derive(Debug, Clone, Copy)]
+pub struct IdleLimits {
+    /// A shared tunnel ([`Connector::tunnel`]) with no stream open for this
+    /// long is closed. A tunnel that cannot carry data (no direct path and
+    /// no relay allowance) has no streams, so it does not linger either.
+    pub tunnel: Duration,
+    /// With no tunnel open for this long, the endpoint is closed: no relay
+    /// connection, no path probing, no keep-alives.
+    pub endpoint: Duration,
+    /// How often the connector looks.
+    pub check: Duration,
+}
+
+impl Default for IdleLimits {
+    fn default() -> Self {
+        Self {
+            tunnel: Duration::from_secs(180),
+            endpoint: Duration::from_secs(60),
+            check: Duration::from_secs(10),
+        }
+    }
 }
 
 /// This device's endpoint plus its control-server session.
 #[derive(Debug, Clone)]
 pub struct Connector {
-    endpoint: Endpoint,
+    transport: Arc<Transport>,
     api: ControlApi,
     device_id: String,
     certificates: Arc<RwLock<Vec<String>>>,
     /// One shared tunnel per node, for [`Connector::tunnel`].
     shared: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Tunnel>>>,
+    /// Every tunnel opened here, shared or not, to tell whether the endpoint
+    /// is still in use.
+    tunnels: Arc<Mutex<Vec<Weak<TunnelShared>>>>,
     relay_only: bool,
+    _idle: Arc<AbortOnDrop>,
+}
+
+/// The QUIC endpoint, bound on demand and closed while idle. The device
+/// key stays the same, so the node sees the same device either way.
+struct Transport {
+    secret: SecretKey,
+    relays: Vec<RelayUrl>,
+    relay_only: bool,
+    endpoint: tokio::sync::Mutex<Option<Endpoint>>,
+    /// The last time a tunnel was open or being opened.
+    last_used: Mutex<Instant>,
+    /// Tunnels being opened right now.
+    opening: AtomicUsize,
+    /// [`Connector::close`] was called: never bind again.
+    closed: AtomicBool,
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transport")
+            .field("relays", &self.relays)
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transport {
+    /// The live endpoint, binding a new one if it was closed while idle.
+    async fn endpoint(&self) -> Result<Endpoint, ClientError> {
+        let mut slot = self.endpoint.lock().await;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ClientError::Closed("the connector was closed".into()));
+        }
+        if let Some(endpoint) = slot.as_ref()
+            && !endpoint.is_closed()
+        {
+            return Ok(endpoint.clone());
+        }
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(self.secret.clone())
+            .relay_mode(if self.relays.is_empty() {
+                RelayMode::Disabled
+            } else {
+                RelayMode::custom(self.relays.clone())
+            });
+        if self.relay_only {
+            builder = builder.clear_ip_transports();
+        }
+        let endpoint = builder.bind().await.map_err(ClientError::transport)?;
+        self.touch();
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    /// The endpoint if one is bound; never binds.
+    async fn current(&self) -> Option<Endpoint> {
+        self.endpoint.lock().await.clone()
+    }
+
+    /// Closes the endpoint; the next [`Transport::endpoint`] binds again.
+    async fn release(&self) {
+        let endpoint = self.endpoint.lock().await.take();
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
+        }
+    }
+
+    /// Closes the endpoint if nothing has used it for `limit` and no tunnel
+    /// is being opened. Checked under the endpoint's lock: a tunnel that
+    /// starts opening now waits and then binds a new endpoint.
+    async fn release_if_idle(&self, limit: Duration) -> bool {
+        let mut slot = self.endpoint.lock().await;
+        if slot.is_none() || self.opening.load(Ordering::SeqCst) > 0 || self.idle_for() < limit {
+            return false;
+        }
+        if let Some(endpoint) = slot.take() {
+            endpoint.close().await;
+        }
+        true
+    }
+
+    fn touch(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+    }
+}
+
+/// Counts a tunnel being opened, so the endpoint is not closed under it.
+struct Opening(Arc<Transport>);
+
+impl Opening {
+    fn new(transport: &Arc<Transport>) -> Self {
+        transport.opening.fetch_add(1, Ordering::SeqCst);
+        transport.touch();
+        Self(transport.clone())
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.opening.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type SharedTunnels = tokio::sync::Mutex<std::collections::HashMap<String, Tunnel>>;
+
+/// Closes idle shared tunnels, then the endpoint once nothing uses it.
+/// Holds only weak references: it ends with the connector.
+async fn watch_idle(
+    transport: Weak<Transport>,
+    shared: Weak<SharedTunnels>,
+    tunnels: Weak<Mutex<Vec<Weak<TunnelShared>>>>,
+    limits: IdleLimits,
+) {
+    loop {
+        sleep(limits.check).await;
+        let (Some(transport), Some(shared), Some(tunnels)) =
+            (transport.upgrade(), shared.upgrade(), tunnels.upgrade())
+        else {
+            return;
+        };
+        // Holding the shared map keeps `Connector::tunnel` from opening a
+        // tunnel on an endpoint that is about to close.
+        let mut shared = shared.lock().await;
+        shared.retain(|_, tunnel| !tunnel.is_closed());
+        let idle: Vec<String> = shared
+            .iter()
+            .filter(|(_, tunnel)| tunnel.idle_for() >= limits.tunnel)
+            .map(|(node, _)| node.clone())
+            .collect();
+        for node in idle {
+            if let Some(tunnel) = shared.remove(&node) {
+                debug!(%node, "closing an idle tunnel");
+                tunnel.close();
+            }
+        }
+        let in_use = {
+            let mut tunnels = tunnels.lock().unwrap_or_else(PoisonError::into_inner);
+            tunnels.retain(|tunnel| tunnel.upgrade().is_some_and(|tunnel| !tunnel.is_closed()));
+            !tunnels.is_empty()
+        };
+        if in_use {
+            transport.touch();
+        } else if transport.release_if_idle(limits.endpoint).await {
+            debug!("closed the idle endpoint");
+        }
+    }
 }
 
 impl Connector {
@@ -77,24 +270,34 @@ impl Connector {
             .iter()
             .filter_map(|relay| relay.url.parse().ok())
             .collect();
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&identity.secret_bytes()))
-            .relay_mode(if urls.is_empty() {
-                RelayMode::Disabled
-            } else {
-                RelayMode::custom(urls)
-            });
-        if options.relay_only {
-            builder = builder.clear_ip_transports();
-        }
-        let endpoint = builder.bind().await.map_err(ClientError::transport)?;
+        let transport = Arc::new(Transport {
+            secret: SecretKey::from_bytes(&identity.secret_bytes()),
+            relays: urls,
+            relay_only: options.relay_only,
+            endpoint: tokio::sync::Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+            opening: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        // Bind now, so a broken network setup shows up here.
+        transport.endpoint().await?;
+        let shared: Arc<SharedTunnels> = Arc::default();
+        let tunnels: Arc<Mutex<Vec<Weak<TunnelShared>>>> = Arc::default();
+        let idle = tokio::spawn(watch_idle(
+            Arc::downgrade(&transport),
+            Arc::downgrade(&shared),
+            Arc::downgrade(&tunnels),
+            options.idle,
+        ));
         Ok(Self {
-            endpoint,
+            transport,
             api,
             device_id: device_id.to_owned(),
             certificates: Arc::new(RwLock::new(Vec::new())),
-            shared: Arc::default(),
+            shared,
+            tunnels,
             relay_only: options.relay_only,
+            _idle: Arc::new(AbortOnDrop(idle)),
         })
     }
 
@@ -205,8 +408,9 @@ impl Connector {
         }
     }
 
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    /// The device's endpoint, bound again if it was closed while idle.
+    pub async fn endpoint(&self) -> Result<Endpoint, ClientError> {
+        self.transport.endpoint().await
     }
 
     pub fn api(&self) -> &ControlApi {
@@ -220,32 +424,43 @@ impl Connector {
         node_id: &str,
         services: Option<ServiceScope>,
     ) -> Result<Tunnel, ClientError> {
+        // Boxed: dialing holds a lot of state, and every caller awaits this.
+        Box::pin(self.open_boxed(node_id, services)).await
+    }
+
+    async fn open_boxed(
+        &self,
+        node_id: &str,
+        services: Option<ServiceScope>,
+    ) -> Result<Tunnel, ClientError> {
         let request = GrantRequest {
             device_id: self.device_id.clone(),
             services: services.clone(),
         };
+        let _opening = Opening::new(&self.transport);
+        let endpoint = self.transport.endpoint().await?;
         let mut reply = self.api.grant(node_id, &request).await?;
         // A node that has just started may not have published its home relay
         // yet; without it (or an address the transport still remembers)
         // there is nothing to dial, so wait for it briefly.
         for _ in 0..UNPUBLISHED_NODE_RETRIES {
-            if self.has_route(&reply.node).await {
+            if self.has_route(&endpoint, &reply.node).await {
                 break;
             }
             sleep(Duration::from_secs(1)).await;
             reply = self.api.grant(node_id, &request).await?;
         }
-        if !self.has_route(&reply.node).await {
+        if !self.has_route(&endpoint, &reply.node).await {
             return Err(ClientError::Timeout(
                 "the node has not published a relay yet; it may be starting or offline",
             ));
         }
-        let connection = match self.dial(&reply.node).await {
+        let connection = match self.dial(&endpoint, &reply.node).await {
             Ok(connection) => connection,
             Err(first) => {
                 debug!(node = node_id, error = %first, "dial failed, retrying with fresh addresses");
                 reply = self.api.grant(node_id, &request).await?;
-                self.dial(&reply.node).await?
+                self.dial(&endpoint, &reply.node).await?
             }
         };
         let (mut send, mut recv) = connection
@@ -292,9 +507,15 @@ impl Connector {
             ),
             relay: AtomicBool::new(reply.relay),
             cancel: CancellationToken::new(),
-            opened: std::time::Instant::now(),
+            opened: Instant::now(),
             relay_only: self.relay_only,
+            active: AtomicUsize::new(0),
+            last_active: Mutex::new(Instant::now()),
         });
+        self.tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&shared));
         let renewal = tokio::spawn(renew(shared.clone(), self.api.clone(), request, send, recv));
         Ok(Tunnel {
             shared,
@@ -304,14 +525,14 @@ impl Connector {
 
     /// Whether a node can be dialed: a home relay, an address from an older
     /// control server, or a direct address the transport still remembers.
-    async fn has_route(&self, node: &NodeDial) -> bool {
+    async fn has_route(&self, endpoint: &Endpoint, node: &NodeDial) -> bool {
         if node.relay_url.is_some() || !node.direct_addrs.is_empty() {
             return true;
         }
         let Ok(id) = EndpointId::from_bytes(node.endpoint_id.as_bytes()) else {
             return false;
         };
-        self.endpoint.remote_info(id).await.is_some_and(|known| {
+        endpoint.remote_info(id).await.is_some_and(|known| {
             known
                 .into_addrs()
                 .any(|info| matches!(info.into_addr(), TransportAddr::Ip(_)))
@@ -324,7 +545,7 @@ impl Connector {
     /// the transport still knows from an earlier connection (learned from
     /// the node itself, kept in memory only) are tried again right away, so
     /// a reconnect need not wait for a new round of hole punching.
-    async fn dial(&self, node: &NodeDial) -> Result<Connection, ClientError> {
+    async fn dial(&self, endpoint: &Endpoint, node: &NodeDial) -> Result<Connection, ClientError> {
         let id = EndpointId::from_bytes(node.endpoint_id.as_bytes())
             .map_err(|error| ClientError::Invalid(error.to_string()))?;
         let mut addr = EndpointAddr::new(id);
@@ -337,7 +558,7 @@ impl Connector {
                 addr = addr.with_ip_addr(direct);
             }
         }
-        if let Some(known) = self.endpoint.remote_info(id).await {
+        if let Some(known) = endpoint.remote_info(id).await {
             for info in known.into_addrs() {
                 if let TransportAddr::Ip(direct) = info.into_addr() {
                     addr = addr.with_ip_addr(direct);
@@ -345,31 +566,55 @@ impl Connector {
             }
         }
 
-        timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, wire::ALPN))
+        timeout(CONNECT_TIMEOUT, endpoint.connect(addr, wire::ALPN))
             .await
             .map_err(|_| ClientError::Timeout("cannot reach the node"))?
             .map_err(ClientError::transport)
     }
 
-    /// Closes every shared tunnel but keeps the endpoint: service endpoints
-    /// open new tunnels on their next connection.
+    /// Closes every shared tunnel, and the endpoint too unless a tunnel
+    /// opened with [`Connector::open`] still uses it. Service endpoints open
+    /// both again on their next connection; meanwhile nothing keeps the
+    /// network busy (call it when the app goes to the background for good).
     pub async fn close_tunnels(&self) {
-        for (_, tunnel) in self.shared.lock().await.drain() {
+        let mut shared = self.shared.lock().await;
+        for (_, tunnel) in shared.drain() {
             tunnel.close();
         }
+        if !self.has_live_tunnels() {
+            self.transport.release_if_idle(Duration::ZERO).await;
+        }
+    }
+
+    /// Whether the endpoint is bound right now (it is closed while idle).
+    pub async fn is_bound(&self) -> bool {
+        self.transport
+            .current()
+            .await
+            .is_some_and(|endpoint| !endpoint.is_closed())
+    }
+
+    fn has_live_tunnels(&self) -> bool {
+        let mut tunnels = self.tunnels.lock().unwrap_or_else(PoisonError::into_inner);
+        tunnels.retain(|tunnel| tunnel.upgrade().is_some_and(|tunnel| !tunnel.is_closed()));
+        !tunnels.is_empty()
     }
 
     /// Tells the transport the network changed (Wi-Fi to cellular, back from
     /// the background), so it re-checks paths now instead of after a timeout.
+    /// Nothing to do while the endpoint is closed: the next one starts fresh.
     pub async fn network_changed(&self) {
-        self.endpoint.network_change().await;
+        if let Some(endpoint) = self.transport.current().await {
+            endpoint.network_change().await;
+        }
     }
 
     /// Closes the tunnels and the endpoint; nothing served by this connector
     /// works afterwards.
     pub async fn close(&self) {
+        self.transport.closed.store(true, Ordering::Relaxed);
         self.close_tunnels().await;
-        self.endpoint.close().await;
+        self.transport.release().await;
     }
 }
 
@@ -381,6 +626,12 @@ fn closed_reason(connection: &Connection, fallback: &str) -> ClientError {
 }
 
 struct AbortOnDrop(JoinHandle<()>);
+
+impl std::fmt::Debug for AbortOnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AbortOnDrop")
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -399,8 +650,12 @@ struct TunnelShared {
     cancel: CancellationToken,
     /// When the tunnel opened, and whether direct paths are impossible
     /// (the connector was told never to use them).
-    opened: std::time::Instant,
+    opened: Instant,
     relay_only: bool,
+    /// Streams carrying a connection right now, and when the last one
+    /// opened or ended: a shared tunnel idle for long is closed.
+    active: AtomicUsize,
+    last_active: Mutex<Instant>,
 }
 
 impl TunnelShared {
@@ -408,6 +663,35 @@ impl TunnelShared {
         unix_now()
             .checked_add_signed(self.clock_offset.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
+    fn touch(&self) {
+        *self
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+}
+
+/// Marks a stream of a tunnel as in use for as long as it is held.
+struct StreamActivity(Arc<TunnelShared>);
+
+impl StreamActivity {
+    fn new(shared: &Arc<TunnelShared>) -> Self {
+        shared.active.fetch_add(1, Ordering::SeqCst);
+        shared.touch();
+        Self(shared.clone())
+    }
+}
+
+impl Drop for StreamActivity {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -506,6 +790,22 @@ impl Tunnel {
         self.shared.expires_at.load(Ordering::Relaxed)
     }
 
+    /// How long no stream has been open on this tunnel (zero while one is).
+    pub fn idle_for(&self) -> Duration {
+        if self.shared.active.load(Ordering::SeqCst) > 0 {
+            return Duration::ZERO;
+        }
+        self.shared
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+    }
+
+    fn activity(&self) -> StreamActivity {
+        StreamActivity::new(&self.shared)
+    }
+
     pub fn path(&self) -> PathInfo {
         let paths = self.shared.connection.paths();
         let selected = paths.iter().find(|path| path.is_selected());
@@ -584,6 +884,7 @@ impl Tunnel {
         &self,
         service: &str,
     ) -> Result<(SendStream, RecvStream), ClientError> {
+        self.shared.touch();
         let connection = &self.shared.connection;
         let (mut send, mut recv) = connection
             .open_bi()
@@ -631,6 +932,7 @@ impl Tunnel {
                 tokio::spawn(async move {
                     match tunnel.open_stream(&service).await {
                         Ok((send, recv)) => {
+                            let _activity = tunnel.activity();
                             let mut quic = tokio::io::join(recv, send);
                             if let Err(error) =
                                 tokio::io::copy_bidirectional(&mut tcp, &mut quic).await
@@ -766,18 +1068,21 @@ impl EndpointState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
     }
 
-    /// Opens a stream, retrying once on a fresh tunnel if the shared one died.
-    async fn open_stream(&self) -> Result<(SendStream, RecvStream), ClientError> {
+    /// Opens a stream, retrying once on a fresh tunnel if the shared one
+    /// died. The tunnel counts as in use while the activity is held.
+    async fn open_stream(&self) -> Result<(StreamActivity, SendStream, RecvStream), ClientError> {
         let tunnel = self.connector.tunnel(&self.node_id).await?;
-        match tunnel.open_stream(&self.service).await {
-            Ok(stream) => Ok(stream),
+        let (tunnel, (send, recv)) = match tunnel.open_stream(&self.service).await {
+            Ok(stream) => (tunnel, stream),
             Err(ClientError::Closed(_) | ClientError::Timeout(_)) => {
                 self.connector.drop_tunnel(&self.node_id).await;
                 let tunnel = self.connector.tunnel(&self.node_id).await?;
-                tunnel.open_stream(&self.service).await
+                let stream = tunnel.open_stream(&self.service).await?;
+                (tunnel, stream)
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        Ok((tunnel.activity(), send, recv))
     }
 }
 
@@ -827,7 +1132,7 @@ impl ServiceEndpoint {
                 let state = task_state.clone();
                 tokio::spawn(async move {
                     match state.open_stream().await {
-                        Ok((send, recv)) => {
+                        Ok((_activity, send, recv)) => {
                             let mut quic = tokio::io::join(recv, send);
                             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut quic).await;
                         }

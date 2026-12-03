@@ -80,6 +80,7 @@ sequenceDiagram
 4. The app dials the node through the relay. Inside that end-to-end encrypted connection the two ends tell each other their addresses, then send packets to each other; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
 5. The node checks the grant offline against the server key it pinned at enrollment, checks that it names the key the QUIC handshake just authenticated, and forwards each stream to the service it names, and only to the services listed in its configuration.
 6. If no direct path can be found (for example both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at media speed, up to the relay's per-connection limit (50 Mbit/s by default).
+7. Nothing stays busy while the app does not use a node: a tunnel with no connection for three minutes is closed, and a minute after the last tunnel the device's endpoint goes too (no relay connection, no keep-alives). The next connection opens both again in about a second, on the same loopback port.
 
 ## Architecture
 

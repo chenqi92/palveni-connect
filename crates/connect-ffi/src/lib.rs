@@ -751,8 +751,10 @@ impl ConnectClient {
         Ok(node_lock(&lock))
     }
 
-    /// Closes every tunnel (for example when the app goes to the background
-    /// for good); service endpoints reopen them on their next connection.
+    /// Closes every tunnel and the network endpoint (for example when the
+    /// app goes to the background for good); service endpoints reopen both
+    /// on their next connection. Idle tunnels and an unused endpoint also
+    /// close on their own while the app runs.
     pub async fn close_tunnels(&self) {
         if let Some(connector) = self.connector.lock().await.as_ref() {
             connector.close_tunnels().await;
