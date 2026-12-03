@@ -625,8 +625,10 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     func changeNodeLock(nodeId: String, lockSecret: Data, publicKeys: [String]) async throws  -> ConnectNodeLock
     
     /**
-     * Closes every tunnel (for example when the app goes to the background
-     * for good); service endpoints reopen them on their next connection.
+     * Closes every tunnel and the network endpoint (for example when the
+     * app goes to the background for good); service endpoints reopen both
+     * on their next connection. Idle tunnels and an unused endpoint also
+     * close on their own while the app runs.
      */
     func closeTunnels() async 
     
@@ -857,8 +859,10 @@ open func changeNodeLock(nodeId: String, lockSecret: Data, publicKeys: [String])
 }
     
     /**
-     * Closes every tunnel (for example when the app goes to the background
-     * for good); service endpoints reopen them on their next connection.
+     * Closes every tunnel and the network endpoint (for example when the
+     * app goes to the background for good); service endpoints reopen both
+     * on their next connection. Idle tunnels and an unused endpoint also
+     * close on their own while the app runs.
      */
 open func closeTunnels()async   {
     return
@@ -3170,7 +3174,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_change_node_lock() != 60604) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_close_tunnels() != 1711) {
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_close_tunnels() != 62088) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_create_enroll_key() != 37502) {
