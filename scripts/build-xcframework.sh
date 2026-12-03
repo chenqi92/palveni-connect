@@ -59,6 +59,10 @@ for platform in $PLATFORMS; do
   inputs=()
   for triple in $(triples "$platform"); do inputs+=("target/$triple/release/$LIB"); done
   lipo -create "${inputs[@]}" -output "$WORK/$platform/$LIB"
+  # Rust's prebuilt standard library carries debug info, about four fifths of
+  # each library. Drop the debug sections but keep the symbol names, so crash
+  # reports still name Rust functions. KEEP_DEBUG_INFO=1 keeps everything.
+  if [ "${KEEP_DEBUG_INFO:-0}" != 1 ]; then xcrun strip -S "$WORK/$platform/$LIB"; fi
   args+=(-library "$WORK/$platform/$LIB" -headers "$WORK/headers")
 done
 rm -rf "$PACKAGE/PalveniConnectFFI.xcframework"
