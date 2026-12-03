@@ -196,8 +196,10 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 - App 以远程包的方式引用，固定到某个发布版本；SwiftPM 会下载那个版本附带的 XCFramework：
 
   ```swift
-  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.0")
+  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.1")
   ```
+
+- tvOS 模拟器的切片只有 arm64：Rust 没有 x86_64 tvOS 模拟器的预编译标准库。tvOS App 的目标（以及挂在它上面的测试目标）要设 `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`，否则面向通用 tvOS 模拟器的构建会链接失败。真机和 iOS 模拟器不受影响。
 
 **节点锁**：上了锁的节点只接受带着主人锁密钥签发的证书的设备，所以 App 应当默认给每个节点上锁：
 

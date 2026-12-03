@@ -177,8 +177,10 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 Apps add it as a remote package pinned to a release; SwiftPM downloads the XCFramework attached to that release:
 
 ```swift
-.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.0")
+.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.1")
 ```
+
+The tvOS Simulator slice is arm64 only: Rust ships no prebuilt standard library for x86_64 tvOS simulators. A tvOS app target (and a test target hosted by it) sets `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`, or generic tvOS Simulator builds fail to link. Devices and the iOS Simulator are not affected.
 
 **Locked nodes.** A locked node admits a device only with a certificate from one of its owner's lock keys, so apps should lock every node by default:
 
