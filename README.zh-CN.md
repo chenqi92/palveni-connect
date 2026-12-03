@@ -185,17 +185,24 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 - `ConnectClient` 负责登录、设备、节点和分享。`ConnectClient.serve` 返回 `ServiceEndpoint`：每个节点和服务一个本机回环端口，进程存活期间不变，带 `warmUp()`、`path()` 和 `stop()`。
 - `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里；`signIn(…)` 和 `signUp(…, inviteCode:…)` 负责登录或注册、注册本机设备并把两者存好。`serverInfo().invites` 告诉 App 要不要显示邀请码输入框。
 - 访问 HTTPS 服务时连本机回环端口，证书按服务自己的主机名校验。
+- App 以远程包的方式引用，固定到某个发布版本；SwiftPM 会下载那个版本附带的 XCFramework：
+
+  ```swift
+  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.0")
+  ```
 
 **节点锁**：节点开了锁时，设备还需要主人用锁密钥签的证书，签发命令是 `palveni-connect-cli lock sign --key lock.key --device <设备公钥>`。App 通过 `Connector::set_certificates` 带上证书。
 
 ## 部署
 
-`linux/amd64` 与 `linux/arm64` 两种架构的镜像计划由 GitHub Actions 发布：
+每次发布都会推送 `linux/amd64` 与 `linux/arm64` 两种架构的镜像（见[发布](#发布)）：
 
-- `ghcr.io/chenqi92/palveni-connect`：控制端、边缘中转
-- `ghcr.io/chenqi92/palveni-node`：家庭节点
+| 镜像 | GHCR | Docker Hub |
+|---|---|---|
+| 控制端、边缘中转 | `ghcr.io/chenqi92/palveni-connect` | `palveni/palveni-connect` |
+| 家庭节点 | `ghcr.io/chenqi92/palveni-node` | `palveni/palveni-node` |
 
-发布之前可以在本地构建：`docker build --target connect -t ghcr.io/chenqi92/palveni-connect .`，以及 `docker build --target node -t ghcr.io/chenqi92/palveni-node .`。
+自己构建：`docker build --target connect -t palveni-connect .`（家庭节点用 `--target node`）。
 
 示例在 [`deploy/`](deploy)：`compose.yaml`、`connect.toml`、`edge.toml`、`node.toml`。
 
@@ -215,13 +222,31 @@ PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile 
 | 端口 | 协议 | 用途 |
 |---|---|---|
 | 7270 | TCP | 接口；只监听本机，前面放 TLS 反向代理 |
-| 3340 / 3341 | TCP | 信令中转（HTTP 用于网络门户探测 / HTTPS） |
+| 3340 / 3341 | TCP | 信令中转（HTTP / HTTPS） |
 | 7842 | UDP | QUIC 地址探测（保持这个端口号） |
 | 3350 / 3351 | TCP | 数据中转（打开之前不会被使用） |
 
 家庭节点要用 `network_mode: host`：直连要用宿主机的 UDP，转发的目标通常也在局域网里。
 
+客户端用中转主机 80 端口上的 `http://<中转主机>/generate_204` 检测网络门户。如果这台主机的 80 端口已经被反向代理占用，请把这一个路径转给中转的 HTTP 端口（3340），否则会误报网络门户。
+
+中转的端口都可以在配置里改（中转地址里带着 HTTPS 端口），只有 7842/UDP 是客户端默认的，不要改。
+
 ## 管理
+
+### 终端管理界面
+
+终端界面在控制端服务器上运行，直接读数据库，不开任何端口，日常管理都在这里做：
+
+```sh
+palveni-connect console                          # 语言跟随 LANG；也可以 --lang zh 或 --lang en
+docker exec -it <容器名> palveni-connect console --lang zh   # 服务端跑在 Docker 里时
+docker compose -f deploy/compose.yaml exec connect palveni-connect console
+```
+
+页面：概览、账号、渠道、节点、边缘中转、设置、审计。`Tab`、`←`、`→` 或 `1`–`7` 换页，`↑`、`↓` 选择，`L` 切换语言，`q` 退出；每页最下面一行列出这一页能做的操作（建渠道和邀请码、改中转模式、邀请边缘中转、改设置等）。
+
+### 命令
 
 ```sh
 palveni-connect console                          # 终端管理界面，在服务器上运行
@@ -365,6 +390,16 @@ cargo test --workspace                       # 单元测试，以及本机上的
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
+
+### 发布
+
+发布由人手动触发：**Actions → Release → Run workflow**，填版本号，例如 `0.2.0`。
+
+- 工作流先跑全部检查并构建所有产物：Apple 的 XCFramework 在 macOS 上构建，两个镜像分别在原生的 amd64 和 arm64 机器上编译。
+- 全部成功后才提交版本号、打标签 `v<版本>`、建 GitHub Release（附 XCFramework）并给镜像打标签。构建失败不会留下标签、Release 或镜像标签。
+- 勾选「只构建不发布」时只做检查和构建。
+
+Docker Hub 需要在仓库里配置 Secret `DOCKERHUB_TOKEN`（有推送权限的访问令牌）；用户名默认 `palveni`，可以用仓库变量 `DOCKERHUB_USERNAME` 改。没有这个 Secret 时只推 GHCR。GHCR 上新建的镜像默认是私有的，第一次发布后要在镜像设置里改成公开。
 
 `crates/connect-tests` 在一个进程里启动控制端、中转、家庭节点和客户端，经真实中转跑真实的 QUIC 隧道。覆盖的场景有：
 
