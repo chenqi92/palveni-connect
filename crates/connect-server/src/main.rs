@@ -5,8 +5,9 @@
 //! while the server is running (SQLite WAL); the server re-checks relay
 //! access within 15 seconds and edges within one heartbeat.
 
+use std::ffi::OsString;
 use std::io::{BufRead as _, IsTerminal as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -33,6 +34,7 @@ struct Cli {
     #[arg(
         long,
         short,
+        global = true,
         env = "PALVENI_CONNECT_CONFIG",
         default_value = "connect.toml"
     )]
@@ -232,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info,iroh_relay=warn".into()),
         )
         .init();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(arguments(std::env::args_os()));
     if let Command::Relay { edge_config, join } = cli.command {
         return relay(EdgeConfig::load(&edge_config)?, join).await;
     }
@@ -533,4 +535,46 @@ fn settings_command(config: &Config, command: SettingsCommand) -> anyhow::Result
     };
     println!("{}", serde_json::to_string_pretty(&current)?);
     Ok(())
+}
+
+/// `palc` (a link to this binary, as in the container image) is short for
+/// `palveni-connect console`: its arguments go to the console.
+fn arguments(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    let alias = args
+        .first()
+        .and_then(|program| Path::new(program).file_stem())
+        .is_some_and(|name| name == "palc");
+    if alias {
+        args.insert(1, "console".into());
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(arguments(args.iter().map(OsString::from))).unwrap()
+    }
+
+    #[test]
+    fn palc_opens_the_console() {
+        let cli = parse(&["/usr/local/bin/palc", "--lang", "zh", "-c", "/etc/c.toml"]);
+        assert!(matches!(cli.command, Command::Console { lang: Some(ref lang) } if lang == "zh"));
+        assert_eq!(cli.config, PathBuf::from("/etc/c.toml"));
+        assert!(matches!(
+            parse(&["palc"]).command,
+            Command::Console { lang: None }
+        ));
+        assert!(matches!(
+            parse(&["palveni-connect", "serve"]).command,
+            Command::Serve
+        ));
+        assert!(matches!(
+            parse(&["palveni-connect", "console", "--config", "x.toml"]).command,
+            Command::Console { .. }
+        ));
+    }
 }

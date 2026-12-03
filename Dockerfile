@@ -38,6 +38,10 @@ CMD ["run"]
 # ---- 3b. 控制端 / 边缘中转（默认目标） ----
 FROM runtime AS connect
 COPY --from=build /usr/local/bin/palveni-connect /usr/local/bin/palveni-connect
+# palc 是 palveni-connect console 的简写：docker exec -it <容器> palc
+USER root
+RUN ln -s palveni-connect /usr/local/bin/palc
+USER 1000:1000
 ENV PALVENI_CONNECT_CONFIG=/etc/palveni-connect/connect.toml
 # 7270 接口（放在 TLS 反向代理后面）；3340/3341 信令中转；7842/udp 地址探测；
 # 3350/3351 数据中转（在设置里打开之前谁也用不了）。

@@ -239,10 +239,12 @@ PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile 
 终端界面在控制端服务器上运行，直接读数据库，不开任何端口，日常管理都在这里做：
 
 ```sh
-palveni-connect console                          # 语言跟随 LANG；也可以 --lang zh 或 --lang en
-docker exec -it <容器名> palveni-connect console --lang zh   # 服务端跑在 Docker 里时
-docker compose -f deploy/compose.yaml exec connect palveni-connect console
+palc                                             # palveni-connect console 的简写
+palveni-connect console --lang zh                # 语言跟随 LANG；也可以 --lang zh 或 --lang en
+docker exec -it <容器名> palc                    # 在容器里
 ```
+
+服务端跑在 Docker 里时，在主机上装一次 [`deploy/palc`](deploy/palc)（`sudo install -m 755 deploy/palc /usr/local/bin/palc`）。之后在主机上直接输入 `palc`，它会找到控制端容器并打开管理界面；主机的 `LANG` 是中文时界面默认中文。
 
 页面：概览、账号、渠道、节点、边缘中转、设置、审计。`Tab`、`←`、`→` 或 `1`–`7` 换页，`↑`、`↓` 选择，`L` 切换语言，`q` 退出；每页最下面一行列出这一页能做的操作（建渠道和邀请码、改中转模式、邀请边缘中转、改设置等）。
 

@@ -221,10 +221,12 @@ The relay ports can be changed in the configuration (the relay URL carries the H
 The console runs on the control server, reads the database directly and opens no port. It is the place for day-to-day administration:
 
 ```sh
-palveni-connect console                          # language follows LANG; --lang en or --lang zh
-docker exec -it <container> palveni-connect console --lang zh   # when the server runs in Docker
-docker compose -f deploy/compose.yaml exec connect palveni-connect console
+palc                                             # short for `palveni-connect console`
+palveni-connect console --lang zh                # language follows LANG; --lang en or --lang zh
+docker exec -it <container> palc                 # inside the container image
 ```
+
+When the server runs in Docker, install [`deploy/palc`](deploy/palc) on the host once (`sudo install -m 755 deploy/palc /usr/local/bin/palc`); `palc` then finds the control server's container and opens the console in it, in Chinese when the host's `LANG` is Chinese.
 
 Pages: overview, accounts, registration channels, nodes, edge relays, settings, audit log. `Tab`/`←`/`→` or `1`–`7` switch pages, `↑`/`↓` select, `L` switches the language, `q` quits; the bottom line of each page lists its own actions (creating channels and invite codes, relay modes, inviting edges, settings).
 
