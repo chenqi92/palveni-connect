@@ -9,6 +9,7 @@ use palveni_connect_proto::{SecretIdentity, ServiceScope, verify_grant};
 use rusqlite::Connection;
 
 use super::*;
+use crate::ops::identities;
 use crate::policy::{RelayTier, relay_admission};
 use crate::store::{Store, challenges, settings, users};
 
@@ -759,4 +760,112 @@ fn accounts_have_device_quotas() {
         register_device(c, &alice, &request, NOW)
     });
     assert!(matches!(result, Err(Error::Conflict(_))));
+}
+
+fn provider(signup: bool, relay: bool) -> (crate::config::IdentityProvider, SecretIdentity) {
+    let key = SecretIdentity::from_secret_bytes(&[77; 32]);
+    let provider = crate::config::IdentityProvider {
+        id: "primuse-ai".into(),
+        public_key: key.public(),
+        issuer: None,
+        audience: "palveni-connect".into(),
+        allow_signup: signup,
+        relay_from_ticket: relay,
+    };
+    (provider, key)
+}
+
+fn ticket_claims(
+    sub: &str,
+    jti: &str,
+    relay: Option<bool>,
+) -> palveni_connect_proto::ticket::TicketClaims {
+    palveni_connect_proto::ticket::TicketClaims {
+        iss: "primuse-ai".into(),
+        aud: "palveni-connect".into(),
+        sub: sub.into(),
+        iat: NOW,
+        exp: NOW + 300,
+        jti: jti.into(),
+        app: Some("primuse".into()),
+        plan: Some("plus".into()),
+        tier: Some(100),
+        relay,
+    }
+}
+
+#[test]
+fn provider_tickets_sign_in_once_each_and_follow_the_ticket() {
+    let world = World::new();
+    let (with_signup, _) = provider(true, true);
+    let exchange = |provider: &crate::config::IdentityProvider, claims| {
+        world
+            .store
+            .call_blocking(|c| identities::exchange(c, provider, &claims, NOW))
+    };
+
+    // First sign-in creates an account without a password; the ticket grants relay.
+    let first = exchange(&with_signup, ticket_claims("acct-1", "t1", Some(true))).unwrap();
+    assert!(first.user.username.starts_with("primuse-ai-"));
+    let user = world.with(|c| users::by_id(c, &first.user.id).unwrap().unwrap());
+    assert_eq!(user.password_hash, identities::NO_PASSWORD);
+    assert!(user.data_relay_allowed);
+
+    // The same identity comes back to the same account; a downgrade removes relay.
+    let again = exchange(&with_signup, ticket_claims("acct-1", "t2", Some(false))).unwrap();
+    assert_eq!(again.user.id, first.user.id);
+    assert!(!world.reload(&user).data_relay_allowed);
+
+    // A ticket works once.
+    assert!(matches!(
+        exchange(&with_signup, ticket_claims("acct-1", "t2", Some(false))),
+        Err(Error::Unauthorized)
+    ));
+
+    // Without sign-up, unknown identities are turned away.
+    let (no_signup, _) = provider(false, false);
+    assert!(matches!(
+        exchange(&no_signup, ticket_claims("acct-2", "t3", None)),
+        Err(Error::Forbidden(_))
+    ));
+
+    // A disabled account cannot come back through its identity.
+    let admin = world.user("root");
+    world.with(|c| {
+        let patch = AdminUserPatch {
+            disabled: Some(true),
+            ..Default::default()
+        };
+        patch_user(c, Some(&admin.id), &user.id, &patch, NOW).unwrap();
+    });
+    assert!(matches!(
+        exchange(&with_signup, ticket_claims("acct-1", "t4", None)),
+        Err(Error::Unauthorized)
+    ));
+}
+
+#[test]
+fn identities_link_to_one_account_only() {
+    let world = World::new();
+    let (provider, _) = provider(true, false);
+    let alice = world.user("alice");
+    let bob = world.user("bob");
+    let link = |user: &User, claims| {
+        world
+            .store
+            .call_blocking(|c| identities::link(c, user, &provider, &claims, NOW))
+    };
+    link(&alice, ticket_claims("acct-9", "l1", None)).unwrap();
+    assert!(matches!(
+        link(&bob, ticket_claims("acct-9", "l2", None)),
+        Err(Error::Conflict(_))
+    ));
+    // Alice's identity now signs into Alice's account.
+    let session = world
+        .store
+        .call_blocking(|c| {
+            identities::exchange(c, &provider, &ticket_claims("acct-9", "l3", None), NOW)
+        })
+        .unwrap();
+    assert_eq!(session.user.id, alice.id);
 }

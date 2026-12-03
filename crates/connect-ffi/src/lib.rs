@@ -398,6 +398,37 @@ impl ConnectClient {
         })
     }
 
+    /// Signs in with a ticket from an identity provider the server trusts,
+    /// e.g. `exchange("primuse-ai", ticket)`; the account is created on first
+    /// use when the server allows it.
+    pub async fn exchange(
+        &self,
+        provider: String,
+        ticket: String,
+    ) -> Result<ConnectSession, ConnectError> {
+        let session = self.api.exchange(&provider, &ticket).await?;
+        Ok(ConnectSession {
+            token: session.token,
+            expires_at: session.expires_at,
+            user: ConnectUser {
+                id: session.user.id,
+                username: session.user.username,
+                is_admin: session.user.is_admin,
+                data_relay: session.user.data_relay,
+            },
+        })
+    }
+
+    /// Lets an identity at another service sign into this account too.
+    pub async fn link_identity(
+        &self,
+        provider: String,
+        ticket: String,
+    ) -> Result<(), ConnectError> {
+        self.api.link_identity(&provider, &ticket).await?;
+        Ok(())
+    }
+
     /// Signs out and closes every tunnel of this client.
     pub async fn logout(&self) -> Result<(), ConnectError> {
         if let Some(connector) = self.connector.lock().await.take() {

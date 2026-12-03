@@ -340,6 +340,7 @@ async fn the_administration_api_is_off_unless_configured() {
             client_ip_header: None,
         },
         relay: RelaysConfig::default(),
+        identity_providers: Vec::new(),
     };
     let server = palveni_connect_server::ConnectServer::start(config)
         .await
@@ -561,4 +562,95 @@ async fn service_endpoints_survive_tunnel_loss_and_share_one_tunnel() {
         "{taken:?}"
     );
     home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primuse_ai_tickets_sign_people_in_over_http() {
+    use palveni_connect_proto::ticket::TicketClaims;
+    use palveni_connect_proto::time::unix_now;
+    use palveni_connect_server::config::{ApiConfig, Config, IdentityProvider};
+
+    init_tracing();
+    let dir = tempfile::tempdir().unwrap();
+    let provider_key = SecretIdentity::generate().unwrap();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        api: ApiConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            admin: false,
+            web: false,
+            client_ip_header: None,
+        },
+        relay: RelaysConfig::default(),
+        identity_providers: vec![IdentityProvider {
+            id: "primuse-ai".into(),
+            public_key: provider_key.public(),
+            issuer: None,
+            audience: "palveni-connect".into(),
+            allow_signup: true,
+            relay_from_ticket: true,
+        }],
+    };
+    let server = palveni_connect_server::ConnectServer::start(config)
+        .await
+        .unwrap();
+    let ticket = |key: &SecretIdentity, jti: &str| {
+        let now = unix_now();
+        TicketClaims {
+            iss: "primuse-ai".into(),
+            aud: "palveni-connect".into(),
+            sub: "3f0c9a1e-account".into(),
+            iat: now,
+            exp: now + 300,
+            jti: jti.into(),
+            app: Some("primuse".into()),
+            plan: Some("pro".into()),
+            tier: Some(200),
+            relay: Some(true),
+        }
+        .sign(key, Some("1"))
+        .unwrap()
+    };
+
+    let api = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    let session = api
+        .exchange("primuse-ai", &ticket(&provider_key, "first"))
+        .await
+        .unwrap();
+    assert!(!session.user.data_relay, "the operator switch is still off");
+    assert_eq!(api.me().await.unwrap().id, session.user.id);
+    let identities = api.identities().await.unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].provider, "primuse-ai");
+
+    // The same person on another device lands in the same account.
+    let other_device = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    let again = other_device
+        .exchange("primuse-ai", &ticket(&provider_key, "second"))
+        .await
+        .unwrap();
+    assert_eq!(again.user.id, session.user.id);
+
+    // Replays, forgeries and unknown providers get nowhere.
+    let fresh = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    assert!(matches!(
+        fresh
+            .exchange("primuse-ai", &ticket(&provider_key, "second"))
+            .await,
+        Err(ClientError::Unauthorized)
+    ));
+    let forger = SecretIdentity::generate().unwrap();
+    assert!(matches!(
+        fresh
+            .exchange("primuse-ai", &ticket(&forger, "third"))
+            .await,
+        Err(ClientError::Unauthorized)
+    ));
+    assert!(matches!(
+        fresh
+            .exchange("someone-else", &ticket(&provider_key, "fourth"))
+            .await,
+        Err(ClientError::NotFound)
+    ));
+    server.shutdown().await;
 }

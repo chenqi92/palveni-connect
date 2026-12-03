@@ -19,6 +19,7 @@ pub mod cert;
 pub mod grant;
 pub mod identity;
 pub mod proof;
+pub mod ticket;
 pub mod time;
 pub mod wire;
 

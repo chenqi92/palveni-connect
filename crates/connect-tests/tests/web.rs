@@ -21,6 +21,7 @@ fn config(dir: &tempfile::TempDir, admin: bool, web: bool) -> Config {
             client_ip_header: None,
         },
         relay: RelaysConfig::default(),
+        identity_providers: Vec::new(),
     }
 }
 

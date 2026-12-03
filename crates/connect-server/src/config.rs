@@ -43,6 +43,48 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub relay: RelaysConfig,
+    /// Other services whose sign-in tickets this server accepts.
+    #[serde(default, rename = "identity_provider")]
+    pub identity_providers: Vec<IdentityProvider>,
+}
+
+/// A service whose users may sign in here with a ticket it signed.
+///
+/// ```toml
+/// [[identity_provider]]
+/// id = "primuse-ai"
+/// public_key = "<64 hex characters, from the provider's key generator>"
+/// allow_signup = true        # create an account on first sign-in
+/// relay_from_ticket = true   # the ticket decides the data-relay allowance
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityProvider {
+    /// Name apps use when they present a ticket; also the default issuer.
+    pub id: String,
+    pub public_key: palveni_connect_proto::EndpointKey,
+    /// The ticket's `iss`; defaults to `id`.
+    pub issuer: Option<String>,
+    /// The ticket's `aud`.
+    #[serde(default = "default_audience")]
+    pub audience: String,
+    /// Create an account the first time an identity signs in. Without it,
+    /// people sign in another way first and link the identity.
+    #[serde(default)]
+    pub allow_signup: bool,
+    /// Take each account's data-relay allowance from its latest ticket.
+    #[serde(default)]
+    pub relay_from_ticket: bool,
+}
+
+fn default_audience() -> String {
+    "palveni-connect".to_owned()
+}
+
+impl IdentityProvider {
+    pub fn issuer(&self) -> &str {
+        self.issuer.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -241,6 +283,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for provider in &self.identity_providers {
+            let ok = (1..=32).contains(&provider.id.len())
+                && provider
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !ok {
+                anyhow::bail!(
+                    "identity_provider id `{}` must be 1-32 lowercase letters, digits or '-'",
+                    provider.id
+                );
+            }
+            if !ids.insert(provider.id.as_str()) {
+                anyhow::bail!("identity_provider `{}` is listed twice", provider.id);
+            }
+        }
         if self.api.web && !self.api.admin {
             anyhow::bail!("api.web needs api.admin: the web console uses the administration API");
         }

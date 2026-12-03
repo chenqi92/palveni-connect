@@ -142,7 +142,7 @@ pub struct GrantClaims {
     pub owner: String,
     /// Services the client may open.
     pub services: ServiceScope,
-    /// Whether the owner's plan lets this tunnel carry data over a relay.
+    /// Whether the owner's allowance lets this tunnel carry data over a relay.
     /// When false the node only serves the tunnel over a direct path.
     pub relay: bool,
 }

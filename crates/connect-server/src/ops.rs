@@ -699,6 +699,7 @@ pub fn current_relays(
 /// Housekeeping: expired sessions, challenges, enrollments and old revocations.
 pub fn prune(c: &Connection, now: u64) -> Result<()> {
     crate::store::edges::prune(c, now)?;
+    crate::store::identities::prune(c, now)?;
     crate::store::prune_audit(c, now)?;
     sessions::prune(c, now)?;
     challenges::prune(c, now)?;
@@ -709,5 +710,6 @@ pub fn prune(c: &Connection, now: u64) -> Result<()> {
 }
 
 pub mod edges;
+pub mod identities;
 #[cfg(test)]
 mod tests;

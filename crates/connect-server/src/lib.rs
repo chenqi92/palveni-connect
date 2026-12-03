@@ -92,13 +92,16 @@ impl ConnectServer {
             Arc::new(key),
             relay_directory.clone(),
             access_changed.clone(),
-            config.api.admin,
-            config.api.web,
-            config
-                .api
-                .client_ip_header
-                .as_deref()
-                .and_then(|name| axum::http::HeaderName::try_from(name).ok()),
+            api::ApiSettings {
+                admin_api: config.api.admin,
+                web_console: config.api.web,
+                client_ip_header: config
+                    .api
+                    .client_ip_header
+                    .as_deref()
+                    .and_then(|name| axum::http::HeaderName::try_from(name).ok()),
+                identity_providers: config.identity_providers.clone(),
+            },
         ));
         let listener = tokio::net::TcpListener::bind(config.api.bind)
             .await

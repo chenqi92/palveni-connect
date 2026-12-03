@@ -95,13 +95,34 @@ pub struct Credentials {
     pub password: String,
 }
 
+/// Signs in with a ticket from a trusted identity provider
+/// (`POST /v1/auth/exchange`), or links that identity to the signed-in
+/// account (`POST /v1/auth/link`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketExchange {
+    /// The provider's id in the control server's configuration, e.g. `primuse-ai`.
+    pub provider: String,
+    pub ticket: String,
+}
+
+/// An identity at another service that signs into this account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedIdentity {
+    pub provider: String,
+    pub subject: String,
+    pub created_at: u64,
+    pub last_seen_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub id: String,
     pub username: String,
     pub is_admin: bool,
-    /// Effective data-relay allowance (operator switch, plan and account state).
+    /// Effective data-relay allowance (operator switch and account state).
     pub data_relay: bool,
 }
 

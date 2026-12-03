@@ -8,6 +8,7 @@ pub mod challenges;
 pub mod devices;
 pub mod edges;
 pub mod enroll;
+pub mod identities;
 pub mod revocations;
 pub mod sessions;
 pub mod settings;
@@ -118,6 +119,21 @@ CREATE TABLE IF NOT EXISTS edges (
     created_at        INTEGER NOT NULL,
     last_seen_at      INTEGER,
     version           TEXT
+);
+CREATE TABLE IF NOT EXISTS external_identities (
+    provider     TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    PRIMARY KEY (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS external_identities_user ON external_identities(user_id);
+CREATE TABLE IF NOT EXISTS ticket_uses (
+    provider   TEXT NOT NULL,
+    jti        TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, jti)
 );
 CREATE TABLE IF NOT EXISTS audit (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,

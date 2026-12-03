@@ -632,6 +632,18 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     
     func devices() async throws  -> [ConnectDevice]
     
+    /**
+     * Signs in with a ticket from an identity provider the server trusts,
+     * e.g. `exchange("primuse-ai", ticket)`; the account is created on first
+     * use when the server allows it.
+     */
+    func exchange(provider: String, ticket: String) async throws  -> ConnectSession
+    
+    /**
+     * Lets an identity at another service sign into this account too.
+     */
+    func linkIdentity(provider: String, ticket: String) async throws 
+    
     func login(username: String, password: String) async throws  -> ConnectSession
     
     /**
@@ -854,6 +866,46 @@ open func devices()async throws  -> [ConnectDevice]  {
             completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeConnectDevice.lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Signs in with a ticket from an identity provider the server trusts,
+     * e.g. `exchange("primuse-ai", ticket)`; the account is created on first
+     * use when the server allows it.
+     */
+open func exchange(provider: String, ticket: String)async throws  -> ConnectSession  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_exchange(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(ticket)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConnectSession_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Lets an identity at another service sign into this account too.
+     */
+open func linkIdentity(provider: String, ticket: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_link_identity(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(ticket)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_void,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_void,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeConnectError_lift
         )
 }
@@ -2708,6 +2760,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_devices() != 26339) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_exchange() != 4281) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_link_identity() != 56377) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_login() != 35475) {

@@ -31,7 +31,9 @@ use palveni_connect_proto::api::{
     RegistrationMode, RelayDirectory, ServerInfo, Session, Settings, SettingsPatch, ShareRequest,
     ShareView, UserView,
 };
+use palveni_connect_proto::api::{LinkedIdentity, TicketExchange};
 use palveni_connect_proto::proof::ProofPurpose;
+use palveni_connect_proto::ticket::{TicketClaims, TicketRules, verify_ticket};
 use palveni_connect_proto::time::unix_now;
 use tokio::sync::Notify;
 use tracing::error;
@@ -64,6 +66,8 @@ pub struct AppState {
     pub device_limiter: AttemptLimiter,
     /// Header naming the client address when behind a reverse proxy.
     pub client_ip_header: Option<axum::http::HeaderName>,
+    /// Services whose sign-in tickets are accepted.
+    pub identity_providers: Arc<Vec<crate::config::IdentityProvider>>,
     /// Wakes the relay revalidation task after access changed.
     pub access_changed: Arc<Notify>,
     /// Whether `/v1/admin/*` is served at all (see `ApiConfig::admin`).
@@ -72,16 +76,29 @@ pub struct AppState {
     pub web_console: bool,
 }
 
+/// What the API takes from the configuration.
+#[derive(Debug, Clone, Default)]
+pub struct ApiSettings {
+    pub admin_api: bool,
+    pub web_console: bool,
+    pub client_ip_header: Option<axum::http::HeaderName>,
+    pub identity_providers: Vec<crate::config::IdentityProvider>,
+}
+
 impl AppState {
     pub fn new(
         store: Store,
         server_key: Arc<SecretIdentity>,
         relays: RelayDirectory,
         access_changed: Arc<Notify>,
-        admin_api: bool,
-        web_console: bool,
-        client_ip_header: Option<axum::http::HeaderName>,
+        settings: ApiSettings,
     ) -> Self {
+        let ApiSettings {
+            admin_api,
+            web_console,
+            client_ip_header,
+            identity_providers,
+        } = settings;
         Self {
             store,
             server_key,
@@ -94,6 +111,7 @@ impl AppState {
             global_code_limiter: AttemptLimiter::new(200, Duration::from_secs(600)),
             device_limiter: AttemptLimiter::new(20, Duration::from_secs(3600)),
             client_ip_header,
+            identity_providers: Arc::new(identity_providers),
             access_changed,
         }
     }
@@ -108,6 +126,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/logout", post(logout))
+        .route("/v1/auth/exchange", post(exchange))
+        .route("/v1/auth/link", post(link_identity))
+        .route("/v1/me/identities", get(list_identities))
+        .route("/v1/me/identities/{provider}", delete(unlink_identity))
         .route("/v1/me", get(me))
         .route("/v1/devices", get(list_devices).post(register_device))
         .route("/v1/devices/challenge", post(device_challenge))
@@ -444,6 +466,99 @@ async fn login(
         .call(move |c| ops::open_session(c, &user, unix_now()))
         .await?;
     Ok(Json(session))
+}
+
+/// Tickets may claim at most this lifetime.
+const MAX_TICKET_LIFETIME_SECS: u64 = 900;
+
+fn verified_ticket(
+    state: &AppState,
+    body: &TicketExchange,
+) -> Result<(crate::config::IdentityProvider, TicketClaims), ApiError> {
+    let provider = state
+        .identity_providers
+        .iter()
+        .find(|provider| provider.id == body.provider)
+        .cloned()
+        .ok_or(Error::NotFound)?;
+    let rules = TicketRules {
+        key: &provider.public_key,
+        issuer: provider.issuer(),
+        audience: &provider.audience,
+        max_lifetime_secs: MAX_TICKET_LIFETIME_SECS,
+    };
+    let claims = verify_ticket(&body.ticket, &rules, unix_now()).map_err(|error| {
+        tracing::debug!(provider = %provider.id, %error, "ticket refused");
+        Error::Unauthorized
+    })?;
+    Ok((provider, claims))
+}
+
+async fn exchange(
+    State(state): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<TicketExchange>,
+) -> AppResult<Json<Session>> {
+    let address = client_address(&state, &headers, peer);
+    state.address_limiter.attempt(&address)?;
+    let (provider, claims) = verified_ticket(&state, &body)?;
+    let session = state
+        .store
+        .call(move |c| ops::identities::exchange(c, &provider, &claims, unix_now()))
+        .await?;
+    state.address_limiter.refund(&address);
+    state.access_changed.notify_one();
+    Ok(Json(session))
+}
+
+async fn link_identity(
+    State(state): Shared,
+    SessionUser(user): SessionUser,
+    ApiJson(body): ApiJson<TicketExchange>,
+) -> AppResult<Json<LinkedIdentity>> {
+    let (provider, claims) = verified_ticket(&state, &body)?;
+    let linked = state
+        .store
+        .call(move |c| ops::identities::link(c, &user, &provider, &claims, unix_now()))
+        .await?;
+    state.access_changed.notify_one();
+    Ok(Json(linked))
+}
+
+async fn list_identities(
+    State(state): Shared,
+    SessionUser(user): SessionUser,
+) -> AppResult<Json<Vec<LinkedIdentity>>> {
+    Ok(Json(
+        state
+            .store
+            .call(move |c| crate::store::identities::list_for_user(c, &user.id))
+            .await?,
+    ))
+}
+
+async fn unlink_identity(
+    State(state): Shared,
+    SessionUser(user): SessionUser,
+    Path(provider): Path<String>,
+) -> AppResult<StatusCode> {
+    state
+        .store
+        .call(move |c| {
+            // An account made through a provider has no password: keep a way in.
+            if user.password_hash == ops::identities::NO_PASSWORD
+                && crate::store::identities::list_for_user(c, &user.id)?.len() <= 1
+            {
+                return Err(Error::invalid(
+                    "this is the only way into this account; link another identity first",
+                ));
+            }
+            crate::store::identities::unlink(c, &user.id, &provider)?;
+            crate::store::audit(c, unix_now(), Some(&user.id), "identity.unlink", &provider)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout(State(state): Shared, headers: HeaderMap) -> AppResult<StatusCode> {

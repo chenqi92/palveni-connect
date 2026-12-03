@@ -36,3 +36,11 @@ public_url = "https://connect.example.com:3341"
 http_bind = "0.0.0.0:3350"
 https_bind = "0.0.0.0:3351"
 public_url = "https://connect.example.com:3351"
+
+# 信任其他服务签发的登录票据（例如 primuse-ai），让用户用那边的账号直接登录。
+# 公钥由对方的密钥生成脚本给出（64 个十六进制字符）。
+# [[identity_provider]]
+# id = "primuse-ai"
+# public_key = "<64 个十六进制字符>"
+# allow_signup = true        # 第一次登录时自动建账号
+# relay_from_ticket = true   # 数据中转额度按票据里的授权

@@ -6,8 +6,8 @@ use std::time::Duration;
 use palveni_connect_proto::api::{
     AdminCreateUser, AdminUserPatch, AdminUserView, Challenge, Credentials, DeviceView, EdgeInvite,
     EdgeInviteReply, EdgePatch, EdgeView, EnrollApprove, EnrollKey, ErrorBody, GrantReply,
-    GrantRequest, NodeView, RegisterDevice, ServerInfo, Session, Settings, SettingsPatch,
-    ShareRequest, ShareView, UserView,
+    GrantRequest, LinkedIdentity, NodeView, RegisterDevice, ServerInfo, Session, Settings,
+    SettingsPatch, ShareRequest, ShareView, TicketExchange, UserView,
 };
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
@@ -213,6 +213,38 @@ impl ControlApi {
             .await?;
         self.set_session_token(Some(session.token.clone()));
         Ok(session)
+    }
+
+    /// Signs in with a ticket from an identity provider the server trusts
+    /// (for example `primuse-ai`).
+    pub async fn exchange(&self, provider: &str, ticket: &str) -> Result<Session, ClientError> {
+        let body = TicketExchange {
+            provider: provider.to_owned(),
+            ticket: ticket.to_owned(),
+        };
+        let session: Session = self
+            .call(Method::POST, "/v1/auth/exchange", Some(&body))
+            .await?;
+        self.set_session_token(Some(session.token.clone()));
+        Ok(session)
+    }
+
+    /// Lets an identity at another service sign into this account too.
+    pub async fn link_identity(
+        &self,
+        provider: &str,
+        ticket: &str,
+    ) -> Result<LinkedIdentity, ClientError> {
+        let body = TicketExchange {
+            provider: provider.to_owned(),
+            ticket: ticket.to_owned(),
+        };
+        self.call(Method::POST, "/v1/auth/link", Some(&body)).await
+    }
+
+    pub async fn identities(&self) -> Result<Vec<LinkedIdentity>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/me/identities", None)
+            .await
     }
 
     pub async fn logout(&self) -> Result<(), ClientError> {
