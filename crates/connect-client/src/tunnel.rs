@@ -229,10 +229,24 @@ impl Connector {
             .map_err(ClientError::transport)
     }
 
-    pub async fn close(&self) {
+    /// Closes every shared tunnel but keeps the endpoint: service endpoints
+    /// open new tunnels on their next connection.
+    pub async fn close_tunnels(&self) {
         for (_, tunnel) in self.shared.lock().await.drain() {
             tunnel.close();
         }
+    }
+
+    /// Tells the transport the network changed (Wi-Fi to cellular, back from
+    /// the background), so it re-checks paths now instead of after a timeout.
+    pub async fn network_changed(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    /// Closes the tunnels and the endpoint; nothing served by this connector
+    /// works afterwards.
+    pub async fn close(&self) {
+        self.close_tunnels().await;
         self.endpoint.close().await;
     }
 }
@@ -563,9 +577,13 @@ impl ServiceEndpoint {
         service: &str,
         bind: SocketAddr,
     ) -> Result<Self, ClientError> {
-        let listener = TcpListener::bind(bind)
-            .await
-            .map_err(ClientError::transport)?;
+        let listener = TcpListener::bind(bind).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                ClientError::PortInUse(bind.port())
+            } else {
+                ClientError::transport(error)
+            }
+        })?;
         let local_addr = listener.local_addr().map_err(ClientError::transport)?;
         let state = Arc::new(EndpointState {
             connector,

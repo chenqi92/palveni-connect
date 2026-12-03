@@ -21,6 +21,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
+                // DNS resolver configuration (res_9_getservers), used by the transport.
+                .linkedLibrary("resolv"),
             ]
         ),
     ]

@@ -39,6 +39,9 @@ pub enum ConnectError {
     Invalid { message: String },
     #[error("server error {status}: {message}")]
     Server { status: u16, message: String },
+    /// `serve_on` asked for a loopback port another program holds.
+    #[error("port {port} is already in use")]
+    PortInUse { port: u16 },
 }
 
 impl From<ClientError> for ConnectError {
@@ -61,6 +64,7 @@ impl From<ClientError> for ConnectError {
                 message: message.to_owned(),
             },
             ClientError::Invalid(message) => Self::Invalid { message },
+            ClientError::PortInUse(port) => Self::PortInUse { port },
         }
     }
 }
@@ -533,10 +537,18 @@ impl ConnectClient {
     }
 
     /// Closes every tunnel (for example when the app goes to the background
-    /// for good); endpoints reopen them on their next connection.
+    /// for good); service endpoints reopen them on their next connection.
     pub async fn close_tunnels(&self) {
-        if let Some(connector) = self.connector.lock().await.take() {
-            connector.close().await;
+        if let Some(connector) = self.connector.lock().await.as_ref() {
+            connector.close_tunnels().await;
+        }
+    }
+
+    /// Call when the network changed or the app returns to the foreground,
+    /// so paths are re-checked at once.
+    pub async fn network_changed(&self) {
+        if let Some(connector) = self.connector.lock().await.as_ref() {
+            connector.network_changed().await;
         }
     }
 }

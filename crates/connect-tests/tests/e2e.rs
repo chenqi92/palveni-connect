@@ -543,5 +543,22 @@ async fn service_endpoints_survive_tunnel_loss_and_share_one_tunnel() {
     assert_eq!(echo.local_addr(), port);
     assert_eq!(echo_via(port, b"again").await, b"again");
     assert!(echo.last_error().is_none());
+
+    // Closing tunnels (an app going to the background) keeps the endpoints
+    // usable: the next connection opens a new tunnel.
+    phone.connector.close_tunnels().await;
+    phone.connector.network_changed().await;
+    assert_eq!(echo_via(port, b"after close").await, b"after close");
+
+    // A port that is taken is reported as such, not moved elsewhere.
+    let taken = phone
+        .connector
+        .serve(&home.id, "echo", port)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(taken, ClientError::PortInUse(p) if p == port.port()),
+        "{taken:?}"
+    );
     home.node.shutdown().await;
 }

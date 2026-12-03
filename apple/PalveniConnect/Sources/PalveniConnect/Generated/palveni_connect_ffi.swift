@@ -619,7 +619,7 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     
     /**
      * Closes every tunnel (for example when the app goes to the background
-     * for good); endpoints reopen them on their next connection.
+     * for good); service endpoints reopen them on their next connection.
      */
     func closeTunnels() async 
     
@@ -640,6 +640,12 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     func logout() async throws 
     
     func me() async throws  -> ConnectUser
+    
+    /**
+     * Call when the network changed or the app returns to the foreground,
+     * so paths are re-checked at once.
+     */
+    func networkChanged() async 
     
     /**
      * Nodes this account owns or that were shared with it.
@@ -789,7 +795,7 @@ open func approveNode(code: String)async throws  -> ConnectDevice  {
     
     /**
      * Closes every tunnel (for example when the app goes to the background
-     * for good); endpoints reopen them on their next connection.
+     * for good); service endpoints reopen them on their next connection.
      */
 open func closeTunnels()async   {
     return
@@ -900,6 +906,27 @@ open func me()async throws  -> ConnectUser  {
             freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeConnectUser_lift,
             errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Call when the network changed or the app returns to the foreground,
+     * so paths are re-checked at once.
+     */
+open func networkChanged()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_network_changed(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_void,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_void,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
         )
 }
     
@@ -2123,6 +2150,11 @@ enum ConnectError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     )
     case Server(status: UInt16, message: String
     )
+    /**
+     * `serve_on` asked for a loopback port another program holds.
+     */
+    case PortInUse(port: UInt16
+    )
 
     
 
@@ -2174,6 +2206,9 @@ public struct FfiConverterTypeConnectError: FfiConverterRustBuffer {
             status: try FfiConverterUInt16.read(from: &buf), 
             message: try FfiConverterString.read(from: &buf)
             )
+        case 9: return .PortInUse(
+            port: try FfiConverterUInt16.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2224,6 +2259,11 @@ public struct FfiConverterTypeConnectError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(8))
             FfiConverterUInt16.write(status, into: &buf)
             FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .PortInUse(port):
+            writeInt(&buf, Int32(9))
+            FfiConverterUInt16.write(port, into: &buf)
             
         }
     }
@@ -2658,7 +2698,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_approve_node() != 26719) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_close_tunnels() != 30853) {
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_close_tunnels() != 1711) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_create_enroll_key() != 37502) {
@@ -2677,6 +2717,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_me() != 25651) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_network_changed() != 6152) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_nodes() != 26468) {

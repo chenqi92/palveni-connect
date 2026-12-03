@@ -26,6 +26,9 @@ pub enum ClientError {
     Timeout(&'static str),
     #[error("{0}")]
     Invalid(String),
+    /// The loopback port asked for is taken by another program.
+    #[error("port {0} is already in use")]
+    PortInUse(u16),
     #[error("network error: {0}")]
     Transport(String),
 }
