@@ -13,6 +13,7 @@ pub mod sessions;
 pub mod settings;
 pub mod shares;
 pub mod users;
+pub mod views;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};

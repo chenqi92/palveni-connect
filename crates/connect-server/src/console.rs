@@ -1,0 +1,595 @@
+//! `palveni-connect console`: the operator's terminal interface.
+//!
+//! It runs on the server itself (over SSH) and works on the database
+//! directly, so administering the server needs no network endpoint at all:
+//! there is no web front end whose bugs could let anyone in. Changes reach a
+//! running server at its next relay check (within 15 seconds) and edges
+//! within one heartbeat.
+
+mod draw;
+pub mod svg;
+pub mod text;
+mod theme;
+
+use std::time::{Duration, Instant};
+
+use palveni_connect_proto::api::{
+    AdminUserPatch, EdgeInvite, EdgePatch, EdgeView, RegistrationMode, Settings, SettingsPatch,
+};
+use palveni_connect_proto::time::unix_now;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::widgets::TableState;
+
+use crate::error::{Error, Result};
+use crate::ops;
+use crate::store::users::{self, User};
+use crate::store::views::{self, AuditRow, Counts, NodeRow};
+use crate::store::{Store, settings};
+pub use text::Lang;
+use text::tr;
+
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+const AUDIT_ROWS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Users,
+    Nodes,
+    Edges,
+    Settings,
+    Audit,
+}
+
+const TABS: [Tab; 6] = [
+    Tab::Overview,
+    Tab::Users,
+    Tab::Nodes,
+    Tab::Edges,
+    Tab::Settings,
+    Tab::Audit,
+];
+
+impl Tab {
+    fn title(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Overview => tr(lang, "Overview", "概览"),
+            Self::Users => tr(lang, "Accounts", "账号"),
+            Self::Nodes => tr(lang, "Nodes", "节点"),
+            Self::Edges => tr(lang, "Edge relays", "边缘中转"),
+            Self::Settings => tr(lang, "Settings", "设置"),
+            Self::Audit => tr(lang, "Audit", "审计"),
+        }
+    }
+
+    fn index(self) -> usize {
+        TABS.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    settings: Option<Settings>,
+    counts: Counts,
+    users: Vec<User>,
+    nodes: Vec<NodeRow>,
+    edges: Vec<EdgeView>,
+    audit: Vec<AuditRow>,
+    /// Nodes that synced at or after this time are online.
+    online_since: u64,
+}
+
+#[derive(Debug, Clone)]
+enum Action {
+    ToggleDisabled(String),
+    ToggleAdmin(String),
+    ToggleRelay(String),
+    ToggleEdge(String),
+    RemoveEdge(String),
+    ToggleRegistration,
+    ToggleDataRelay,
+    ToggleOpenToAll,
+}
+
+enum Modal {
+    Confirm {
+        title: String,
+        message: String,
+        action: Action,
+        danger: bool,
+    },
+    InviteEdge {
+        name: String,
+        region: String,
+        focus: usize,
+    },
+    /// The one-time join token of a freshly invited edge.
+    Token { edge: String, token: String },
+}
+
+struct App {
+    store: Store,
+    server_key: String,
+    lang: Lang,
+    tab: Tab,
+    tables: [TableState; 6],
+    snapshot: Snapshot,
+    modal: Option<Modal>,
+    status: Option<(String, bool, Instant)>,
+    quit: bool,
+}
+
+/// Runs the console until the operator quits, in the locale's language.
+pub fn run(store: Store, server_key: String) -> anyhow::Result<()> {
+    run_in(store, server_key, Lang::from_env())
+}
+
+/// Runs the console in `lang`.
+pub fn run_in(store: Store, server_key: String, lang: Lang) -> anyhow::Result<()> {
+    let mut terminal = ratatui::init();
+    let mut app = App::new(store, server_key, lang);
+    let result = app.run(&mut terminal);
+    ratatui::restore();
+    result
+}
+
+fn load(store: &Store) -> Result<Snapshot> {
+    store.call_blocking(|c| {
+        let now = unix_now();
+        let online_since = now.saturating_sub(ops::ONLINE_WINDOW_SECS);
+        Ok(Snapshot {
+            settings: Some(settings::load(c)?),
+            counts: views::counts(c, online_since)?,
+            users: users::list(c)?,
+            nodes: views::nodes(c)?,
+            edges: ops::edges::list(c, now)?,
+            audit: views::audit(c, AUDIT_ROWS)?,
+            online_since,
+        })
+    })
+}
+
+impl App {
+    fn new(store: Store, server_key: String, lang: Lang) -> Self {
+        Self {
+            store,
+            server_key,
+            lang,
+            tab: Tab::Overview,
+            tables: Default::default(),
+            snapshot: Snapshot::default(),
+            modal: None,
+            status: None,
+            quit: false,
+        }
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
+        self.refresh();
+        let mut refreshed = Instant::now();
+        while !self.quit {
+            terminal.draw(|frame| self.draw(frame))?;
+            if event::poll(Duration::from_millis(250))?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                self.on_key(key);
+            }
+            if refreshed.elapsed() >= REFRESH_EVERY {
+                self.refresh();
+                refreshed = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self) {
+        match load(&self.store) {
+            Ok(snapshot) => self.snapshot = snapshot,
+            Err(error) => {
+                let message = match self.lang {
+                    Lang::En => format!("Cannot read the database: {error}"),
+                    Lang::Zh => format!("读取数据库失败：{error}"),
+                };
+                self.say(message, false);
+            }
+        }
+        let lengths = [
+            0,
+            self.snapshot.users.len(),
+            self.snapshot.nodes.len(),
+            self.snapshot.edges.len(),
+            3,
+            self.snapshot.audit.len(),
+        ];
+        for (table, len) in self.tables.iter_mut().zip(lengths) {
+            match (table.selected(), len) {
+                (_, 0) => table.select(None),
+                (None, _) => table.select(Some(0)),
+                (Some(selected), len) if selected >= len => table.select(Some(len - 1)),
+                _ => {}
+            }
+        }
+    }
+
+    fn say(&mut self, message: String, ok: bool) {
+        self.status = Some((message, ok, Instant::now()));
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.tables[self.tab.index()].selected()
+    }
+
+    fn selected_user(&self) -> Option<&User> {
+        self.selected().and_then(|i| self.snapshot.users.get(i))
+    }
+
+    fn selected_edge(&self) -> Option<&EdgeView> {
+        self.selected().and_then(|i| self.snapshot.edges.get(i))
+    }
+
+    // ------------------------------------------------------------ keys
+
+    fn on_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if let Some(modal) = self.modal.take() {
+            self.on_modal_key(modal, key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                self.tab = TABS[(self.tab.index() + 1) % TABS.len()];
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                self.tab = TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()];
+            }
+            KeyCode::Char(digit @ '1'..='6') => {
+                let index = usize::from(u8::try_from(digit).unwrap_or(b'1') - b'1');
+                self.tab = TABS[index.min(TABS.len() - 1)];
+            }
+            KeyCode::Char('L') => {
+                self.lang = match self.lang {
+                    Lang::En => Lang::Zh,
+                    Lang::Zh => Lang::En,
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.tables[self.tab.index()].select_next(),
+            KeyCode::Up | KeyCode::Char('k') => self.tables[self.tab.index()].select_previous(),
+            _ => self.on_tab_key(key.code),
+        }
+    }
+
+    fn confirm(&mut self, title: String, message: String, action: Action, danger: bool) {
+        self.modal = Some(Modal::Confirm {
+            title,
+            message,
+            action,
+            danger,
+        });
+    }
+
+    fn on_tab_key(&mut self, code: KeyCode) {
+        let lang = self.lang;
+        match (self.tab, code) {
+            (Tab::Users, KeyCode::Char('d')) => {
+                if let Some(user) = self.selected_user() {
+                    let (id, name, disabled) =
+                        (user.id.clone(), user.username.clone(), user.disabled);
+                    let (title, message) = match (lang, disabled) {
+                        (Lang::En, true) => (format!("Enable {name}?"), "The account can sign in again.".to_owned()),
+                        (Lang::En, false) => (
+                            format!("Disable {name}?"),
+                            "Ends its sign-ins and closes every tunnel to and from its devices and nodes, right away.".to_owned(),
+                        ),
+                        (Lang::Zh, true) => (format!("启用账号 {name}？"), "该账号可以重新登录。".to_owned()),
+                        (Lang::Zh, false) => (
+                            format!("停用账号 {name}？"),
+                            "立即结束其登录，并关闭进出其设备和节点的全部隧道。".to_owned(),
+                        ),
+                    };
+                    self.confirm(title, message, Action::ToggleDisabled(id), !disabled);
+                }
+            }
+            (Tab::Users, KeyCode::Char('a')) => {
+                if let Some(user) = self.selected_user() {
+                    let (id, name, admin) = (user.id.clone(), user.username.clone(), user.is_admin);
+                    let title = match (lang, admin) {
+                        (Lang::En, true) => format!("Remove {name} as administrator?"),
+                        (Lang::En, false) => format!("Make {name} an administrator?"),
+                        (Lang::Zh, true) => format!("取消 {name} 的管理员身份？"),
+                        (Lang::Zh, false) => format!("授予 {name} 管理员身份？"),
+                    };
+                    let message = tr(
+                        lang,
+                        "Administrators manage accounts, relays and settings.",
+                        "管理员可以管理账号、中转和设置。",
+                    )
+                    .to_owned();
+                    self.confirm(title, message, Action::ToggleAdmin(id), admin);
+                }
+            }
+            (Tab::Users, KeyCode::Char('r')) => {
+                if let Some(user) = self.selected_user() {
+                    let action = Action::ToggleRelay(user.id.clone());
+                    self.apply(action);
+                }
+            }
+            (Tab::Edges, KeyCode::Char('i')) => {
+                self.modal = Some(Modal::InviteEdge {
+                    name: String::new(),
+                    region: String::new(),
+                    focus: 0,
+                });
+            }
+            (Tab::Edges, KeyCode::Char('e')) => {
+                if let Some(edge) = self.selected_edge() {
+                    let action = Action::ToggleEdge(edge.id.clone());
+                    self.apply(action);
+                }
+            }
+            (Tab::Edges, KeyCode::Char('x')) => {
+                if let Some(edge) = self.selected_edge() {
+                    let (id, name) = (edge.id.clone(), edge.name.clone());
+                    let title = match lang {
+                        Lang::En => format!("Remove edge relay {name}?"),
+                        Lang::Zh => format!("移除边缘中转 {name}？"),
+                    };
+                    let message = tr(
+                        lang,
+                        "Its token stops working at once; nodes move to other relays.",
+                        "它的令牌立即作废，节点会转到其他中转。",
+                    )
+                    .to_owned();
+                    self.confirm(title, message, Action::RemoveEdge(id), true);
+                }
+            }
+            (Tab::Settings, KeyCode::Enter | KeyCode::Char(' ')) => match self.selected() {
+                Some(0) => self.apply(Action::ToggleRegistration),
+                Some(1) => {
+                    let on = self
+                        .snapshot
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| s.data_relay_enabled);
+                    let (title, message) = if on {
+                        (
+                            tr(lang, "Switch the data relay off?", "关闭数据中转？"),
+                            tr(
+                                lang,
+                                "Tunnels relayed through it drop at once; only direct connections keep working.",
+                                "正在经它传输的隧道会立即断开，只剩直连可用。",
+                            ),
+                        )
+                    } else {
+                        (
+                            tr(lang, "Switch the data relay on?", "打开数据中转？"),
+                            tr(
+                                lang,
+                                "Accounts with an allowance will relay their traffic through this server, using its bandwidth.",
+                                "有额度的账号的流量将经由本服务器转发，消耗服务器带宽。",
+                            ),
+                        )
+                    };
+                    self.confirm(
+                        title.to_owned(),
+                        message.to_owned(),
+                        Action::ToggleDataRelay,
+                        !on,
+                    );
+                }
+                Some(2) => self.apply(Action::ToggleOpenToAll),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) {
+        match modal {
+            Modal::Token { .. } => {}
+            Modal::Confirm {
+                title,
+                message,
+                action,
+                danger,
+            } => match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.apply(action),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                _ => {
+                    self.modal = Some(Modal::Confirm {
+                        title,
+                        message,
+                        action,
+                        danger,
+                    });
+                }
+            },
+            Modal::InviteEdge {
+                mut name,
+                mut region,
+                mut focus,
+            } => {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+                        focus = 1 - focus;
+                    }
+                    KeyCode::Backspace => {
+                        if focus == 0 {
+                            name.pop();
+                        } else {
+                            region.pop();
+                        }
+                    }
+                    KeyCode::Enter => {
+                        self.invite_edge(name.trim(), region.trim());
+                        return;
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        let field = if focus == 0 { &mut name } else { &mut region };
+                        if field.chars().count() < 32 {
+                            field.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::InviteEdge {
+                    name,
+                    region,
+                    focus,
+                });
+            }
+        }
+    }
+
+    fn invite_edge(&mut self, name: &str, region: &str) {
+        let request = EdgeInvite {
+            name: name.to_owned(),
+            region: (!region.is_empty()).then(|| region.to_owned()),
+        };
+        let now = unix_now();
+        match self
+            .store
+            .call_blocking(|c| ops::edges::invite(c, None, &request, now))
+        {
+            Ok(reply) => {
+                self.modal = Some(Modal::Token {
+                    edge: name.to_owned(),
+                    token: reply.join_token,
+                });
+                self.refresh();
+            }
+            Err(error) => {
+                let message = match self.lang {
+                    Lang::En => format!("Invitation failed: {error}"),
+                    Lang::Zh => format!("邀请失败：{error}"),
+                };
+                self.say(message, false);
+            }
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        let now = unix_now();
+        let lang = self.lang;
+        let settings = self.snapshot.settings.clone();
+        let result = self.store.call_blocking(|c| -> Result<String> {
+            match &action {
+                Action::ToggleDisabled(id) | Action::ToggleAdmin(id) | Action::ToggleRelay(id) => {
+                    let user = users::by_id(c, id)?.ok_or(Error::NotFound)?;
+                    let patch = match action {
+                        Action::ToggleDisabled(_) => AdminUserPatch {
+                            disabled: Some(!user.disabled),
+                            ..AdminUserPatch::default()
+                        },
+                        Action::ToggleAdmin(_) => AdminUserPatch {
+                            is_admin: Some(!user.is_admin),
+                            ..AdminUserPatch::default()
+                        },
+                        _ => AdminUserPatch {
+                            data_relay_allowed: Some(!user.data_relay_allowed),
+                            ..AdminUserPatch::default()
+                        },
+                    };
+                    let after = ops::patch_user(c, None, id, &patch, now)?;
+                    Ok(match lang {
+                        Lang::En => format!(
+                            "{}: {}, {}, data relay {}",
+                            after.username,
+                            if after.disabled { "disabled" } else { "active" },
+                            if after.is_admin {
+                                "administrator"
+                            } else {
+                                "member"
+                            },
+                            if after.data_relay_allowed {
+                                "allowed"
+                            } else {
+                                "not allowed"
+                            }
+                        ),
+                        Lang::Zh => format!(
+                            "{}：{}，{}，数据中转额度{}",
+                            after.username,
+                            if after.disabled {
+                                "已停用"
+                            } else {
+                                "正常"
+                            },
+                            if after.is_admin {
+                                "管理员"
+                            } else {
+                                "普通账号"
+                            },
+                            if after.data_relay_allowed {
+                                "已开"
+                            } else {
+                                "未开"
+                            }
+                        ),
+                    })
+                }
+                Action::ToggleEdge(id) => {
+                    let edge = ops::edges::list(c, now)?
+                        .into_iter()
+                        .find(|edge| &edge.id == id)
+                        .ok_or(Error::NotFound)?;
+                    let patch = EdgePatch {
+                        enabled: Some(!edge.enabled),
+                    };
+                    let after = ops::edges::patch(c, None, id, &patch, now)?;
+                    Ok(match (lang, after.enabled) {
+                        (Lang::En, true) => format!("{} enabled", after.name),
+                        (Lang::En, false) => format!("{} disabled", after.name),
+                        (Lang::Zh, true) => format!("{} 已启用", after.name),
+                        (Lang::Zh, false) => format!("{} 已停用", after.name),
+                    })
+                }
+                Action::RemoveEdge(id) => {
+                    ops::edges::remove(c, None, id, now)?;
+                    Ok(tr(lang, "Removed", "已移除").to_owned())
+                }
+                Action::ToggleRegistration | Action::ToggleDataRelay | Action::ToggleOpenToAll => {
+                    let current = settings.clone().ok_or(Error::NotFound)?;
+                    let patch = match action {
+                        Action::ToggleRegistration => SettingsPatch {
+                            registration: Some(match current.registration {
+                                RegistrationMode::Open => RegistrationMode::Closed,
+                                RegistrationMode::Closed => RegistrationMode::Open,
+                            }),
+                            ..SettingsPatch::default()
+                        },
+                        Action::ToggleDataRelay => SettingsPatch {
+                            data_relay_enabled: Some(!current.data_relay_enabled),
+                            ..SettingsPatch::default()
+                        },
+                        _ => SettingsPatch {
+                            data_relay_open_to_all: Some(!current.data_relay_open_to_all),
+                            ..SettingsPatch::default()
+                        },
+                    };
+                    ops::update_settings(c, None, &patch, now)?;
+                    Ok(tr(
+                        lang,
+                        "Saved. A running server applies it within 15 seconds.",
+                        "设置已保存，运行中的服务在 15 秒内生效。",
+                    )
+                    .to_owned())
+                }
+            }
+        });
+        match result {
+            Ok(message) => self.say(message, true),
+            Err(error) => self.say(error.to_string(), false),
+        }
+        self.refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests;

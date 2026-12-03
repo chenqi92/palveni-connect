@@ -18,7 +18,7 @@ use palveni_connect_proto::time::unix_now;
 use palveni_connect_server::config::{Config, EdgeConfig};
 use palveni_connect_server::edge::EdgeServer;
 use palveni_connect_server::store::{Store, settings, users};
-use palveni_connect_server::{ConnectServer, auth, ops};
+use palveni_connect_server::{ConnectServer, auth, console, ops};
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +43,12 @@ struct Cli {
 enum Command {
     /// Run the API and the relays.
     Serve,
+    /// Manage the server in a terminal interface (run it on the server).
+    Console {
+        /// Interface language: en or zh. Defaults to the system locale.
+        #[arg(long)]
+        lang: Option<String>,
+    },
     /// Print the grant signing key that nodes pin.
     Key,
     /// Manage accounts.
@@ -159,6 +165,17 @@ async fn main() -> anyhow::Result<()> {
         Command::User(command) => user(&config, command).await,
         Command::Settings(command) => settings_command(&config, command),
         Command::Edge(command) => edge_command(&config, command),
+        Command::Console { lang } => {
+            let store = open_store(&config)?;
+            let key = SecretIdentity::load(&config.key_path())
+                .map(|key| key.public().to_string())
+                .unwrap_or_else(|_| "-".to_owned());
+            let lang = lang
+                .as_deref()
+                .and_then(console::Lang::parse)
+                .unwrap_or_else(console::Lang::from_env);
+            console::run_in(store, key, lang)
+        }
         Command::Relay { .. } => unreachable!("handled above"),
     }
 }

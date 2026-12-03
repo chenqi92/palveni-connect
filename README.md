@@ -1,0 +1,311 @@
+<div align="center">
+
+# Palveni Connect
+
+**Reach the services in your home from your own apps: direct when the network allows it, relayed when it must be, with accounts, sharing and relays you run yourself.**
+
+English | [简体中文](README.zh-CN.md)
+
+</div>
+
+<p align="center">
+  <img src="assets/screenshots/console-overview.svg" alt="Terminal console: overview" width="49%">
+  <img src="assets/screenshots/web-overview.png" alt="Web console: overview" width="49%">
+</p>
+
+Palveni Connect is a small, self-hostable connectivity service in the spirit of Tailscale, built for one job: letting media apps such as [Primuse](https://github.com/chenqi92/primuse) open the Navidrome, Jellyfin, SMB or WebDAV server at home from anywhere, without port forwarding, without a VPN profile, and without the server operator ever seeing the traffic.
+
+- **Peer to peer first.** Apps and home nodes punch through NAT with QUIC ([iroh](https://github.com/n0-computer/iroh)) and talk directly; relays only help to set the connection up.
+- **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for connection setup and hole punching. The full-bandwidth *data relay* stays off until the operator switches it on and grants an allowance to an account.
+- **Accounts and permissions like a NAS vendor ID.** Nodes join an account with a code shown on the node or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
+- **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
+- **Designed for a compromised server.** Tunnels are end-to-end encrypted; the optional *node lock* makes a node accept only devices certified by keys its owner holds, so even someone controlling the control server cannot open it.
+- **No web front end by default.** Administration happens in a terminal console on the server itself. A web console exists, but it is off unless you turn on both the administration API and the web console.
+
+## Contents
+
+- [Screenshots](#screenshots)
+- [How it works](#how-it-works)
+- [Architecture](#architecture)
+- [Related projects](#related-projects)
+- [Using it from another project](#using-it-from-another-project)
+- [Deploying](#deploying)
+- [Administration](#administration)
+- [Security model](#security-model)
+- [Install with an AI assistant](#install-with-an-ai-assistant)
+- [Development](#development)
+
+## Screenshots
+
+| Terminal console (`palveni-connect console`) | Web console (off by default) |
+|---|---|
+| ![Accounts](assets/screenshots/console-accounts.svg) | ![Accounts](assets/screenshots/web-accounts.png) |
+| ![Edge relays](assets/screenshots/console-edges.svg) | ![Edge relays](assets/screenshots/web-edges.png) |
+| ![Inviting an edge](assets/screenshots/console-invite.svg) | ![Sign-in](assets/screenshots/web-login.png) |
+
+The terminal console follows your locale (English, or Chinese when `LANG` starts with `zh`).
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as App on a phone
+    participant Control as Control server
+    participant Relay as Signal relay
+    participant Node as Home node (NAS)
+    Node->>Control: sync: my addresses, my services
+    Node->>Relay: stay connected (home relay)
+    App->>Control: grant for node N, services S
+    Control-->>App: signed grant (10 min) + node addresses
+    App->>Relay: QUIC handshake to node N (via relay)
+    Relay->>Node: forwards ciphertext
+    App-->>Node: both sides send to each other's public address (hole punching)
+    Note over App,Node: QUIC moves to the direct path; the relay drops out
+    App->>Node: hello + grant, then one stream per TCP connection
+    Node->>Node: verify grant offline, forward to 127.0.0.1:4533
+```
+
+1. Every app install and every home node owns an Ed25519 key; the public key is its address.
+2. A home node stays connected to its home relay and reports its addresses to the control server.
+3. To reach a node, the app asks the control server for a **grant**: a token signed by the server, valid for 10 minutes, naming the node, the app's own key, the services and whether relayed data is allowed.
+4. The app dials the node through the relay. Both sides then send packets to each other's public addresses; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
+5. The node checks the grant offline against the server key it pinned at enrollment, checks that it names the key the QUIC handshake just authenticated, and forwards each stream to the service it names, and only to the services listed in its configuration.
+6. If hole punching fails (both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at full speed.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Cloud["Your servers"]
+        C["Control server<br/>accounts, devices, shares,<br/>grants, relay directory"]
+        S["Signal relay<br/>rate limited"]
+        D["Data relay<br/>full speed, off by default"]
+        E["Edge relays<br/>other regions"]
+        C --- S
+        C --- D
+        E -. "join token, heartbeat,<br/>admission questions" .-> C
+    end
+    subgraph Home["Home network"]
+        N["Home node<br/>palveni-node"]
+        M["Navidrome / Jellyfin /<br/>SMB / WebDAV"]
+        N --> M
+    end
+    A["Apps<br/>Primuse, Viozi, Lineby"]
+    A -- "HTTPS: sign in, grants" --> C
+    N -- "HTTPS: sync, revocations" --> C
+    A <== "QUIC tunnel, end-to-end encrypted<br/>direct, or through a relay" ==> N
+```
+
+| Component | Binary / crate | Runs on | Role |
+|---|---|---|---|
+| Control server | `palveni-connect serve` | your server | accounts, devices, nodes, shares, grant signing, relay directory; can run the signal and data relays itself |
+| Edge relay | `palveni-connect relay` | servers in other regions | relays only; asks the control server whom to admit |
+| Home node | `palveni-node run` | NAS, home server, container | verifies grants, forwards streams to the configured local services |
+| Client library | `palveni-connect-client` | inside apps | sign-in, device registration, tunnels, loopback forwards, grant renewal, path status |
+| Protocol | `palveni-connect-proto` | everywhere | identities, grants, device certificates, wire frames, API types |
+| Consoles | `palveni-connect console`, `/admin` | the control server | terminal console (always available locally), web console (off by default) |
+
+**Relay tiers.** The signal relay admits every registered endpoint and limits each connection to 8 KiB/s by default: enough to set up connections, far too little for media. The data relay admits only accounts with an allowance (and people a node with an allowance was shared with, billed to the node's owner), and only while the operator has switched it on. A grant carries a `relay` flag; without it the node serves streams only over a direct path. Nodes of entitled owners live on the data relay and are kept off the signal relay.
+
+**Edges and route selection.** An edge joins once with a one-time token (`palveni-connect edge invite`), then reports every 10 seconds; only enabled edges that reported recently are listed. Endpoints measure their latency to every listed relay and home on the nearest, with hysteresis, so a node in Shanghai and a phone in Tokyo each pick their own closest relay without DNS tricks. Apps can be given several control server addresses (for example one inside mainland China and one outside); the client asks all of them and keeps the first that answers with the expected server key.
+
+**Accounts and isolation.** Nodes join an account by code (the node shows `KX7M-4QPD`, the owner types it into a signed-in app, so the node never sees a password) or with a one-time key for headless installs. Registering a device or a node requires a signature over a single-use challenge. Shares name services and may expire; withdrawing a share, removing a device or disabling an account produces revocations that nodes pick up within one sync (15 seconds) and that close live tunnels. Objects you cannot access and objects that do not exist both answer 404. Bearer tokens have distinct prefixes, live in separate tables and are stored only as hashes.
+
+## Related projects
+
+| Project | What it is | How it uses Palveni Connect |
+|---|---|---|
+| [Primuse](https://github.com/chenqi92/primuse) | Music player for iOS, macOS and Apple TV with NAS, media-server, cloud-drive and WebDAV sources | a remote-access option per source: reach a home Navidrome, Jellyfin, SMB or WebDAV server through a node |
+| Viozi | Video player (in development) | the same remote-access option for home video libraries; benefits most from direct paths and data-relay allowances |
+| Lineby | Reading app (in development) | the same client library for reaching a home library server |
+| Palveni Server | Self-hosted media server | shares the Ed25519 key file format (`palveni-ed25519-secret-v1:`); do not reuse one key file for both |
+| [iroh](https://github.com/n0-computer/iroh) | QUIC transport with hole punching, relays and multipath | the transport underneath; Palveni Connect adds accounts, grants, sharing, relay tiers and edges |
+
+## Using it from another project
+
+The source address of a media server does not change. Palveni Connect becomes one more way to reach it, next to "direct" and vendor tunnels such as Synology QuickConnect.
+
+1. **Configuration.** In the source editor, add a remote-access option "Palveni Connect" and store only the node id and the service id (for example node "Home NAS", service `navidrome`). The node keeps the real target address.
+2. **At run time.** Open a tunnel and forward the service to a loopback port, then point the existing client code at `http://127.0.0.1:<port>`. Nothing else in the networking code changes.
+3. **Route choice.** Keep preferring the LAN address at home; use the tunnel when away. `Tunnel::path()` says whether traffic is direct or relayed, so the app can lower the bitrate on a relay.
+4. **Identity.** Generate one key per app install, keep it in the keychain, and register it once per account (`ControlApi::register_device`).
+
+```toml
+# Cargo.toml
+[dependencies]
+palveni-connect-client = { git = "https://github.com/chenqi92/palveni-connect", default-features = false }
+palveni-connect-proto = { git = "https://github.com/chenqi92/palveni-connect" }
+```
+
+```rust
+use palveni_connect_client::{Connector, ConnectorOptions, ControlApi};
+use palveni_connect_proto::{SecretIdentity, ServiceScope};
+
+async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
+    // Several addresses of the same server; the fastest that answers wins.
+    let urls = ["https://connect.example.com".to_owned()];
+    let (api, info) = ControlApi::fastest(&urls, None).await?;
+    api.login("alice", "correct horse battery").await?;
+    let device = api.register_device(identity, "Alice's iPhone", Some("ios")).await?;
+
+    let connector =
+        Connector::bind(identity, api.clone(), &device.id, &info.relays, ConnectorOptions::default())
+            .await?;
+    let node = api.nodes().await?.into_iter().next().expect("a node");
+    let tunnel = connector
+        .open(&node.id, Some(ServiceScope::only(["navidrome"])))
+        .await?;
+    let forward = tunnel.forward("navidrome", "127.0.0.1:0".parse()?).await?;
+    println!("Navidrome is at http://{}", forward.local_addr());
+    println!("path: {:?}", tunnel.path().kind); // Direct or Relay
+    Ok(())
+}
+```
+
+**Apple platforms.** The client library is Rust and is meant to ship as an XCFramework (UniFFI or swift-bridge) shared by iOS, iPadOS, tvOS and macOS targets. For HTTPS services that must keep their original host name for certificate checks, a local HTTP CONNECT proxy is the planned alternative to plain loopback forwards.
+
+**Locked nodes.** If a node has the node lock on, the device also needs a certificate from the owner's lock key: `palveni-connect-cli lock sign --key lock.key --device <device key>`; the app passes it with `Connector::set_certificates`.
+
+## Deploying
+
+Images are built for `linux/amd64` and `linux/arm64` by GitHub Actions on every push to `main` and on `v*` tags:
+
+- `ghcr.io/chenqi92/palveni-connect`: control server and edge relay
+- `ghcr.io/chenqi92/palveni-node`: home node
+
+Examples live in [`deploy/`](deploy): `compose.yaml`, `connect.toml`, `edge.toml`, `node.toml`.
+
+```sh
+# Control server (relays need a real TLS certificate in deploy/certs)
+docker compose -f deploy/compose.yaml up -d connect
+docker compose -f deploy/compose.yaml exec connect palveni-connect user add --admin admin
+docker compose -f deploy/compose.yaml exec connect palveni-connect console
+
+# Edge relay in another region (token from `palveni-connect edge invite hk-1 --region hk`)
+PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
+
+# Home node on a NAS (key created in an app, or with `palveni-connect-cli enroll-key`)
+PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile node up -d node
+```
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| 7270 | TCP | API; bind it to loopback and put a TLS reverse proxy in front |
+| 3340 / 3341 | TCP | signal relay (HTTP for captive-portal probes / HTTPS) |
+| 7842 | UDP | QUIC address discovery (keep this port number) |
+| 3350 / 3351 | TCP | data relay (unused until switched on) |
+
+The home node needs `network_mode: host`: hole punching uses the host's UDP sockets and the services it forwards to are usually on the LAN. Inside mainland China, serving HTTPS on a domain from a mainland server requires an ICP filing, and offering relaying to the public may need a value-added telecom license; check before operating a public service there.
+
+## Administration
+
+```sh
+palveni-connect console                          # terminal console, on the server
+palveni-connect user add --admin admin           # password from a prompt or PALVENI_CONNECT_PASSWORD
+palveni-connect settings set --data-relay true   # the operator switch, off by default
+palveni-connect user set alice --data-relay true # an allowance for one account
+palveni-connect edge invite hk-1 --region hk     # one-time join token for an edge
+palveni-connect edge list
+palveni-connect key                              # the grant signing key nodes pin
+```
+
+The commands open the database directly and work while the server runs; a running server notices changes within 15 seconds.
+
+The web console is off by default. To use it, set both switches and reach it through an SSH tunnel rather than the open internet:
+
+```toml
+[api]
+bind = "127.0.0.1:7270"
+admin = true   # remote administration API
+web = true     # web console at /admin
+```
+
+```sh
+ssh -L 7270:127.0.0.1:7270 your-server   # then open http://127.0.0.1:7270/admin
+```
+
+The web console is static, embedded in the binary, loads nothing from elsewhere, runs under a strict Content-Security-Policy, renders data as text only and keeps its token in the tab (no cookies).
+
+## Security model
+
+What each layer limits if something goes wrong:
+
+1. **Traffic.** Tunnels are QUIC, end-to-end encrypted between the app and the node. Neither the control server nor any relay can read them.
+2. **Service credentials.** A tunnel only provides reachability; Navidrome, SMB or WebDAV still ask for their own passwords. Keep them.
+3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash.
+4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end test `a_compromised_control_server_cannot_open_locked_nodes` signs grants with the real server key and shows they are refused.
+5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, code approvals and device registrations are rate limited per account and per client address; password hashing runs on a bounded number of threads.
+6. **Recovery.** Stop the server, remove `server.key` (a new one is created), re-enroll the nodes (they pinned the old key), and have people sign in again. Grants live at most 10 minutes.
+
+Node lock in practice:
+
+```sh
+palveni-connect-cli lock keygen --out ~/palveni-lock.key        # on your own computer
+# node.toml:  [lock] keys = ["<the printed public key>"]
+palveni-connect-cli lock sign --key ~/palveni-lock.key --device <device key> --days 365
+```
+
+## Install with an AI assistant
+
+Copy the prompt below into an AI assistant that can run commands on your server (for example over SSH). It asks for the details it needs before changing anything.
+
+````text
+You are helping me install Palveni Connect (https://github.com/chenqi92/palveni-connect),
+a self-hosted connectivity service, on this Linux server with Docker. Follow these rules:
+- Ask me first for: the public domain name for the control server, the e-mail for the TLS
+  certificate, whether this server should also run the data relay, and whether I want an
+  edge relay or a home node set up later. Do not guess them.
+- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_, private keys) into
+  the chat or into files other than the ones the service reads. Never disable TLS verification.
+- Keep the administration API and the web console off ([api] admin = false, web = false) unless
+  I explicitly ask; if I do, bind the API to 127.0.0.1 and use an SSH tunnel.
+- Show me each file before writing it and each command before running anything that changes
+  the system, the firewall or DNS.
+
+Steps:
+1. Check Docker and Docker Compose are installed and that ports 80, 443, 3340, 3341, 3350,
+   3351 (TCP) and 7842 (UDP) are free.
+2. Clone the repository (or download deploy/), and create a working directory with
+   connect.toml, compose.yaml and a certs/ directory based on the files in deploy/.
+3. Obtain a TLS certificate for the domain (for example with certbot) and place fullchain.pem
+   and privkey.pem in certs/ readable by UID 1000. Set up renewal and a container restart
+   after renewal.
+4. Fill connect.toml: data_dir = "/data", [api] bind = "0.0.0.0:7270" (published only on
+   127.0.0.1), [relay.tls] paths, [relay.signal] public_url = "https://<domain>:3341";
+   keep [relay.data] only if I want the data relay (it still stays off until switched on).
+5. Put a TLS reverse proxy (Caddy or nginx) in front of 127.0.0.1:7270 at https://<domain>,
+   then start the stack: docker compose up -d connect.
+6. Create the first administrator with
+   docker compose exec connect palveni-connect user add --admin <name>
+   and let me type the password at the prompt.
+7. Verify: curl https://<domain>/v1/info returns the server key and the signal relay URL;
+   docker compose logs connect shows no errors. Print the signing key with
+   docker compose exec connect palveni-connect key and tell me to keep it for node.toml.
+8. Tell me how to open the terminal console (docker compose exec connect palveni-connect
+   console), how to switch on the data relay later, how to invite an edge relay, and how to
+   enroll a home node with an enrollment key.
+Report what you changed, what you verified and anything you could not do.
+````
+
+## Development
+
+```sh
+cargo test --workspace                       # unit tests and end-to-end tunnels on localhost
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays, and the node lock.
+
+| Crate | Contents |
+|---|---|
+| `crates/connect-proto` | identities, grants, device certificates, proofs, wire frames, API types |
+| `crates/connect-server` | control server, relays, edges, consoles, CLI |
+| `crates/connect-node` | home node |
+| `crates/connect-client` | client library and `palveni-connect-cli` |
+| `crates/connect-tests` | end-to-end tests |
+
+## License
+
+[MPL-2.0](LICENSE).

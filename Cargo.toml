@@ -16,6 +16,7 @@ palveni-connect-client = { path = "crates/connect-client" }
 
 anyhow = "1.0.104"
 argon2 = "0.6.0"
+ratatui = "0.30.2"
 rpassword = "7.5.5"
 axum = "0.8.9"
 base64 = "0.22.1"

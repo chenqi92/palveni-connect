@@ -140,6 +140,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/edge/heartbeat",
             post(edge_heartbeat).layer(DefaultBodyLimit::max(HEARTBEAT_BODY_LIMIT)),
         )
+        .merge(crate::admin_api::routes())
+        .merge(crate::web::routes())
         .fallback(|| async { ApiError(Error::NotFound) })
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(axum::middleware::from_fn(guard_request))

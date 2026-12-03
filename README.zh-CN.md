@@ -1,0 +1,341 @@
+<div align="center">
+
+# Palveni Connect
+
+**从自己的 App 访问家里的服务：网络允许时直连，必要时才中转；账号、分享和中转都由你自己部署。**
+
+[English](README.md) | 简体中文
+
+</div>
+
+<p align="center">
+  <img src="assets/screenshots/console-overview-zh.svg" alt="终端管理界面：概览" width="49%">
+  <img src="assets/screenshots/web-overview.png" alt="网页管理界面：概览" width="49%">
+</p>
+
+Palveni Connect 是一个可以自己部署的小型连接服务，思路接近 Tailscale，但只做一件事：让 [Primuse](https://github.com/chenqi92/primuse) 这类媒体 App 在外面也能打开家里的 Navidrome、Jellyfin、SMB、WebDAV。不需要端口转发，不需要装 VPN 配置文件，服务运营方也看不到传输的内容。
+
+- **点对点优先**：App 和家庭节点基于 QUIC（[iroh](https://github.com/n0-computer/iroh)）打洞后直接通信，中转只负责帮忙建立连接。
+- **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建连和打洞。全速的"数据中转"要运营方打开，并给账号开额度才能用。
+- **账号与权限像 NAS 厂商 ID**：节点用节点上显示的代码或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
+- **多地区边缘中转**：新中转用一次性令牌加入；每个端点实测到所有中转的延迟，自动挂在最近的那个上。
+- **按"服务端可能被攻破"来设计**：隧道端到端加密。可选的"节点锁"让节点只接受主人自己的密钥签过证书的设备，即使控制端被人掌握也打不开。
+- **默认没有网页前端**：管理在服务器本机的终端界面里进行。网页管理界面也有，但要同时打开管理接口和网页两个开关才会出现。
+
+## 目录
+
+- [界面截图](#界面截图)
+- [工作原理](#工作原理)
+- [架构](#架构)
+- [关联项目](#关联项目)
+- [其他项目如何接入](#其他项目如何接入)
+- [部署](#部署)
+- [管理](#管理)
+- [安全模型](#安全模型)
+- [用 AI 助手安装](#用-ai-助手安装)
+- [开发](#开发)
+
+## 界面截图
+
+| 终端管理界面（`palveni-connect console`） | 网页管理界面（默认关闭） |
+|---|---|
+| ![账号](assets/screenshots/console-accounts-zh.svg) | ![账号](assets/screenshots/web-accounts.png) |
+| ![边缘中转](assets/screenshots/console-edges-zh.svg) | ![边缘中转](assets/screenshots/web-edges.png) |
+| ![邀请边缘中转](assets/screenshots/console-invite-zh.svg) | ![登录](assets/screenshots/web-login.png) |
+
+终端界面按系统语言显示（`LANG` 以 `zh` 开头时为中文，否则为英文）。网页截图为英文界面，网页端同样支持中文。
+
+## 工作原理
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as 手机上的 App
+    participant Control as 控制端
+    participant Relay as 信令中转
+    participant Node as 家庭节点（NAS）
+    Node->>Control: 同步：我的地址、我的服务
+    Node->>Relay: 保持连接（它的"家"）
+    App->>Control: 申请访问节点 N 的服务 S
+    Control-->>App: 签名授权（10 分钟）+ 节点地址
+    App->>Relay: 经中转向节点 N 发起 QUIC 握手
+    Relay->>Node: 转发密文
+    App-->>Node: 双方同时向对方的公网地址发包（打洞）
+    Note over App,Node: QUIC 切到直连路径，中转退出
+    App->>Node: 出示授权，之后每条 TCP 连接一条流
+    Node->>Node: 离线验证授权，转发到 127.0.0.1:4533
+```
+
+1. 每个 App 安装、每个家庭节点都有自己的 Ed25519 密钥，公钥就是它在网络上的地址。
+2. 家庭节点常驻连着自己的"家"中转，并把自己的地址报给控制端。
+3. App 要连某个节点时，先向控制端要一张**授权**：控制端签名、10 分钟有效，写明节点、App 自己的公钥、可用的服务，以及是否允许经中转传数据。
+4. App 先经中转连到节点，然后双方同时向对方的公网地址发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包，这就是打洞。打通后 QUIC 立即切到直连。
+5. 节点用加入时固定下来的控制端公钥离线验证授权，并核对授权里写的正是 QUIC 握手刚刚证明过的那把客户端密钥；之后每条流只转发到它指定的服务，而且只能是配置文件里列出的服务。
+6. 打洞失败（两端都在严格的 NAT 后面）时，隧道留在中转上：走信令中转时节点拒绝传数据；节点主人有额度、走数据中转时全速。
+
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph Cloud["你的服务器"]
+        C["控制端<br/>账号、设备、分享、<br/>授权、中转目录"]
+        S["信令中转<br/>限速"]
+        D["数据中转<br/>全速，默认关"]
+        E["边缘中转<br/>其他地区"]
+        C --- S
+        C --- D
+        E -. "加入令牌、心跳、<br/>询问放行谁" .-> C
+    end
+    subgraph Home["家里的网络"]
+        N["家庭节点<br/>palveni-node"]
+        M["Navidrome / Jellyfin /<br/>SMB / WebDAV"]
+        N --> M
+    end
+    A["App<br/>Primuse、Viozi、Lineby"]
+    A -- "HTTPS：登录、授权" --> C
+    N -- "HTTPS：同步、撤销" --> C
+    A <== "QUIC 隧道，端到端加密<br/>直连或经中转" ==> N
+```
+
+| 组件 | 程序 / crate | 运行在 | 作用 |
+|---|---|---|---|
+| 控制端 | `palveni-connect serve` | 你的服务器 | 账号、设备、节点、分享、签发授权、中转目录；也可以自带信令和数据中转 |
+| 边缘中转 | `palveni-connect relay` | 其他地区的服务器 | 只做中转，向控制端询问放行谁 |
+| 家庭节点 | `palveni-node run` | NAS、家里的服务器、容器 | 验证授权，把流转发到配置里的本地服务 |
+| 客户端库 | `palveni-connect-client` | App 内 | 登录、注册设备、开隧道、本地回环端口转发、续期授权、查看路径 |
+| 协议 | `palveni-connect-proto` | 各处 | 身份、授权、设备证书、隧道帧、接口类型 |
+| 管理界面 | `palveni-connect console`、`/admin` | 控制端服务器 | 终端界面（本机随时可用），网页界面（默认关闭） |
+
+**两级中转**：
+
+- 信令中转接受所有已注册的端点，每条连接默认限速 8 KiB/s，够建连、远不够传音视频。
+- 数据中转只接受有额度的账号；节点主人有额度时，被分享的人访问这个节点也能用，额度算在节点主人头上。数据中转还要运营方打开开关才生效。
+- 授权里带一个 `relay` 标记。没有这个标记时，节点只在直连建立后才转发数据。
+- 有额度的节点只挂在数据中转上，并被挡在信令中转之外。
+
+**边缘与选路**：
+
+- 边缘中转用一次性令牌加入一次（`palveni-connect edge invite`），之后每 10 秒心跳一次。中转目录只列出已启用、并且最近有心跳的边缘。
+- 端点实测到每个中转的延迟，挂在最近的那个上，并带迟滞避免来回切换。上海的节点和东京的手机会各自选离自己最近的中转，不需要按域名做就近解析。
+- App 可以配多个控制端地址（例如大陆一个、海外一个）。客户端会同时请求，用最先回应、且服务端密钥一致的那个。
+
+**账号与隔离**：
+
+- 节点加入账号有两种方式：代码方式是节点显示 `KX7M-4QPD`，主人在已登录的 App 里输入，节点永远见不到密码；无界面的安装用一次性密钥。
+- 注册设备和节点都要对一次性挑战签名。
+- 分享到具体服务，可设到期。撤销分享、删除设备、停用账号都会产生撤销记录，节点在一次同步（15 秒）内收到并断开正在用的隧道。
+- 无权访问和不存在一律返回 404。各类令牌前缀不同、分表保存、只存哈希。
+
+## 关联项目
+
+| 项目 | 是什么 | 如何使用 Palveni Connect |
+|---|---|---|
+| [Primuse](https://github.com/chenqi92/primuse) | iOS、macOS、Apple TV 音乐播放器，支持 NAS、媒体服务器、网盘、WebDAV 等音乐源 | 每个源多一种"远程访问方式"：经家庭节点访问家里的 Navidrome、Jellyfin、SMB、WebDAV |
+| Viozi | 视频播放器（开发中） | 同样的远程访问方式，用于家里的视频库；最依赖直连和数据中转额度 |
+| Lineby | 阅读 App（开发中） | 用同一个客户端库访问家里的书库服务 |
+| Palveni Server | 自部署媒体服务器 | 密钥文件格式相同（`palveni-ed25519-secret-v1:`），但不要两边共用同一个密钥文件 |
+| [iroh](https://github.com/n0-computer/iroh) | 带打洞、中转、多路径的 QUIC 传输库 | 底层传输；Palveni Connect 在它之上加了账号、授权、分享、两级中转和边缘 |
+
+## 其他项目如何接入
+
+媒体服务器的源地址不用改。Palveni Connect 只是多出来的一种访问方式，和"直连"、群晖 QuickConnect 这类厂商通道并列。
+
+1. **配置**：在源编辑页的远程访问里加一项"Palveni Connect"，只保存节点 id 和服务 id（例如节点"家里 NAS"、服务 `navidrome`）。真实的目标地址留在节点上。
+2. **运行时**：打开隧道，把服务转发到本机回环端口，再把现有客户端代码指向 `http://127.0.0.1:<端口>`。联网代码不用改别的。
+3. **选路**：在家时仍然优先局域网地址，出门才走隧道。`Tunnel::path()` 能告诉你当前是直连还是中转，走中转时 App 可以降低码率。
+4. **身份**：每个 App 安装生成一把密钥，放进钥匙串，每个账号注册一次（`ControlApi::register_device`）。
+
+```toml
+# Cargo.toml
+[dependencies]
+palveni-connect-client = { git = "https://github.com/chenqi92/palveni-connect", default-features = false }
+palveni-connect-proto = { git = "https://github.com/chenqi92/palveni-connect" }
+```
+
+```rust
+use palveni_connect_client::{Connector, ConnectorOptions, ControlApi};
+use palveni_connect_proto::{SecretIdentity, ServiceScope};
+
+async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
+    // 同一个控制端的多个地址，用最先回应的那个。
+    let urls = ["https://connect.example.com".to_owned()];
+    let (api, info) = ControlApi::fastest(&urls, None).await?;
+    api.login("alice", "correct horse battery").await?;
+    let device = api.register_device(identity, "Alice 的 iPhone", Some("ios")).await?;
+
+    let connector =
+        Connector::bind(identity, api.clone(), &device.id, &info.relays, ConnectorOptions::default())
+            .await?;
+    let node = api.nodes().await?.into_iter().next().expect("一个节点");
+    let tunnel = connector
+        .open(&node.id, Some(ServiceScope::only(["navidrome"])))
+        .await?;
+    let forward = tunnel.forward("navidrome", "127.0.0.1:0".parse()?).await?;
+    println!("Navidrome 在 http://{}", forward.local_addr());
+    println!("路径：{:?}", tunnel.path().kind); // Direct（直连）或 Relay（中转）
+    Ok(())
+}
+```
+
+**Apple 平台**：
+
+- 客户端库是 Rust 写的，计划打包成 XCFramework（UniFFI 或 swift-bridge），供 iOS、iPadOS、tvOS、macOS 共用。
+- 对于必须保留原主机名来做证书校验的 HTTPS 服务，计划提供本地 HTTP CONNECT 代理作为回环端口转发之外的另一种方式。
+
+**节点锁**：节点开了锁时，设备还需要主人用锁密钥签的证书，签发命令是 `palveni-connect-cli lock sign --key lock.key --device <设备公钥>`。App 通过 `Connector::set_certificates` 带上证书。
+
+## 部署
+
+GitHub Actions 在每次推送 `main` 和打 `v*` 标签时构建 `linux/amd64` 与 `linux/arm64` 两种架构的镜像：
+
+- `ghcr.io/chenqi92/palveni-connect`：控制端、边缘中转
+- `ghcr.io/chenqi92/palveni-node`：家庭节点
+
+示例在 [`deploy/`](deploy)：`compose.yaml`、`connect.toml`、`edge.toml`、`node.toml`。
+
+```sh
+# 控制端（中转需要正式 TLS 证书，放在 deploy/certs）
+docker compose -f deploy/compose.yaml up -d connect
+docker compose -f deploy/compose.yaml exec connect palveni-connect user add --admin admin
+docker compose -f deploy/compose.yaml exec connect palveni-connect console
+
+# 其他地区的边缘中转（令牌来自 `palveni-connect edge invite hk-1 --region hk`）
+PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
+
+# NAS 上的家庭节点（加入密钥在 App 里生成，或用 `palveni-connect-cli enroll-key`）
+PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile node up -d node
+```
+
+| 端口 | 协议 | 用途 |
+|---|---|---|
+| 7270 | TCP | 接口；只监听本机，前面放 TLS 反向代理 |
+| 3340 / 3341 | TCP | 信令中转（HTTP 用于网络门户探测 / HTTPS） |
+| 7842 | UDP | QUIC 地址探测（保持这个端口号） |
+| 3350 / 3351 | TCP | 数据中转（打开之前不会被使用） |
+
+家庭节点要用 `network_mode: host`：打洞要用宿主机的 UDP，转发的目标通常也在局域网里。在中国大陆：用大陆服务器以域名提供 HTTPS 需要 ICP 备案；向公众提供中转可能涉及增值电信业务许可，正式运营前请先确认。
+
+## 管理
+
+```sh
+palveni-connect console                          # 终端管理界面，在服务器上运行
+palveni-connect user add --admin admin           # 密码在提示时输入，或用 PALVENI_CONNECT_PASSWORD
+palveni-connect settings set --data-relay true   # 数据中转总开关，默认关
+palveni-connect user set alice --data-relay true # 给某个账号开额度
+palveni-connect edge invite hk-1 --region hk     # 生成边缘中转的一次性加入令牌
+palveni-connect edge list
+palveni-connect key                              # 节点固定的授权签名公钥
+```
+
+这些命令直接操作数据库，服务运行时也能用；运行中的服务在 15 秒内感知变化。
+
+网页管理界面默认关闭。要用时需同时打开两个开关，并通过 SSH 隧道访问，不要暴露在公网：
+
+```toml
+[api]
+bind = "127.0.0.1:7270"
+admin = true   # 远程管理接口
+web = true     # /admin 网页管理界面
+```
+
+```sh
+ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:7270/admin
+```
+
+网页界面的安全措施：
+
+- 静态页面直接编进程序，不从任何地方加载外部资源；
+- 在严格的内容安全策略（CSP）下运行；
+- 数据只按纯文本渲染；
+- 登录令牌只保存在当前标签页（不用 Cookie）。
+
+## 安全模型
+
+每一层在出问题时能挡住什么：
+
+1. **传输内容**：隧道是 App 与节点之间端到端加密的 QUIC，控制端和任何中转都读不到。
+2. **家里服务的密码**：隧道只提供网络可达，Navidrome、SMB、WebDAV 仍然要各自登录。请保留这些密码。
+3. **数据库泄露**：密码是 Argon2id 哈希，所有令牌和加入代码都只存哈希。
+4. **签名密钥被盗**：拿到它的人能签授权，从而连到没上锁的节点（仍被第 2 层挡住）。开了**节点锁**的节点还要求设备证书，证书由只存在于主人设备上的锁密钥签发。这样控制端仍能撤销访问，但已经无法授予访问。端到端测试 `a_compromised_control_server_cannot_open_locked_nodes` 用控制端真实的签名密钥签授权，验证了它会被拒绝。
+5. **攻击面**：
+   - 远程管理接口和网页界面默认关闭，管理通过 SSH 在终端界面里进行。
+   - 容器以非 root 用户、只读根文件系统、不带任何 capability 运行。
+   - 登录、注册、代码批准、设备注册都按账号和来源地址限速，密码哈希的并发数有上限。
+6. **应急处置**：
+   1. 停掉控制端，删除 `server.key`（会自动生成新的）。
+   2. 重新加入各个节点（它们固定的是旧密钥）。
+   3. 让大家重新登录。授权最长 10 分钟有效，旧授权会自然过期。
+
+节点锁的用法：
+
+```sh
+palveni-connect-cli lock keygen --out ~/palveni-lock.key        # 在你自己的电脑上
+# node.toml：[lock] keys = ["<打印出来的公钥>"]
+palveni-connect-cli lock sign --key ~/palveni-lock.key --device <设备公钥> --days 365
+```
+
+## 用 AI 助手安装
+
+把下面的提示词复制给一个能在你服务器上执行命令的 AI 助手（例如通过 SSH 连接到服务器的助手）。它会先问清楚需要的信息，再动手。
+
+````text
+请帮我在这台装有 Docker 的 Linux 服务器上安装 Palveni Connect
+（https://github.com/chenqi92/palveni-connect），这是一个自部署的连接服务。请遵守：
+- 先问我：控制端使用的公网域名、申请 TLS 证书用的邮箱、这台服务器是否同时提供数据中转、
+  之后是否还要部署边缘中转或家庭节点。不要自己猜。
+- 不要把任何密钥信息（密码、pcs_/pcn_/pce_/pcj_/pck_ 开头的令牌、私钥）打印到对话里，
+  也不要写进服务读取之外的文件；不要关闭 TLS 校验。
+- 除非我明确要求，保持远程管理接口和网页界面关闭（[api] admin = false、web = false）；
+  如果我要求打开，接口只监听 127.0.0.1，并通过 SSH 隧道访问。
+- 写入每个文件前先给我看内容；执行会改动系统、防火墙或 DNS 的命令前先告诉我。
+
+步骤：
+1. 确认已安装 Docker 和 Docker Compose，并且 TCP 端口 80、443、3340、3341、3350、3351
+   和 UDP 端口 7842 没有被占用。
+2. 克隆仓库（或只下载 deploy/），参照 deploy/ 里的文件建立工作目录，包含 connect.toml、
+   compose.yaml 和 certs/ 目录。
+3. 为域名申请 TLS 证书（例如用 certbot），把 fullchain.pem 和 privkey.pem 放进 certs/，
+   确保 UID 1000 可读；配置自动续期，并在续期后重启容器。
+4. 填写 connect.toml：data_dir = "/data"；[api] bind = "0.0.0.0:7270"（只映射到宿主机的
+   127.0.0.1）；[relay.tls] 证书路径；[relay.signal] public_url = "https://<域名>:3341"；
+   只有我需要数据中转时才保留 [relay.data]（即使保留，也要之后手动打开才会生效）。
+5. 在 127.0.0.1:7270 前面配置 TLS 反向代理（Caddy 或 nginx），对外地址为 https://<域名>，
+   然后启动：docker compose up -d connect。
+6. 用 docker compose exec connect palveni-connect user add --admin <用户名>
+   创建第一个管理员，让我在提示时自己输入密码。
+7. 验证：curl https://<域名>/v1/info 能返回服务端密钥和信令中转地址；
+   docker compose logs connect 没有错误。用 docker compose exec connect palveni-connect key
+   打印签名公钥，提醒我保存，供 node.toml 使用。
+8. 告诉我如何打开终端管理界面（docker compose exec connect palveni-connect console）、
+   以后如何打开数据中转、如何邀请边缘中转、如何用加入密钥接入家庭节点。
+最后汇报你改了什么、验证了什么，以及哪些没能完成。
+````
+
+## 开发
+
+```sh
+cargo test --workspace                       # 单元测试，以及本机上的端到端隧道测试
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+`crates/connect-tests` 在一个进程里启动控制端、中转、家庭节点和客户端，经真实中转跑真实的 QUIC 隧道。覆盖的场景有：
+
+- 账号隔离；
+- 伪造和冒用授权；
+- 分享范围与撤销；
+- 两级中转及其开关；
+- 边缘中转；
+- 节点锁。
+
+| crate | 内容 |
+|---|---|
+| `crates/connect-proto` | 身份、授权、设备证书、证明、隧道帧、接口类型 |
+| `crates/connect-server` | 控制端、中转、边缘、管理界面、命令行 |
+| `crates/connect-node` | 家庭节点 |
+| `crates/connect-client` | 客户端库与 `palveni-connect-cli` |
+| `crates/connect-tests` | 端到端测试 |
+
+## 许可证
+
+[MPL-2.0](LICENSE)。

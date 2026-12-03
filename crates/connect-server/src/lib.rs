@@ -4,15 +4,18 @@
 //! It never carries tunnel payloads itself: a tunnel is either direct between
 //! an app and a home node, or forwarded as ciphertext by a relay.
 
+pub mod admin_api;
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod console;
 pub mod edge;
 pub mod error;
 pub mod ops;
 pub mod policy;
 pub mod relay;
 pub mod store;
+pub mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
