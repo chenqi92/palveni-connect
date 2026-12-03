@@ -1,0 +1,248 @@
+# 手动发布一个版本：Actions → Release → Run workflow，填版本号（例如 0.2.0，不带 v）。
+#
+# 先把要发布的东西全部构建好，都成功了才发布；构建阶段任何一步失败，都不会留下标签、
+# Release 或镜像标签：
+#   1. check   格式、clippy、全部测试；版本号格式正确、没有发布过，只能从 main 发布。
+#   2. apple   在 macOS 上构建 XCFramework 压缩包，算出 Package.swift 用的校验和。
+#   3. images  connect、node 两个镜像，amd64、arm64 各在原生运行器上编译，先按摘要推到 GHCR
+#              （没有标签，发布前谁也拉不到）。
+#   4. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
+#              打标签 v<版本>，建 GitHub Release 并附上压缩包。main 在构建期间有新提交时停下。
+#   5. tags    给镜像打上版本号（和 latest）：GHCR，以及配置了 DOCKERHUB_TOKEN 时的 Docker Hub。
+#              这一步失败可以单独「Re-run failed jobs」（构建好的摘要保留 3 天）。
+#
+# Docker Hub：仓库 Secret DOCKERHUB_TOKEN（Docker Hub 的访问令牌，要有推送权限）；用户名默认
+# palveni，可以用仓库变量 DOCKERHUB_USERNAME 改。镜像名是 <用户名>/palveni-connect 和
+# <用户名>/palveni-node。没配 Secret 时只推 GHCR。
+#
+# 勾选「只构建不发布」时只跑 1–3，并且不推送任何东西。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号，例如 0.2.0（不带 v）
+        required: true
+        type: string
+      dry_run:
+        description: 只构建不发布
+        type: boolean
+        default: false
+      latest:
+        description: 镜像同时标为 latest
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: 版本号
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号要写成 1.2.3 这样，不带 v"; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION 已经发布过"; exit 1
+          fi
+          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::只能从 main 发布（现在是 $GITHUB_REF）"; exit 1
+          fi
+      - run: scripts/set-version.sh "$VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
+
+  apple:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: scripts/set-version.sh "$VERSION"
+      - name: XCFramework
+        run: scripts/release-apple.sh "$VERSION"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: apple
+          path: |
+            target/release-apple/${{ inputs.version }}/PalveniConnectFFI.xcframework.zip
+            Package.swift
+            apple/PalveniConnect/Sources/PalveniConnect/Generated/palveni_connect_ffi.swift
+          if-no-files-found: error
+          retention-days: 3
+
+  images:
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [connect, node]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: scripts/set-version.sh "$VERSION"
+      - name: 镜像名
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/palveni-${{ matrix.image }}" >> "$GITHUB_ENV"
+          platform="${{ matrix.platform }}"
+          echo "PAIR=${{ matrix.image }}-${platform//\//-}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: ${{ !inputs.dry_run }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.image }}
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: ${{ inputs.dry_run && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
+          cache-from: type=gha,scope=${{ env.PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PAIR }}
+      - if: ${{ !inputs.dry_run }}
+        name: 记下摘要
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+      - if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: digests-${{ env.PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    if: ${{ !inputs.dry_run }}
+    needs: [check, apple, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: apple
+          path: /tmp/apple
+      - name: 提交版本并打标签
+        run: |
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "::error::构建期间 main 有了新提交，请重新运行发布"; exit 1
+          fi
+          scripts/set-version.sh "$VERSION"
+          cp /tmp/apple/Package.swift Package.swift
+          cp /tmp/apple/apple/PalveniConnect/Sources/PalveniConnect/Generated/palveni_connect_ffi.swift \
+            apple/PalveniConnect/Sources/PalveniConnect/Generated/palveni_connect_ffi.swift
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock Package.swift apple/PalveniConnect/Sources/PalveniConnect/Generated
+          git commit -m "发布 $VERSION"
+          git tag -a "v$VERSION" -m "v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          owner="${OWNER,,}"
+          cat > /tmp/notes.md <<EOF
+          Swift Package Manager:
+
+              .package(url: "https://github.com/${GITHUB_REPOSITORY}", exact: "$VERSION")
+
+          Container images (linux/amd64, linux/arm64):
+
+              ghcr.io/$owner/palveni-connect:$VERSION
+              ghcr.io/$owner/palveni-node:$VERSION
+          EOF
+          gh release create "v$VERSION" \
+            "/tmp/apple/target/release-apple/$VERSION/PalveniConnectFFI.xcframework.zip" \
+            --title "v$VERSION" --notes-file /tmp/notes.md --verify-tag
+
+  tags:
+    if: ${{ !inputs.dry_run }}
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [connect, node]
+    env:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'palveni' }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.image }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: ${{ env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - name: 多架构清单与标签
+        working-directory: /tmp/digests
+        env:
+          LATEST: ${{ inputs.latest }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          source="ghcr.io/${OWNER,,}/palveni-${{ matrix.image }}"
+          targets=("$source")
+          if [[ -n "$DOCKERHUB_TOKEN" ]]; then
+            targets+=("docker.io/${DOCKERHUB_USERNAME}/palveni-${{ matrix.image }}")
+          else
+            echo "::warning::没有配置 DOCKERHUB_TOKEN，这次只推 GHCR"
+          fi
+          tags=()
+          for target in "${targets[@]}"; do
+            tags+=(-t "$target:$VERSION")
+            if [[ "$LATEST" == true ]]; then tags+=(-t "$target:latest"); fi
+          done
+          docker buildx imagetools create "${tags[@]}" $(printf "$source@sha256:%s " *)
+          for target in "${targets[@]}"; do
+            docker buildx imagetools inspect "$target:$VERSION"
+          done
