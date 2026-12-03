@@ -494,7 +494,7 @@
         services: services.map(([id, label]) => ({ id, name: label, kind: 'http' })),
       })),
       edges: [
-        ['hk-1', 'hk', true, true, 6], ['tokyo-1', 'jp', true, false, 3 * 3600], ['sh-1', 'cn-east', true, null, null],
+        ['east-1', 'east', true, true, 6], ['west-1', 'west', true, false, 3 * 3600], ['south-1', 'south', true, null, null],
       ].map(([name, region, enabled, online, seen], index) => ({
         id: 'e_demo' + index, name, region, enabled, online: Boolean(online), createdAt: at(5 * day),
         lastSeenAt: seen === null ? null : at(seen), version: online === null ? null : '0.1.0',
@@ -556,9 +556,9 @@
         version: '0.1.0', serverKey: '7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2',
         settings: { ...data.settings },
         relays: {
-          signal: [{ url: 'https://connect.example.com:3341/', name: 'main', region: 'cn-east' },
+          signal: [{ url: 'https://connect.example.com:3341/', name: 'main', region: 'central' },
             ...enabled.filter((e) => e.online).map((e) => ({ url: e.relays[0].url, name: e.name, region: e.region }))],
-          data: data.settings.dataRelayEnabled ? [{ url: 'https://connect.example.com:3351/', name: 'main', region: 'cn-east' },
+          data: data.settings.dataRelayEnabled ? [{ url: 'https://connect.example.com:3351/', name: 'main', region: 'central' },
             ...enabled.filter((e) => e.online).map((e) => ({ url: e.relays[1].url, name: e.name, region: e.region }))] : [],
         },
         accounts: { total: users.length, admins: users.filter((u) => u.isAdmin).length, disabled: users.filter((u) => u.disabled).length, dataRelayAllowed: users.filter((u) => u.dataRelayAllowed).length },
@@ -906,8 +906,8 @@
 
   async function inviteEdge(main) {
     const reply = await modal((box, close) => {
-      const name = h('input', { id: 'edge-name', placeholder: 'hk-1', maxlength: 32, autocomplete: 'off', spellcheck: 'false' });
-      const region = h('input', { id: 'edge-region', placeholder: 'hk', maxlength: 32, autocomplete: 'off', spellcheck: 'false' });
+      const name = h('input', { id: 'edge-name', placeholder: 'east-1', maxlength: 32, autocomplete: 'off', spellcheck: 'false' });
+      const region = h('input', { id: 'edge-region', placeholder: 'east', maxlength: 32, autocomplete: 'off', spellcheck: 'false' });
       const error = h('div', { class: 'form-error' });
       const form = h('form', { novalidate: true },
         h('div', { class: 'field' }, h('label', { for: 'edge-name' }, t('name')), name),

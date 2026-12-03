@@ -16,7 +16,7 @@ web = false
 
 [relay]
 name = "main"
-region = "cn-east"
+region = "central"
 
 # 中转必须用正式证书（例如 certbot 或 Caddy 签发后挂载进来）。
 [relay.tls]

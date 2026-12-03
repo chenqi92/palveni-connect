@@ -55,9 +55,9 @@ impl RelayTier {
 pub struct RelayInfo {
     /// The URL endpoints dial, written the way iroh writes relay URLs.
     pub url: String,
-    /// Operator label, e.g. `local` or `hk-1`.
+    /// Operator label, e.g. `local` or `east-1`.
     pub name: String,
-    /// Free-form region hint such as `cn-east`, `hk` or `us-west`. Endpoints
+    /// Free-form region hint such as `central`, `east` or `west`. Endpoints
     /// do not rely on it: they measure latency to every relay and home on
     /// the nearest.
     pub region: Option<String>,
@@ -402,7 +402,7 @@ pub struct AdminUserPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EdgeInvite {
-    /// Unique label, e.g. `hk-1`.
+    /// Unique label, e.g. `east-1`.
     pub name: String,
     pub region: Option<String>,
 }

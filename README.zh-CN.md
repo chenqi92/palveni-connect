@@ -13,13 +13,13 @@
   <img src="assets/screenshots/web-overview.png" alt="网页管理界面：概览" width="49%">
 </p>
 
-Palveni Connect 是一个可以自己部署的小型连接服务，思路接近 Tailscale，但只做一件事：让 [Primuse](https://github.com/chenqi92/primuse) 这类媒体 App 在外面也能打开家里的 Navidrome、Jellyfin、SMB、WebDAV。不需要端口转发，不需要装 VPN 配置文件，服务运营方也看不到传输的内容。
+Palveni Connect 是一个可以自己部署的小型连接服务，只做一件事：让 [Primuse](https://github.com/chenqi92/primuse) 这类 App 在外面也能打开家里的 Navidrome、Jellyfin、SMB、WebDAV。不需要在路由器上开端口，服务运营方也看不到传输的内容。
 
-- **点对点优先**：App 和家庭节点基于 QUIC（[iroh](https://github.com/n0-computer/iroh)）打洞后直接通信，中转只负责帮忙建立连接。
-- **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建连和打洞。全速的"数据中转"要运营方打开，并给账号开额度才能用。
-- **账号与权限像 NAS 厂商 ID**：节点用节点上显示的代码或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
+- **点对点优先**：网络允许时，App 和家庭节点基于 QUIC（[iroh](https://github.com/n0-computer/iroh)）直接通信，中转只负责帮忙建立连接。
+- **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建立连接。全速的"数据中转"要运营方打开，并给账号开额度才能用。
+- **账号与按服务分享**：节点用节点上显示的代码或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
 - **多地区边缘中转**：新中转用一次性令牌加入；每个端点实测到所有中转的延迟，自动挂在最近的那个上。
-- **按"服务端可能被攻破"来设计**：隧道端到端加密。可选的"节点锁"让节点只接受主人自己的密钥签过证书的设备，即使控制端被人掌握也打不开。
+- **服务端碰不到你的内容**：隧道端到端加密。可选的"节点锁"让节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。
 - **默认没有网页前端**：管理在服务器本机的终端界面里进行。网页管理界面也有，但要同时打开管理接口和网页两个开关才会出现。
 
 ## 目录
@@ -60,7 +60,7 @@ sequenceDiagram
     Control-->>App: 签名授权（10 分钟）+ 节点地址
     App->>Relay: 经中转向节点 N 发起 QUIC 握手
     Relay->>Node: 转发密文
-    App-->>Node: 双方同时向对方的公网地址发包（打洞）
+    App-->>Node: 双方同时向对方的公网地址发包
     Note over App,Node: QUIC 切到直连路径，中转退出
     App->>Node: 出示授权，之后每条 TCP 连接一条流
     Node->>Node: 离线验证授权，转发到 127.0.0.1:4533
@@ -69,9 +69,9 @@ sequenceDiagram
 1. 每个 App 安装、每个家庭节点都有自己的 Ed25519 密钥，公钥就是它在网络上的地址。
 2. 家庭节点常驻连着自己的"家"中转，并把自己的地址报给控制端。
 3. App 要连某个节点时，先向控制端要一张**授权**：控制端签名、10 分钟有效，写明节点、App 自己的公钥、可用的服务，以及是否允许经中转传数据。
-4. App 先经中转连到节点，然后双方同时向对方的公网地址发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包，这就是打洞。打通后 QUIC 立即切到直连。
+4. App 先经中转连到节点，然后双方同时向对方的公网地址发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包。直连一建立，QUIC 立即切过去。
 5. 节点用加入时固定下来的控制端公钥离线验证授权，并核对授权里写的正是 QUIC 握手刚刚证明过的那把客户端密钥；之后每条流只转发到它指定的服务，而且只能是配置文件里列出的服务。
-6. 打洞失败（两端都在严格的 NAT 后面）时，隧道留在中转上：走信令中转时节点拒绝传数据；节点主人有额度、走数据中转时全速。
+6. 建立不了直连（例如两端都在严格的 NAT 后面）时，隧道留在中转上：走信令中转时节点拒绝传数据；节点主人有额度、走数据中转时全速。
 
 ## 架构
 
@@ -109,15 +109,15 @@ flowchart LR
 **两级中转**：
 
 - 信令中转接受所有已注册的端点，每条连接默认限速 8 KiB/s，够建连、远不够传音视频。
-- 数据中转只接受有额度的账号；节点主人有额度时，被分享的人访问这个节点也能用，额度算在节点主人头上。数据中转还要运营方打开开关才生效。
+- 数据中转只接受有额度的账号；节点主人有额度时，被分享的人访问这个节点也能用，用的是节点主人的额度。数据中转还要运营方打开开关才生效。
 - 授权里带一个 `relay` 标记。没有这个标记时，节点只在直连建立后才转发数据。
 - 有额度的节点只挂在数据中转上，并被挡在信令中转之外。
 
 **边缘与选路**：
 
 - 边缘中转用一次性令牌加入一次（`palveni-connect edge invite`），之后每 10 秒心跳一次。中转目录只列出已启用、并且最近有心跳的边缘。
-- 端点实测到每个中转的延迟，挂在最近的那个上，并带迟滞避免来回切换。上海的节点和东京的手机会各自选离自己最近的中转，不需要按域名做就近解析。
-- App 可以配多个控制端地址（例如大陆一个、海外一个）。客户端会同时请求，用最先回应、且服务端密钥一致的那个。
+- 端点实测到每个中转的延迟，挂在最近的那个上，并带迟滞避免来回切换。不在同一个地方的节点和手机会各自选离自己最近的中转，不需要按域名做就近解析。
+- App 可以配同一个控制端的多个地址（例如不同网络上的入口）。客户端会同时请求，用最先回应、且服务端密钥一致的那个。
 
 **账号与隔离**：
 
@@ -134,7 +134,7 @@ flowchart LR
 | Viozi | 视频播放器（开发中） | 同样的远程访问方式，用于家里的视频库；最依赖直连和数据中转额度 |
 | Lineby | 阅读 App（开发中） | 用同一个客户端库访问家里的书库服务 |
 | Palveni Server | 自部署媒体服务器 | 密钥文件格式相同（`palveni-ed25519-secret-v1:`），但不要两边共用同一个密钥文件 |
-| [iroh](https://github.com/n0-computer/iroh) | 带打洞、中转、多路径的 QUIC 传输库 | 底层传输；Palveni Connect 在它之上加了账号、授权、分享、两级中转和边缘 |
+| [iroh](https://github.com/n0-computer/iroh) | 支持直连、中转、多路径的 QUIC 传输库 | 底层传输；Palveni Connect 在它之上加了账号、授权、分享、两级中转和边缘 |
 
 ## 其他项目如何接入
 
@@ -179,17 +179,21 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 
 **Apple 平台**：
 
-- 客户端库是 Rust 写的，计划打包成 XCFramework（UniFFI 或 swift-bridge），供 iOS、iPadOS、tvOS、macOS 共用。
-- 对于必须保留原主机名来做证书校验的 HTTPS 服务，计划提供本地 HTTP CONNECT 代理作为回环端口转发之外的另一种方式。
+- [`apple/PalveniConnect`](apple/PalveniConnect) 是建在同一个 Rust 客户端上的 Swift 包（iOS 16、macOS 13、tvOS 16），绑定由 UniFFI 生成；XCFramework 用 `scripts/build-xcframework.sh` 在 Mac 上构建。
+- `ConnectClient` 负责登录、设备、节点和分享。`ConnectClient.serve` 返回 `ServiceEndpoint`：每个节点和服务一个本机回环端口，进程存活期间不变，带 `warmUp()`、`path()` 和 `stop()`。
+- `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里。
+- 访问 HTTPS 服务时连本机回环端口，证书按服务自己的主机名校验。
 
 **节点锁**：节点开了锁时，设备还需要主人用锁密钥签的证书，签发命令是 `palveni-connect-cli lock sign --key lock.key --device <设备公钥>`。App 通过 `Connector::set_certificates` 带上证书。
 
 ## 部署
 
-GitHub Actions 在每次推送 `main` 和打 `v*` 标签时构建 `linux/amd64` 与 `linux/arm64` 两种架构的镜像：
+`linux/amd64` 与 `linux/arm64` 两种架构的镜像计划由 GitHub Actions 发布：
 
 - `ghcr.io/chenqi92/palveni-connect`：控制端、边缘中转
 - `ghcr.io/chenqi92/palveni-node`：家庭节点
+
+发布之前可以在本地构建：`docker build --target connect -t ghcr.io/chenqi92/palveni-connect .`，以及 `docker build --target node -t ghcr.io/chenqi92/palveni-node .`。
 
 示例在 [`deploy/`](deploy)：`compose.yaml`、`connect.toml`、`edge.toml`、`node.toml`。
 
@@ -199,7 +203,7 @@ docker compose -f deploy/compose.yaml up -d connect
 docker compose -f deploy/compose.yaml exec connect palveni-connect user add --admin admin
 docker compose -f deploy/compose.yaml exec connect palveni-connect console
 
-# 其他地区的边缘中转（令牌来自 `palveni-connect edge invite hk-1 --region hk`）
+# 其他地区的边缘中转（令牌来自 `palveni-connect edge invite east-1 --region east`）
 PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
 
 # NAS 上的家庭节点（加入密钥在 App 里生成，或用 `palveni-connect-cli enroll-key`）
@@ -213,7 +217,7 @@ PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile 
 | 7842 | UDP | QUIC 地址探测（保持这个端口号） |
 | 3350 / 3351 | TCP | 数据中转（打开之前不会被使用） |
 
-家庭节点要用 `network_mode: host`：打洞要用宿主机的 UDP，转发的目标通常也在局域网里。在中国大陆：用大陆服务器以域名提供 HTTPS 需要 ICP 备案；向公众提供中转可能涉及增值电信业务许可，正式运营前请先确认。
+家庭节点要用 `network_mode: host`：直连要用宿主机的 UDP，转发的目标通常也在局域网里。
 
 ## 管理
 
@@ -222,7 +226,7 @@ palveni-connect console                          # 终端管理界面，在服�
 palveni-connect user add --admin admin           # 密码在提示时输入，或用 PALVENI_CONNECT_PASSWORD
 palveni-connect settings set --data-relay true   # 数据中转总开关，默认关
 palveni-connect user set alice --data-relay true # 给某个账号开额度
-palveni-connect edge invite hk-1 --region hk     # 生成边缘中转的一次性加入令牌
+palveni-connect edge invite east-1 --region east # 生成边缘中转的一次性加入令牌
 palveni-connect edge list
 palveni-connect key                              # 节点固定的授权签名公钥
 ```

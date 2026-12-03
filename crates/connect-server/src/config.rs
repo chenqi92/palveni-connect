@@ -87,7 +87,7 @@ pub struct RelaysConfig {
     /// Label in the relay directory; defaults to `local`. Edges use the name
     /// they were invited with instead.
     pub name: Option<String>,
-    /// Region hint shown to apps, e.g. `cn-east`; edges use the invitation's.
+    /// Region hint shown to apps, e.g. `central`; edges use the invitation's.
     pub region: Option<String>,
     pub tls: Option<TlsFiles>,
     /// Without it nobody can be reached across NAT unless a direct address works.

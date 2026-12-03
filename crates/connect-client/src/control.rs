@@ -83,8 +83,8 @@ impl ControlApi {
         })
     }
 
-    /// Several addresses of the same control server (for example one inside
-    /// mainland China and one outside): asks all of them at once and keeps the
+    /// Several addresses of the same control server (for example on different
+    /// networks): asks all of them at once and keeps the
     /// first that answers with the expected server key. With `expected` unset
     /// the first answer wins, so pass the key pinned at sign-in when you have it.
     pub async fn fastest(

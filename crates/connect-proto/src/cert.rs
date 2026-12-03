@@ -7,8 +7,8 @@
 //! devices and never on the control server: a compromised control server can
 //! still withhold or revoke access, but it can no longer grant any.
 //!
-//! The idea follows Tailscale's Tailnet Lock: trust in new devices comes
-//! from signatures by keys the owner controls, not from the coordinator.
+//! Trust in new devices comes from signatures by keys the owner controls,
+//! not from the coordinator.
 //!
 //! Token format: `pcc1.<base64url(payload JSON)>.<base64url(signature)>`.
 

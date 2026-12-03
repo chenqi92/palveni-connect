@@ -243,8 +243,8 @@ async fn edge_relays_join_and_carry_tunnels() {
     let alice = world.user("alice", true).await;
     let invite = alice
         .admin_invite_edge(&EdgeInvite {
-            name: "hk-1".into(),
-            region: Some("hk".into()),
+            name: "east-1".into(),
+            region: Some("east".into()),
         })
         .await
         .unwrap();
@@ -264,10 +264,10 @@ async fn edge_relays_join_and_carry_tunnels() {
     )
     .await
     .unwrap();
-    assert_eq!(edge.name(), "hk-1");
+    assert_eq!(edge.name(), "east-1");
     let info = alice.info().await.unwrap();
     assert_eq!(info.relays.signal.len(), 1);
-    assert_eq!(info.relays.signal[0].region.as_deref(), Some("hk"));
+    assert_eq!(info.relays.signal[0].region.as_deref(), Some("east"));
     assert!(info.relays.data.is_empty(), "data relay is off by default");
 
     // The join token works once.

@@ -158,9 +158,9 @@ fn sample_store() -> Store {
                 ]
             };
             for (name, region, host, seen_ago) in [
-                ("hk-1", "hk", "hk1.relay.example.com", Some(6)),
-                ("tokyo-1", "jp", "tyo1.relay.example.com", Some(3 * 3600)),
-                ("sh-1", "cn-east", "", None),
+                ("east-1", "east", "east1.relay.example.com", Some(6)),
+                ("west-1", "west", "west1.relay.example.com", Some(3 * 3600)),
+                ("south-1", "south", "", None),
             ] {
                 let (_, token, _) = edges::invite(c, name, Some(region), now - 5 * day)?;
                 if let Some(seen_ago) = seen_ago {
@@ -251,7 +251,7 @@ fn the_overview_shows_the_banner_and_live_counts() {
         .collect();
     assert!(screen.contains('▀') || screen.contains('█'), "banner drawn");
     assert!(screen.contains("HOME NODES"));
-    assert!(screen.contains("hk-1"));
+    assert!(screen.contains("east-1"));
     // 4 of 5 nodes synced recently.
     assert_eq!(app.snapshot.counts.nodes_online, 4);
 }

@@ -12,8 +12,8 @@
 //!    except nodes that live on the data relay (rule 6).
 //! 5. The data relay admits nothing while the operator has it switched off.
 //!    When on, it admits endpoints of entitled accounts, plus client devices
-//!    that hold a share of an entitled owner's node: relay use is billed to
-//!    the owner of the node being reached.
+//!    that hold a share of an entitled owner's node: relay use counts against
+//!    the allowance of the owner of the node being reached.
 //! 6. A node whose owner may use the data relay, while one is available,
 //!    homes there and is kept off the signal relay. Otherwise a client could
 //!    keep reaching it through the signal relay (for example over a path

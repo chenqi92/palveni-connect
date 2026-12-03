@@ -1,6 +1,6 @@
 # 边缘中转：放在另一个地区的机器上，向控制端询问放行谁。
 # 第一次启动需要控制端签发的一次性加入令牌：
-#   控制端：palveni-connect edge invite hk-1 --region hk   （或在控制台「边缘中转」页按 i）
+#   控制端：palveni-connect edge invite east-1 --region east   （或在控制台「边缘中转」页按 i）
 #   边缘：  PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose up -d edge
 # 加入后中转地址就固定了；要换地址，先在控制端移除这个边缘再重新邀请。
 data_dir = "/data"

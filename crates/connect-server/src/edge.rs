@@ -6,8 +6,8 @@
 //! reports to the control server every few seconds. The control server lists
 //! its relays in the relay directory while the reports keep arriving, and
 //! every endpoint measures its latency to all listed relays and homes on the
-//! nearest one, so a node in Shanghai and a phone in Tokyo each pick their
-//! own closest relay without any DNS tricks.
+//! nearest one, so a node and a phone in different places each pick their
+//! own closest relay without DNS-based routing.
 
 use std::collections::HashMap;
 use std::path::Path;
