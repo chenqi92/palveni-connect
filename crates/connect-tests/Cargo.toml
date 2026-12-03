@@ -1,0 +1,24 @@
+[package]
+name = "palveni-connect-tests"
+description = "End-to-end tests: control server, home node and client in one process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[dev-dependencies]
+palveni-connect-proto.workspace = true
+palveni-connect-server.workspace = true
+palveni-connect-node.workspace = true
+palveni-connect-client.workspace = true
+anyhow.workspace = true
+iroh.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

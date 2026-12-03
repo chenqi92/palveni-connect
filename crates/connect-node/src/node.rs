@@ -1,0 +1,1073 @@
+//! The running node: keeps in touch with the control server and serves
+//! tunnels.
+//!
+//! A tunnel is one QUIC connection from a client app. The node admits it only
+//! when the grant on its control stream verifies against the pinned server
+//! key, names this node, and names the very client key the QUIC handshake
+//! authenticated; then each further stream names a service the grant covers.
+//! When the grant does not allow relayed data (the owner has no data-relay
+//! allowance), streams are served only over a direct path.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt, presets};
+use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, SecretKey, Watcher as _};
+use palveni_connect_proto::api::{
+    DialInfo, NodeCredentials, NodeSync, NodeSyncReply, Revocation, ServiceInfo,
+};
+use palveni_connect_proto::cert::{MAX_CERTIFICATES, verify_certificate};
+use palveni_connect_proto::grant::{CLOCK_SKEW_SECS, GrantError, MAX_GRANT_LIFETIME_SECS};
+use palveni_connect_proto::time::unix_now;
+use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, RefusalCode, close};
+use palveni_connect_proto::{EndpointKey, GrantClaims, SecretIdentity, ServiceScope, verify_grant};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
+use crate::config::{LockConfig, ServiceConfig};
+use crate::control::{ControlClient, ControlError};
+
+/// Timings, limits and the lock; the defaults suit production, tests
+/// shorten the timings.
+#[derive(Debug, Clone)]
+pub struct NodeOptions {
+    /// Node lock; off by default.
+    pub lock: LockConfig,
+    pub sync_every: Duration,
+    pub suspended_retry: Duration,
+    /// How long a stream waits for a direct path when relayed data is not allowed.
+    pub direct_grace: Duration,
+    /// How long a tunnel without relay allowance may lose its direct path
+    /// before its streams are cut.
+    pub relay_cutoff: Duration,
+    pub handshake_timeout: Duration,
+    /// How long a connected peer has to present its grant.
+    pub hello_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub max_tunnels: usize,
+    /// Tunnels one device may hold; a newer one closes the oldest.
+    pub max_tunnels_per_client: usize,
+    pub max_pending_handshakes: usize,
+    /// Handshakes in progress from one address (or one relayed key).
+    pub max_pending_per_source: usize,
+    /// Streams forwarded at once across all tunnels.
+    pub max_streams: usize,
+    /// Fixed UDP port for direct connections; 0 lets the system pick one.
+    pub port: u16,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            lock: LockConfig::default(),
+            sync_every: Duration::from_secs(15),
+            suspended_retry: Duration::from_secs(60),
+            direct_grace: Duration::from_secs(5),
+            relay_cutoff: Duration::from_secs(15),
+            handshake_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(10),
+            hello_timeout: Duration::from_secs(5),
+            max_tunnels: 256,
+            max_tunnels_per_client: 4,
+            max_pending_handshakes: 256,
+            max_pending_per_source: 8,
+            max_streams: 2048,
+            port: 0,
+        }
+    }
+}
+
+/// What a caller can observe about the node (tests, status output).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub synced: bool,
+    pub suspended: bool,
+    pub relays: Vec<String>,
+    pub home_relay: Option<String>,
+    pub tunnels: usize,
+}
+
+type Refusal = (RefusalCode, String);
+
+/// What a device certificate allows, on a locked node.
+#[derive(Debug, Clone)]
+struct Certified {
+    services: ServiceScope,
+    expires_at: Option<u64>,
+}
+
+struct Tunnel {
+    client: EndpointKey,
+    connection: Connection,
+    claims: Mutex<GrantClaims>,
+    /// `Some` on a locked node: the certificate the client presented.
+    certified: Option<Certified>,
+    opened: Instant,
+    /// Cancelled to cut the data streams (not the tunnel) when a tunnel
+    /// without relay allowance has lost its direct path.
+    data: Mutex<CancellationToken>,
+}
+
+impl Tunnel {
+    fn claims(&self) -> GrantClaims {
+        self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn data_token(&self) -> CancellationToken {
+        self.data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn cut_data(&self) {
+        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        data.cancel();
+        *data = CancellationToken::new();
+    }
+
+    fn close(&self, code: u32, reason: &str) {
+        self.connection
+            .close(VarInt::from_u32(code), reason.as_bytes());
+    }
+}
+
+struct Shared {
+    key: EndpointKey,
+    credentials: NodeCredentials,
+    services: HashMap<String, ServiceConfig>,
+    service_infos: Vec<ServiceInfo>,
+    options: NodeOptions,
+    revoked: Mutex<HashMap<EndpointKey, u64>>,
+    cursor: AtomicU64,
+    /// Control server time minus local time, in seconds.
+    clock_offset: AtomicI64,
+    suspended: AtomicBool,
+    tunnels: Mutex<HashMap<usize, Arc<Tunnel>>>,
+    sync_requested: Notify,
+    status: watch::Sender<NodeStatus>,
+}
+
+impl Shared {
+    fn now(&self) -> u64 {
+        unix_now()
+            .checked_add_signed(self.clock_offset.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    fn set_clock(&self, server_time: u64) {
+        let offset = i128::from(server_time) - i128::from(unix_now());
+        let offset = i64::try_from(offset).unwrap_or(0);
+        let previous = self.clock_offset.swap(offset, Ordering::Relaxed);
+        if offset.abs() > 30 && previous.abs() <= 30 {
+            warn!(
+                offset,
+                "this machine's clock is off; using the control server's time"
+            );
+        }
+    }
+
+    fn is_revoked(&self, claims: &GrantClaims) -> bool {
+        self.revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&claims.client)
+            .is_some_and(|revoked_at| claims.iat <= *revoked_at)
+    }
+
+    /// Verifies a grant presented by `client` (the authenticated QUIC peer).
+    fn admit(&self, token: &str, client: &EndpointKey) -> Result<GrantClaims, Refusal> {
+        let invalid = |error: GrantError| (RefusalCode::InvalidGrant, error.to_string());
+        let claims = verify_grant(token, &self.credentials.server_key).map_err(invalid)?;
+        claims.check_time(self.now()).map_err(|error| match error {
+            GrantError::Expired => (RefusalCode::Expired, error.to_string()),
+            other => invalid(other),
+        })?;
+        claims
+            .check_binding(&self.key, &self.credentials.device_id, client)
+            .map_err(invalid)?;
+        if claims.owner != self.credentials.owner_id {
+            return Err((
+                RefusalCode::InvalidGrant,
+                "the grant names another owner".to_owned(),
+            ));
+        }
+        if self.is_revoked(&claims) {
+            return Err((RefusalCode::Revoked, "access was withdrawn".to_owned()));
+        }
+        Ok(claims)
+    }
+
+    /// On a locked node, finds a certificate from the owner for `client`.
+    fn certify(
+        &self,
+        client: &EndpointKey,
+        tokens: &[String],
+    ) -> Result<Option<Certified>, Refusal> {
+        let lock = &self.options.lock;
+        if !lock.is_on() {
+            return Ok(None);
+        }
+        let refused = |message: String| (RefusalCode::NotCertified, message);
+        if lock.revoked_devices.contains(client) {
+            return Err(refused("this device was revoked on this node".into()));
+        }
+        let mut last = "this node is locked; present a certificate from its owner".to_owned();
+        for token in tokens.iter().take(MAX_CERTIFICATES) {
+            let checked = verify_certificate(token, &lock.keys)
+                // The local clock, not the control server's: the lock must
+                // hold even when the control server lies about the time.
+                .and_then(|cert| cert.check(client, &self.key, unix_now()).map(|()| cert));
+            match checked {
+                Ok(cert) => {
+                    return Ok(Some(Certified {
+                        services: cert.services,
+                        expires_at: cert.expires_at,
+                    }));
+                }
+                Err(error) => last = error.to_string(),
+            }
+        }
+        Err(refused(last))
+    }
+
+    /// Re-checks the tunnel's grant (and certificate) for a new stream to `service`.
+    fn check_open(
+        &self,
+        claims: &GrantClaims,
+        certified: Option<&Certified>,
+        service: &str,
+    ) -> Result<&ServiceConfig, Refusal> {
+        claims
+            .check_time(self.now())
+            .map_err(|error| (RefusalCode::Expired, error.to_string()))?;
+        if self.is_revoked(claims) {
+            return Err((RefusalCode::Revoked, "access was withdrawn".to_owned()));
+        }
+        if let Some(certified) = certified {
+            if certified.expires_at.is_some_and(|at| unix_now() >= at) {
+                return Err((
+                    RefusalCode::NotCertified,
+                    "the certificate expired".to_owned(),
+                ));
+            }
+            if !certified.services.allows(service) {
+                return Err((
+                    RefusalCode::ServiceNotGranted,
+                    "the owner's certificate does not cover this service".to_owned(),
+                ));
+            }
+        }
+        // Scope first, so a narrow share cannot probe which other services exist.
+        if !claims.services.allows(service) {
+            return Err((
+                RefusalCode::ServiceNotGranted,
+                "this service is not shared with you".to_owned(),
+            ));
+        }
+        self.services.get(service).ok_or_else(|| {
+            (
+                RefusalCode::UnknownService,
+                "this node offers no such service".to_owned(),
+            )
+        })
+    }
+
+    fn apply_revocations(&self, revocations: &[Revocation]) {
+        if revocations.is_empty() {
+            return;
+        }
+        {
+            let mut revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
+            for revocation in revocations {
+                let at = revoked.entry(revocation.client).or_insert(0);
+                *at = (*at).max(revocation.revoked_at);
+            }
+            // Grants older than this cannot verify any more.
+            let horizon = self
+                .now()
+                .saturating_sub(2 * (MAX_GRANT_LIFETIME_SECS + CLOCK_SKEW_SECS));
+            revoked.retain(|_, at| *at >= horizon);
+        }
+        for tunnel in self.tunnel_list() {
+            if self.is_revoked(&tunnel.claims()) {
+                info!(client = %tunnel.client, "access withdrawn, closing the tunnel");
+                tunnel.close(close::REVOKED, "access was withdrawn");
+            }
+        }
+    }
+
+    fn tunnel_list(&self) -> Vec<Arc<Tunnel>> {
+        self.tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn tunnel_count(&self) -> usize {
+        self.tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn update_status(&self, change: impl FnOnce(&mut NodeStatus)) {
+        let tunnels = self.tunnel_count();
+        self.status.send_modify(|status| {
+            change(status);
+            status.tunnels = tunnels;
+        });
+    }
+
+    fn register(&self, tunnel: Arc<Tunnel>) {
+        self.tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tunnel.connection.stable_id(), tunnel);
+        self.update_status(|_| {});
+    }
+
+    fn unregister(&self, id: usize) {
+        self.tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        self.update_status(|_| {});
+    }
+
+    fn suspend(&self) {
+        if !self.suspended.swap(true, Ordering::SeqCst) {
+            error!(
+                "the control server no longer accepts this node: it was removed, or its owner \
+                 was disabled. Closing every tunnel. If the node was removed, enroll it again."
+            );
+        }
+        for tunnel in self.tunnel_list() {
+            tunnel.close(close::UNENROLLED, "this node is no longer enrolled");
+        }
+        self.update_status(|status| status.suspended = true);
+    }
+
+    fn resume(&self) {
+        if self.suspended.swap(false, Ordering::SeqCst) {
+            info!("the control server accepts this node again");
+        }
+        self.update_status(|status| status.suspended = false);
+    }
+
+    async fn sync(
+        &self,
+        control: &ControlClient,
+        addr: DialInfo,
+    ) -> Result<NodeSyncReply, ControlError> {
+        let request = NodeSync {
+            addr,
+            services: self.service_infos.clone(),
+            revocation_cursor: self.cursor.load(Ordering::SeqCst),
+        };
+        let reply = control.sync(&self.credentials.token, &request).await?;
+        self.set_clock(reply.server_time);
+        self.apply_revocations(&reply.revocations);
+        self.cursor.store(reply.revocation_cursor, Ordering::SeqCst);
+        self.resume();
+        Ok(reply)
+    }
+}
+
+/// A running node.
+pub struct Node {
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+    status: watch::Receiver<NodeStatus>,
+}
+
+impl Node {
+    /// Starts the node with credentials from enrollment.
+    pub fn start(
+        identity: SecretIdentity,
+        control_url: &str,
+        credentials: NodeCredentials,
+        services: Vec<ServiceConfig>,
+        options: NodeOptions,
+    ) -> anyhow::Result<Self> {
+        if credentials.device_id.is_empty() || !credentials.token.starts_with("pcn_") {
+            anyhow::bail!("the node credentials are incomplete; enroll again");
+        }
+        let control = ControlClient::new(control_url)?;
+        let (status_tx, status) = watch::channel(NodeStatus::default());
+        let shared = Arc::new(Shared {
+            key: identity.public(),
+            service_infos: services.iter().map(ServiceConfig::info).collect(),
+            services: services
+                .into_iter()
+                .map(|service| (service.id.clone(), service))
+                .collect(),
+            credentials,
+            options,
+            revoked: Mutex::new(HashMap::new()),
+            cursor: AtomicU64::new(0),
+            clock_offset: AtomicI64::new(0),
+            suspended: AtomicBool::new(false),
+            tunnels: Mutex::new(HashMap::new()),
+            sync_requested: Notify::new(),
+            status: status_tx,
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run(shared.clone(), control, identity, cancel.clone()));
+        Ok(Self {
+            shared,
+            cancel,
+            task,
+            status,
+        })
+    }
+
+    pub fn endpoint_key(&self) -> EndpointKey {
+        self.shared.key
+    }
+
+    pub fn status(&self) -> NodeStatus {
+        self.status.borrow().clone()
+    }
+
+    /// Waits until the status satisfies `condition`.
+    pub async fn wait_for(&self, condition: impl Fn(&NodeStatus) -> bool) -> NodeStatus {
+        let mut status = self.status.clone();
+        match status.wait_for(|current| condition(current)).await {
+            Ok(current) => current.clone(),
+            Err(_) => self.status(),
+        }
+    }
+
+    /// Asks for a sync with the control server now.
+    pub fn sync_now(&self) {
+        self.shared.sync_requested.notify_one();
+    }
+
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn dial_info(endpoint: &Endpoint) -> DialInfo {
+    let addr = endpoint.addr();
+    DialInfo {
+        relay_url: addr.relay_urls().next().map(ToString::to_string),
+        direct_addrs: addr.ip_addrs().take(32).map(ToString::to_string).collect(),
+    }
+}
+
+fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
+    urls.iter()
+        .filter_map(|url| match url.parse::<RelayUrl>() {
+            Ok(url) => Some(url),
+            Err(error) => {
+                warn!(%url, %error, "ignoring an invalid relay URL");
+                None
+            }
+        })
+        .collect()
+}
+
+async fn bind(
+    identity: &SecretIdentity,
+    relays: &[RelayUrl],
+    port: u16,
+) -> anyhow::Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::from_bytes(&identity.secret_bytes()))
+        .alpns(vec![wire::ALPN.to_vec()])
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                // Tunnels use bidirectional streams only.
+                .max_concurrent_uni_streams(VarInt::from_u32(0))
+                .max_concurrent_bidi_streams(VarInt::from_u32(64))
+                .stream_receive_window(VarInt::from_u32(4 << 20))
+                .receive_window(VarInt::from_u32(32 << 20))
+                .build(),
+        )
+        .relay_mode(if relays.is_empty() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::custom(relays.iter().cloned())
+        });
+    if port != 0 {
+        // IPv6 is optional: plenty of home networks still have none.
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?
+            .bind_addr_with_opts(
+                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+                iroh::endpoint::BindOpts::default().set_is_required(false),
+            )?;
+    }
+    Ok(builder.bind().await?)
+}
+
+enum Outcome {
+    Shutdown,
+    Rebind(Vec<String>),
+}
+
+async fn run(
+    shared: Arc<Shared>,
+    control: ControlClient,
+    identity: SecretIdentity,
+    cancel: CancellationToken,
+) {
+    // Learn the relays (and pending revocations) before listening.
+    let mut backoff = Duration::from_secs(1);
+    let mut relays = loop {
+        match shared.sync(&control, DialInfo::default()).await {
+            // Fetch every pending revocation before accepting a tunnel.
+            Ok(reply) if reply.more => continue,
+            Ok(reply) => break reply.relays,
+            Err(ControlError::Unauthorized) => {
+                shared.suspend();
+                backoff = shared.options.suspended_retry;
+            }
+            Err(error) => warn!(%error, "cannot reach the control server, retrying"),
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    };
+    loop {
+        let endpoint = match bind(&identity, &parse_relays(&relays), shared.options.port).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                error!(%error, "cannot open the network endpoint, retrying");
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = sleep(Duration::from_secs(5)) => continue,
+                }
+            }
+        };
+        info!(
+            node = %shared.key,
+            owner = %shared.credentials.owner_name,
+            relays = relays.len(),
+            "node listening"
+        );
+        let outcome = serve(&shared, &control, &endpoint, relays.clone(), &cancel).await;
+        for tunnel in shared.tunnel_list() {
+            tunnel.close(close::SHUTDOWN, "the node is restarting");
+        }
+        endpoint.close().await;
+        match outcome {
+            Outcome::Shutdown => return,
+            Outcome::Rebind(wanted) => relays = wanted,
+        }
+    }
+}
+
+async fn serve(
+    shared: &Arc<Shared>,
+    control: &ControlClient,
+    endpoint: &Endpoint,
+    mut relays: Vec<String>,
+    cancel: &CancellationToken,
+) -> Outcome {
+    let accepting = cancel.child_token();
+    let acceptor = tokio::spawn(accept_loop(
+        shared.clone(),
+        endpoint.clone(),
+        accepting.clone(),
+    ));
+    let _stop_acceptor = accepting.clone().drop_guard();
+    let mut addr_watch = endpoint.watch_addr();
+    let mut next_sync = Instant::now();
+    let outcome = loop {
+        tokio::select! {
+            () = cancel.cancelled() => break Outcome::Shutdown,
+            () = sleep_until(next_sync) => {
+                let addr = dial_info(endpoint);
+                let home_relay = addr.relay_url.clone();
+                match shared.sync(control, addr).await {
+                    Ok(reply) => {
+                        if reply.relays.is_empty() != relays.is_empty() {
+                            break Outcome::Rebind(reply.relays);
+                        }
+                        apply_relays(endpoint, &relays, &reply.relays).await;
+                        relays = reply.relays;
+                        let current = relays.clone();
+                        shared.update_status(|status| {
+                            status.synced = true;
+                            status.relays = current;
+                            status.home_relay = home_relay;
+                        });
+                        next_sync = if reply.more {
+                            Instant::now()
+                        } else {
+                            Instant::now() + shared.options.sync_every
+                        };
+                    }
+                    Err(ControlError::Unauthorized) => {
+                        shared.suspend();
+                        next_sync = Instant::now() + shared.options.suspended_retry;
+                    }
+                    Err(error) => {
+                        warn!(%error, "sync with the control server failed");
+                        next_sync = Instant::now()
+                            + shared.options.sync_every.min(Duration::from_secs(10));
+                    }
+                }
+            }
+            changed = addr_watch.updated() => {
+                if changed.is_err() {
+                    break Outcome::Shutdown;
+                }
+                // Publish new addresses soon, but not on every flap.
+                next_sync = next_sync.min(Instant::now() + Duration::from_secs(1));
+            }
+            () = shared.sync_requested.notified() => next_sync = Instant::now(),
+        }
+    };
+    accepting.cancel();
+    let _ = acceptor.await;
+    outcome
+}
+
+async fn apply_relays(endpoint: &Endpoint, current: &[String], wanted: &[String]) {
+    let current: HashSet<&String> = current.iter().collect();
+    let wanted_set: HashSet<&String> = wanted.iter().collect();
+    for url in parse_relays(
+        &wanted
+            .iter()
+            .filter(|url| !current.contains(url))
+            .cloned()
+            .collect::<Vec<_>>(),
+    ) {
+        info!(%url, "relay added");
+        endpoint
+            .insert_relay(url.clone(), Arc::new(RelayConfig::from(url)))
+            .await;
+    }
+    for url in parse_relays(
+        &current
+            .iter()
+            .filter(|url| !wanted_set.contains(*url))
+            .map(|url| (*url).clone())
+            .collect::<Vec<_>>(),
+    ) {
+        info!(%url, "relay removed");
+        endpoint.remove_relay(&url).await;
+    }
+}
+
+/// Counts a handshake in progress against its source until dropped.
+struct PendingSource {
+    sources: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for PendingSource {
+    fn drop(&mut self) {
+        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = sources.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sources.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn source_key(incoming: &Incoming) -> String {
+    match incoming.remote_addr() {
+        iroh::endpoint::IncomingAddr::Ip(addr) => addr.ip().to_string(),
+        iroh::endpoint::IncomingAddr::Relay { endpoint_id, .. } => format!("relay:{endpoint_id}"),
+        other => format!("{other:?}"),
+    }
+}
+
+async fn accept_loop(shared: Arc<Shared>, endpoint: Endpoint, cancel: CancellationToken) {
+    let handshakes = Arc::new(Semaphore::new(shared.options.max_pending_handshakes));
+    let sources: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+    let streams = Arc::new(Semaphore::new(shared.options.max_streams));
+    loop {
+        let incoming = tokio::select! {
+            () = cancel.cancelled() => break,
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+        };
+        if shared.suspended.load(Ordering::SeqCst)
+            || shared.tunnel_count() >= shared.options.max_tunnels
+        {
+            incoming.refuse();
+            continue;
+        }
+        // Unauthenticated peers can hold a handshake slot for a few seconds;
+        // one source may not hold many, so it cannot lock everyone out.
+        let key = source_key(&incoming);
+        let source = {
+            let mut pending = sources.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = pending.entry(key.clone()).or_insert(0);
+            if *count >= shared.options.max_pending_per_source {
+                None
+            } else {
+                *count += 1;
+                Some(PendingSource {
+                    sources: sources.clone(),
+                    key,
+                })
+            }
+        };
+        let (Some(source), Ok(permit)) = (source, handshakes.clone().try_acquire_owned()) else {
+            incoming.refuse();
+            continue;
+        };
+        tokio::spawn(handle_connection(
+            shared.clone(),
+            incoming,
+            (permit, source),
+            streams.clone(),
+            cancel.child_token(),
+        ));
+    }
+}
+
+/// Sends a refusal on a stream, then gives it a moment to arrive.
+async fn refuse_stream(send: &mut SendStream, code: RefusalCode, message: String) {
+    let frame = NodeFrame::Refused { code, message };
+    if wire::write_frame(send, &frame).await.is_ok() && send.finish().is_ok() {
+        let _ = timeout(Duration::from_millis(500), send.stopped()).await;
+    }
+}
+
+fn close_code(code: RefusalCode) -> u32 {
+    match code {
+        RefusalCode::Expired => close::GRANT_EXPIRED,
+        RefusalCode::Revoked => close::REVOKED,
+        RefusalCode::Protocol => close::PROTOCOL,
+        _ => close::INVALID_GRANT,
+    }
+}
+
+async fn handle_connection(
+    shared: Arc<Shared>,
+    incoming: Incoming,
+    permit: (OwnedSemaphorePermit, PendingSource),
+    streams: Arc<Semaphore>,
+    cancel: CancellationToken,
+) {
+    let handshake = shared.options.handshake_timeout;
+    let Ok(accepting) = incoming.accept() else {
+        return;
+    };
+    let connection = match timeout(handshake, accepting).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            debug!(%error, "handshake failed");
+            return;
+        }
+        Err(_) => return,
+    };
+    let Ok(client) = EndpointKey::from_bytes(*connection.remote_id().as_bytes()) else {
+        connection.close(VarInt::from_u32(close::PROTOCOL), b"invalid key");
+        return;
+    };
+    let hello = timeout(shared.options.hello_timeout, async {
+        let (send, mut recv) = connection.accept_bi().await.ok()?;
+        let frame: ClientFrame = wire::read_frame(&mut recv).await.ok()?;
+        Some((send, recv, frame))
+    })
+    .await;
+    drop(permit);
+    let Ok(Some((mut send, recv, frame))) = hello else {
+        connection.close(VarInt::from_u32(close::PROTOCOL), b"expected a hello");
+        return;
+    };
+    let ClientFrame::Hello {
+        grant,
+        certificates,
+        ..
+    } = frame
+    else {
+        refuse_stream(&mut send, RefusalCode::Protocol, "expected a hello".into()).await;
+        connection.close(VarInt::from_u32(close::PROTOCOL), b"expected a hello");
+        return;
+    };
+    let admitted = shared
+        .admit(&grant, &client)
+        .and_then(|claims| Ok((claims, shared.certify(&client, &certificates)?)));
+    let (claims, certified) = match admitted {
+        Ok(admitted) => admitted,
+        Err((code, message)) => {
+            info!(%client, ?code, %message, "tunnel refused");
+            refuse_stream(&mut send, code, message.clone()).await;
+            connection.close(VarInt::from_u32(close_code(code)), message.as_bytes());
+            return;
+        }
+    };
+    let welcome = NodeFrame::Welcome {
+        expires_at: claims.exp,
+        node_time: shared.now(),
+    };
+    if wire::write_frame(&mut send, &welcome).await.is_err() {
+        return;
+    }
+    info!(
+        %client,
+        user = %claims.user,
+        relay = claims.relay,
+        services = ?claims.services.ids(),
+        "tunnel open"
+    );
+    let tunnel = Arc::new(Tunnel {
+        client,
+        connection: connection.clone(),
+        claims: Mutex::new(claims),
+        certified,
+        data: Mutex::new(CancellationToken::new()),
+        opened: Instant::now(),
+    });
+    let id = connection.stable_id();
+    shared.register(tunnel.clone());
+    // One device needs few tunnels (reconnects briefly overlap): beyond the
+    // limit the oldest are closed, so one grant cannot fill the node.
+    let mut mine: Vec<Arc<Tunnel>> = shared
+        .tunnel_list()
+        .into_iter()
+        .filter(|other| other.client == client)
+        .collect();
+    mine.sort_by_key(|other| other.opened);
+    let excess = mine
+        .len()
+        .saturating_sub(shared.options.max_tunnels_per_client);
+    for old in mine.iter().take(excess) {
+        old.close(close::NORMAL, "replaced by a newer tunnel from this device");
+    }
+    run_tunnel(&shared, &tunnel, send, recv, streams, &cancel).await;
+    shared.unregister(id);
+    debug!(%client, "tunnel closed");
+}
+
+fn has_direct_path(connection: &Connection) -> bool {
+    connection
+        .paths()
+        .iter()
+        .any(|path| path.is_selected() && path.is_ip())
+}
+
+async fn wait_for_direct(connection: &Connection, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if has_direct_path(connection) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn run_tunnel(
+    shared: &Arc<Shared>,
+    tunnel: &Arc<Tunnel>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    limit: Arc<Semaphore>,
+    cancel: &CancellationToken,
+) {
+    let streams = async {
+        while let Ok((mut stream_send, stream_recv)) = tunnel.connection.accept_bi().await {
+            let Ok(permit) = limit.clone().try_acquire_owned() else {
+                refuse_stream(
+                    &mut stream_send,
+                    RefusalCode::TargetUnreachable,
+                    "the node is busy, try again shortly".into(),
+                )
+                .await;
+                continue;
+            };
+            tokio::spawn(handle_stream(
+                shared.clone(),
+                tunnel.clone(),
+                stream_send,
+                stream_recv,
+                permit,
+            ));
+        }
+    };
+    // A device certificate that ends also ends the tunnel (local clock).
+    let certificate_expiry = async {
+        match tunnel.certified.as_ref().and_then(|cert| cert.expires_at) {
+            Some(at) => {
+                sleep(Duration::from_secs(at.saturating_sub(unix_now()).max(1))).await;
+                tunnel.close(close::INVALID_GRANT, "the device certificate expired");
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let control = async {
+        loop {
+            match wire::read_frame::<_, ClientFrame>(&mut recv).await {
+                Ok(ClientFrame::Renew { grant }) => {
+                    let reply = match shared.admit(&grant, &tunnel.client) {
+                        Ok(claims) => {
+                            let expires_at = claims.exp;
+                            *tunnel.claims.lock().unwrap_or_else(PoisonError::into_inner) = claims;
+                            NodeFrame::Renewed { expires_at }
+                        }
+                        Err((code, message)) => NodeFrame::Refused { code, message },
+                    };
+                    if wire::write_frame(&mut send, &reply).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    tunnel.close(close::PROTOCOL, "unexpected frame on the control stream");
+                    break;
+                }
+                Err(_) => {
+                    tunnel.close(close::NORMAL, "control stream closed");
+                    break;
+                }
+            }
+        }
+    };
+    let expiry = async {
+        loop {
+            let expires_at = tunnel.claims().exp;
+            let deadline = expires_at.saturating_add(CLOCK_SKEW_SECS);
+            let wait = deadline.saturating_sub(shared.now()).max(1);
+            sleep(Duration::from_secs(wait)).await;
+            if tunnel.claims().exp <= expires_at && shared.now() >= deadline {
+                tunnel.close(close::GRANT_EXPIRED, "the grant expired");
+                break;
+            }
+        }
+    };
+    let relay_watch = async {
+        let mut lost_since: Option<Instant> = None;
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            if tunnel.claims().relay || has_direct_path(&tunnel.connection) {
+                lost_since = None;
+                continue;
+            }
+            let since = *lost_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= shared.options.relay_cutoff {
+                info!(client = %tunnel.client, "no direct path and no relay allowance, cutting streams");
+                tunnel.cut_data();
+                lost_since = None;
+            }
+        }
+    };
+    tokio::select! {
+        () = cancel.cancelled() => tunnel.close(close::SHUTDOWN, "the node is shutting down"),
+        _ = tunnel.connection.closed() => {}
+        () = streams => {}
+        () = control => {}
+        () = expiry => {}
+        () = relay_watch => {}
+        () = certificate_expiry => {}
+    }
+}
+
+async fn handle_stream(
+    shared: Arc<Shared>,
+    tunnel: Arc<Tunnel>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    _permit: OwnedSemaphorePermit,
+) {
+    let open = timeout(
+        shared.options.handshake_timeout,
+        wire::read_frame::<_, ClientFrame>(&mut recv),
+    )
+    .await;
+    let Ok(Ok(ClientFrame::Open { service })) = open else {
+        refuse_stream(&mut send, RefusalCode::Protocol, "expected open".into()).await;
+        return;
+    };
+    let claims = tunnel.claims();
+    let target = match shared.check_open(&claims, tunnel.certified.as_ref(), &service) {
+        Ok(service) => service.target.clone(),
+        Err((code, message)) => {
+            refuse_stream(&mut send, code, message).await;
+            return;
+        }
+    };
+    if !claims.relay && !wait_for_direct(&tunnel.connection, shared.options.direct_grace).await {
+        refuse_stream(
+            &mut send,
+            RefusalCode::DirectPathRequired,
+            "no direct connection yet, and this node's owner has no relay allowance".into(),
+        )
+        .await;
+        return;
+    }
+    let tcp = match timeout(shared.options.connect_timeout, TcpStream::connect(&target)).await {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(error)) => {
+            warn!(%service, %error, "service unreachable");
+            refuse_stream(
+                &mut send,
+                RefusalCode::TargetUnreachable,
+                "the service refused".into(),
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            refuse_stream(
+                &mut send,
+                RefusalCode::TargetUnreachable,
+                "the service did not answer".into(),
+            )
+            .await;
+            return;
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    debug!(
+        %service,
+        paths = ?tunnel
+            .connection
+            .paths()
+            .iter()
+            .map(|path| format!("{}{}", path.remote_addr(), if path.is_selected() { "*" } else { "" }))
+            .collect::<Vec<_>>(),
+        "stream open"
+    );
+    if wire::write_frame(&mut send, &NodeFrame::Opened)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let data = tunnel.data_token();
+    let mut quic = tokio::io::join(recv, send);
+    let mut tcp = tcp;
+    tokio::select! {
+        () = data.cancelled() => {
+            let _ = quic.writer_mut().reset(VarInt::from_u32(close::INVALID_GRANT));
+            let _ = quic.reader_mut().stop(VarInt::from_u32(close::INVALID_GRANT));
+        }
+        copied = tokio::io::copy_bidirectional(&mut quic, &mut tcp) => {
+            if let Ok((up, down)) = copied {
+                debug!(%service, up, down, "stream finished");
+            }
+        }
+    }
+}

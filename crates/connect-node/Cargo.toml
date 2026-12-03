@@ -1,0 +1,33 @@
+[package]
+name = "palveni-connect-node"
+description = "Palveni Connect home node: enrolls with a control server and forwards granted tunnels to local services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[[bin]]
+name = "palveni-node"
+path = "src/main.rs"
+
+[dependencies]
+palveni-connect-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+iroh = { workspace = true, features = ["portmapper"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

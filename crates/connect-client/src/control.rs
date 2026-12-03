@@ -1,0 +1,363 @@
+//! The control server's account API, as the apps use it.
+
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use palveni_connect_proto::api::{
+    AdminCreateUser, AdminUserPatch, AdminUserView, Challenge, Credentials, DeviceView, EdgeInvite,
+    EdgeInviteReply, EdgePatch, EdgeView, EnrollApprove, EnrollKey, ErrorBody, GrantReply,
+    GrantRequest, NodeView, RegisterDevice, ServerInfo, Session, Settings, SettingsPatch,
+    ShareRequest, ShareView, UserView,
+};
+use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
+use palveni_connect_proto::{EndpointKey, SecretIdentity};
+use reqwest::Method;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::error::ClientError;
+
+/// HTTP client for one control server. Cheap to clone; clones share the session.
+#[derive(Debug, Clone)]
+pub struct ControlApi {
+    http: reqwest::Client,
+    base: Arc<str>,
+    session: Arc<RwLock<Option<String>>>,
+}
+
+fn check_id(id: &str) -> Result<&str, ClientError> {
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(id)
+    } else {
+        Err(ClientError::Invalid(format!("`{id}` is not a valid id")))
+    }
+}
+
+/// `https://…`, or `http://` to a loopback host (local testing). Sessions,
+/// passwords and grants travel over this connection.
+pub fn secure_or_loopback(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl ControlApi {
+    pub fn new(base_url: &str) -> Result<Self, ClientError> {
+        if !secure_or_loopback(base_url) {
+            return Err(ClientError::Invalid(
+                "the control server must be reached over https://".into(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!(
+                "palveni-connect-client/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .map_err(ClientError::transport)?;
+        Ok(Self {
+            http,
+            base: base_url.trim_end_matches('/').into(),
+            session: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    /// Several addresses of the same control server (for example one inside
+    /// mainland China and one outside): asks all of them at once and keeps the
+    /// first that answers with the expected server key. With `expected` unset
+    /// the first answer wins, so pass the key pinned at sign-in when you have it.
+    pub async fn fastest(
+        base_urls: &[String],
+        expected: Option<EndpointKey>,
+    ) -> Result<(Self, ServerInfo), ClientError> {
+        let mut probes = tokio::task::JoinSet::new();
+        for url in base_urls {
+            let api = Self::new(url)?;
+            probes.spawn(async move {
+                let info = api.info().await?;
+                Ok::<_, ClientError>((api, info))
+            });
+        }
+        let mut last_error = ClientError::Invalid("no control server address given".into());
+        while let Some(result) = probes.join_next().await {
+            match result {
+                Ok(Ok((api, info))) => {
+                    if expected.is_some_and(|key| key != info.server_key) {
+                        last_error = ClientError::Invalid(format!(
+                            "{} answered with another server key",
+                            api.base_url()
+                        ));
+                        continue;
+                    }
+                    probes.abort_all();
+                    return Ok((api, info));
+                }
+                Ok(Err(error)) => last_error = error,
+                Err(error) => last_error = ClientError::transport(error),
+            }
+        }
+        Err(last_error)
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    pub fn session_token(&self) -> Option<String> {
+        self.session
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Restores a session saved earlier (for example in the keychain).
+    pub fn set_session_token(&self, token: Option<String>) {
+        *self.session.write().unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    async fn call<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R, ClientError> {
+        let response = self.send(method, path, body).await?;
+        response.json().await.map_err(ClientError::transport)
+    }
+
+    async fn call_empty<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(), ClientError> {
+        self.send(method, path, body).await.map(drop)
+    }
+
+    async fn send<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<reqwest::Response, ClientError> {
+        let mut request = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(token) = self.session_token() {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(ClientError::transport)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.json::<ErrorBody>().await.ok();
+        let message = body.as_ref().map(|b| b.message.clone()).unwrap_or_default();
+        Err(match status.as_u16() {
+            401 => ClientError::Unauthorized,
+            403 => ClientError::Forbidden(message),
+            404 => ClientError::NotFound,
+            code => ClientError::Api {
+                status: code,
+                code: body.map(|b| b.error).unwrap_or_default(),
+                message,
+            },
+        })
+    }
+
+    pub async fn info(&self) -> Result<ServerInfo, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/info", None).await
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<Session, ClientError> {
+        let body = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        let session: Session = self
+            .call(Method::POST, "/v1/auth/login", Some(&body))
+            .await?;
+        self.set_session_token(Some(session.token.clone()));
+        Ok(session)
+    }
+
+    pub async fn sign_up(&self, username: &str, password: &str) -> Result<Session, ClientError> {
+        let body = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        let session: Session = self
+            .call(Method::POST, "/v1/auth/register", Some(&body))
+            .await?;
+        self.set_session_token(Some(session.token.clone()));
+        Ok(session)
+    }
+
+    pub async fn logout(&self) -> Result<(), ClientError> {
+        self.call_empty::<()>(Method::POST, "/v1/auth/logout", None)
+            .await?;
+        self.set_session_token(None);
+        Ok(())
+    }
+
+    pub async fn me(&self) -> Result<UserView, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/me", None).await
+    }
+
+    /// Registers this app install under the signed-in account, proving that
+    /// it holds `identity`.
+    pub async fn register_device(
+        &self,
+        identity: &SecretIdentity,
+        name: &str,
+        platform: Option<&str>,
+    ) -> Result<DeviceView, ClientError> {
+        let challenge: Challenge = self
+            .call::<(), _>(Method::POST, "/v1/devices/challenge", None)
+            .await?;
+        let body = RegisterDevice {
+            endpoint_id: identity.public(),
+            name: name.to_owned(),
+            platform: platform.map(str::to_owned),
+            signature: sign_proof(identity, ProofPurpose::RegisterDevice, &challenge.challenge),
+            challenge: challenge.challenge,
+        };
+        self.call(Method::POST, "/v1/devices", Some(&body)).await
+    }
+
+    pub async fn devices(&self) -> Result<Vec<DeviceView>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/devices", None).await
+    }
+
+    pub async fn remove_device(&self, device_id: &str) -> Result<(), ClientError> {
+        let path = format!("/v1/devices/{}", check_id(device_id)?);
+        self.call_empty::<()>(Method::DELETE, &path, None).await
+    }
+
+    /// Nodes the account owns or that were shared with it.
+    pub async fn nodes(&self) -> Result<Vec<NodeView>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/nodes", None).await
+    }
+
+    pub async fn grant(
+        &self,
+        node_id: &str,
+        request: &GrantRequest,
+    ) -> Result<GrantReply, ClientError> {
+        let path = format!("/v1/nodes/{}/grants", check_id(node_id)?);
+        self.call(Method::POST, &path, Some(request)).await
+    }
+
+    /// Approves a node that shows `user_code`; it joins this account.
+    pub async fn approve_node(&self, user_code: &str) -> Result<DeviceView, ClientError> {
+        let body = EnrollApprove {
+            user_code: user_code.trim().to_owned(),
+        };
+        self.call(Method::POST, "/v1/enroll/approve", Some(&body))
+            .await
+    }
+
+    /// A one-time key for enrolling a headless node.
+    pub async fn create_enroll_key(&self) -> Result<EnrollKey, ClientError> {
+        self.call::<(), _>(Method::POST, "/v1/enroll/keys", None)
+            .await
+    }
+
+    pub async fn shares(&self, node_id: &str) -> Result<Vec<ShareView>, ClientError> {
+        let path = format!("/v1/nodes/{}/shares", check_id(node_id)?);
+        self.call::<(), _>(Method::GET, &path, None).await
+    }
+
+    pub async fn share(
+        &self,
+        node_id: &str,
+        request: &ShareRequest,
+    ) -> Result<ShareView, ClientError> {
+        let path = format!("/v1/nodes/{}/shares", check_id(node_id)?);
+        self.call(Method::POST, &path, Some(request)).await
+    }
+
+    pub async fn unshare(&self, share_id: &str) -> Result<(), ClientError> {
+        let path = format!("/v1/shares/{}", check_id(share_id)?);
+        self.call_empty::<()>(Method::DELETE, &path, None).await
+    }
+
+    pub async fn admin_settings(&self) -> Result<Settings, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/admin/settings", None)
+            .await
+    }
+
+    pub async fn admin_update_settings(
+        &self,
+        patch: &SettingsPatch,
+    ) -> Result<Settings, ClientError> {
+        self.call(Method::PATCH, "/v1/admin/settings", Some(patch))
+            .await
+    }
+
+    pub async fn admin_users(&self) -> Result<Vec<AdminUserView>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/admin/users", None)
+            .await
+    }
+
+    pub async fn admin_create_user(
+        &self,
+        request: &AdminCreateUser,
+    ) -> Result<AdminUserView, ClientError> {
+        self.call(Method::POST, "/v1/admin/users", Some(request))
+            .await
+    }
+
+    pub async fn admin_update_user(
+        &self,
+        user_id: &str,
+        patch: &AdminUserPatch,
+    ) -> Result<AdminUserView, ClientError> {
+        let path = format!("/v1/admin/users/{}", check_id(user_id)?);
+        self.call(Method::PATCH, &path, Some(patch)).await
+    }
+
+    pub async fn admin_edges(&self) -> Result<Vec<EdgeView>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/admin/edges", None)
+            .await
+    }
+
+    pub async fn admin_invite_edge(
+        &self,
+        request: &EdgeInvite,
+    ) -> Result<EdgeInviteReply, ClientError> {
+        self.call(Method::POST, "/v1/admin/edges", Some(request))
+            .await
+    }
+
+    pub async fn admin_update_edge(
+        &self,
+        edge_id: &str,
+        patch: &EdgePatch,
+    ) -> Result<EdgeView, ClientError> {
+        let path = format!("/v1/admin/edges/{}", check_id(edge_id)?);
+        self.call(Method::PATCH, &path, Some(patch)).await
+    }
+}

@@ -1,0 +1,293 @@
+//! SQLite storage.
+//!
+//! All SQL lives under this module. Functions take a `&Connection` (or a
+//! transaction, which derefs to one) and the current time, so the policy
+//! layer can be tested synchronously against an in-memory database.
+
+pub mod challenges;
+pub mod devices;
+pub mod edges;
+pub mod enroll;
+pub mod revocations;
+pub mod sessions;
+pub mod settings;
+pub mod shares;
+pub mod users;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+    id                 TEXT PRIMARY KEY,
+    username           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash      TEXT NOT NULL,
+    is_admin           INTEGER NOT NULL DEFAULT 0,
+    disabled           INTEGER NOT NULL DEFAULT 0,
+    data_relay_allowed INTEGER NOT NULL DEFAULT 0,
+    created_at         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS devices (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('client', 'node')),
+    endpoint_id   TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    platform      TEXT,
+    token_hash    TEXT UNIQUE,
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER,
+    addr_json     TEXT,
+    services_json TEXT
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS challenges (
+    challenge  TEXT PRIMARY KEY,
+    purpose    TEXT NOT NULL,
+    user_id    TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enrollments (
+    id               TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    poll_secret_hash TEXT NOT NULL,
+    endpoint_id      TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    platform         TEXT,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'claimed')),
+    user_id          TEXT REFERENCES users(id) ON DELETE CASCADE,
+    device_id        TEXT,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enroll_keys (
+    key_hash   TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shares (
+    id              TEXT PRIMARY KEY,
+    node_id         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    services_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    UNIQUE (node_id, grantee_user_id)
+);
+CREATE INDEX IF NOT EXISTS shares_grantee ON shares(grantee_user_id);
+CREATE TABLE IF NOT EXISTS revocations (
+    seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id            TEXT NOT NULL,
+    client_endpoint_id TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revocations_node ON revocations(node_id, seq);
+CREATE TABLE IF NOT EXISTS edges (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    region            TEXT,
+    relays_json       TEXT NOT NULL,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL CHECK (status IN ('invited', 'joined')),
+    invite_hash       TEXT UNIQUE,
+    invite_expires_at INTEGER,
+    token_hash        TEXT UNIQUE,
+    created_at        INTEGER NOT NULL,
+    last_seen_at      INTEGER,
+    version           TEXT
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    user_id TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT
+);
+";
+
+/// Shared handle to the database.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(Error::internal)?;
+        }
+        restrict_permissions(path)?;
+        let conn = Connection::open(path)?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(Error::Internal(format!(
+                "database schema {version} is newer than this server ({SCHEMA_VERSION})"
+            )));
+        }
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Runs `f` on a blocking thread with exclusive access to the connection.
+    pub async fn call<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&mut guard)
+        })
+        .await
+        .map_err(Error::internal)?
+    }
+
+    /// Synchronous access, for the command line and for tests.
+    pub fn call_blocking<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R>,
+    {
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut guard)
+    }
+}
+
+/// Creates the database file readable only by its owner (SQLite gives the
+/// WAL and shared-memory files the same mode). It holds password hashes,
+/// pending enrollments and the network addresses of every node.
+fn restrict_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !path.exists() {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(Error::internal)?;
+        }
+        let mode = std::fs::metadata(path)
+            .map_err(Error::internal)?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(Error::internal)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Audit records are kept this long.
+pub const AUDIT_RETENTION_SECS: u64 = 180 * 24 * 3600;
+
+pub fn prune_audit(c: &Connection, now: u64) -> Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM audit WHERE at < ?1",
+        [now.saturating_sub(AUDIT_RETENTION_SECS)],
+    )?)
+}
+
+/// Appends an audit record.
+pub fn audit(
+    c: &Connection,
+    now: u64,
+    user_id: Option<&str>,
+    action: &str,
+    detail: &str,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO audit (at, user_id, action, detail) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![now, user_id, action, detail],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub at: u64,
+    pub user_id: Option<String>,
+    pub action: String,
+    pub detail: Option<String>,
+}
+
+/// The most recent audit records, newest first.
+pub fn recent_audit(c: &Connection, limit: usize) -> Result<Vec<AuditEntry>> {
+    let mut statement =
+        c.prepare("SELECT at, user_id, action, detail FROM audit ORDER BY seq DESC LIMIT ?1")?;
+    let entries = statement
+        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok(AuditEntry {
+                at: row.get(0)?,
+                user_id: row.get(1)?,
+                action: row.get(2)?,
+                detail: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(entries)
+}
+
+/// A fresh, time-ordered row id with a type prefix (`u_`, `d_`, `s_`…).
+pub fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
+}
+
+/// A random bearer secret: `prefix_` followed by 32 random bytes in base64url.
+pub fn new_secret(prefix: &str) -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(Error::internal)?;
+    Ok(format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+/// Secrets are stored only as SHA-256 hashes.
+pub fn secret_hash(secret: &str) -> String {
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}

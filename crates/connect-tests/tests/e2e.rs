@@ -1,0 +1,499 @@
+//! End to end: real QUIC tunnels through real relays on localhost.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use palveni_connect_client::{ClientError, ConnectorOptions, PathKind};
+use palveni_connect_proto::api::{
+    AdminUserPatch, EdgeInvite, EdgePatch, GrantRequest, SettingsPatch, ShareRequest,
+};
+use palveni_connect_proto::wire::{NodeFrame, RefusalCode};
+use palveni_connect_proto::{SecretIdentity, ServiceScope, verify_grant};
+use palveni_connect_server::config::{EdgeConfig, RelaysConfig};
+use palveni_connect_server::edge::EdgeServer;
+
+fn refused(result: Result<impl std::fmt::Debug, ClientError>) -> RefusalCode {
+    match result {
+        Err(ClientError::Refused { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+async fn allow_data_relay(admin: &palveni_connect_client::ControlApi, username: &str) {
+    admin
+        .admin_update_settings(&SettingsPatch {
+            data_relay_enabled: Some(true),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+    let user = admin
+        .admin_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.username == username)
+        .unwrap();
+    admin
+        .admin_update_user(
+            &user.id,
+            &AdminUserPatch {
+                data_relay_allowed: Some(true),
+                ..AdminUserPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owners_reach_their_services_and_nobody_else_does() {
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    let bob = world.user("bob", false).await;
+    let home = home_node(&world, &alice, vec![echo_service().await]).await;
+    let phone = device(&alice, ConnectorOptions::default()).await;
+
+    // Alice: through a loopback forward, as an app would use it.
+    let tunnel = within("open", phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    let forward = tunnel
+        .forward("echo", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(echo_via(forward.local_addr(), b"hello").await, b"hello");
+
+    // Bob cannot see the node, and asking for it looks like it does not exist.
+    let bob_phone = device(&bob, ConnectorOptions::default()).await;
+    assert!(bob.nodes().await.unwrap().is_empty());
+    assert!(matches!(
+        bob_phone.connector.open(&home.id, None).await,
+        Err(ClientError::NotFound)
+    ));
+    // Nor can Bob ask for a grant naming Alice's device.
+    let request = GrantRequest {
+        device_id: phone.id.clone(),
+        services: None,
+    };
+    assert!(matches!(
+        bob.grant(&home.id, &request).await,
+        Err(ClientError::NotFound)
+    ));
+
+    // A grant Alice obtained is useless from Bob's device: it names Alice's key.
+    let reply = alice.grant(&home.id, &request).await.unwrap();
+    let answer = raw_hello(bob_phone.connector.endpoint(), &reply.node, &reply.grant).await;
+    assert!(
+        matches!(
+            answer,
+            NodeFrame::Refused {
+                code: RefusalCode::InvalidGrant,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+
+    // A grant signed by anyone but the pinned server key is refused.
+    let mut claims = verify_grant(&reply.grant, &world.server.server_key()).unwrap();
+    let attacker = SecretIdentity::generate().unwrap();
+    claims.iss = attacker.public();
+    let forged = claims.sign(&attacker).unwrap();
+    let answer = raw_hello(phone.connector.endpoint(), &reply.node, &forged).await;
+    assert!(
+        matches!(
+            answer,
+            NodeFrame::Refused {
+                code: RefusalCode::InvalidGrant,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shares_are_limited_and_withdrawing_one_closes_the_tunnel() {
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    let bob = world.user("bob", false).await;
+    let services = vec![echo_service().await, bulk_service(1024).await];
+    let home = home_node(&world, &alice, services).await;
+    let bob_phone = device(&bob, ConnectorOptions::default()).await;
+
+    let share = alice
+        .share(
+            &home.id,
+            &ShareRequest {
+                username: "bob".into(),
+                services: ServiceScope::only(["echo"]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let nodes = bob.nodes().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].shared);
+    let visible: Vec<&str> = nodes[0].services.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(visible, ["echo"]);
+
+    // Asking for more than was shared is refused by the control server…
+    assert!(matches!(
+        bob_phone
+            .connector
+            .open(&home.id, Some(ServiceScope::only(["bulk"])))
+            .await,
+        Err(ClientError::Forbidden(_))
+    ));
+    // …and the node enforces the grant's scope on every stream.
+    let tunnel = within("open", bob_phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(tunnel.open_stream("bulk").await),
+        RefusalCode::ServiceNotGranted
+    );
+    let (mut send, mut recv) = tunnel.open_stream("echo").await.unwrap();
+    send.write_all(b"shared").await.unwrap();
+    send.finish().unwrap();
+    let echoed = within("echo", recv.read_to_end(1024)).await.unwrap();
+    assert_eq!(echoed, b"shared");
+
+    // Alice withdraws the share: the node learns it on its next sync and
+    // closes Bob's tunnel without waiting for the grant to expire.
+    alice.unshare(&share.id).await.unwrap();
+    let reason = within("tunnel closed after unsharing", tunnel.closed()).await;
+    assert!(reason.contains("withdrawn"), "{reason}");
+    assert!(matches!(
+        bob_phone.connector.open(&home.id, None).await,
+        Err(ClientError::NotFound)
+    ));
+    home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relayed_data_needs_the_data_relay() {
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", true).await;
+    const BULK: usize = 4 << 20;
+    let services = vec![echo_service().await, bulk_service(BULK).await];
+    let home = home_node(&world, &alice, services).await;
+    // No direct paths at all: everything has to cross a relay.
+    let phone = device(&alice, ConnectorOptions { relay_only: true }).await;
+
+    // Data relay off: the tunnel is set up through the signal relay, but
+    // the node refuses to carry data without a direct path.
+    let tunnel = within("open", phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    assert!(!tunnel.relay_allowed());
+    assert_eq!(
+        refused(tunnel.open_stream("echo").await),
+        RefusalCode::DirectPathRequired
+    );
+    tunnel.close();
+
+    // The operator switches the data relay on and allows Alice.
+    allow_data_relay(&alice, "alice").await;
+    let data_url = world.server.relays().data[0].url.clone();
+    home.wait_for("node homes on the data relay", |status| {
+        status.home_relay.as_deref() == Some(data_url.as_str())
+    })
+    .await;
+
+    let tunnel = within("open", phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    assert!(tunnel.relay_allowed());
+    let (_send, mut recv) = tunnel.open_stream("bulk").await.unwrap();
+    // The signal relay passes 8 KiB/s; 4 MiB in time means the data relay.
+    let received = within("bulk download", recv.read_to_end(BULK + 1))
+        .await
+        .unwrap();
+    assert_eq!(received.len(), BULK);
+    assert_eq!(tunnel.path().kind, PathKind::Relay);
+
+    // Switching it off again cuts the node from the data relay.
+    alice
+        .admin_update_settings(&SettingsPatch {
+            data_relay_enabled: Some(false),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+    let signal_url = world.server.relays().signal[0].url.clone();
+    home.wait_for("node back on the signal relay", |status| {
+        status.home_relay.as_deref() == Some(signal_url.as_str())
+    })
+    .await;
+    home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edge_relays_join_and_carry_tunnels() {
+    // A control server without relays of its own; an edge provides them.
+    let world = World::start(RelaysConfig::default()).await;
+    let alice = world.user("alice", true).await;
+    let invite = alice
+        .admin_invite_edge(&EdgeInvite {
+            name: "hk-1".into(),
+            region: Some("hk".into()),
+        })
+        .await
+        .unwrap();
+    let edge_config = EdgeConfig {
+        data_dir: world.dir.path().join("edge"),
+        control_url: world.url(),
+        relay: RelaysConfig {
+            signal: Some(fixed_relay()),
+            data: Some(fixed_relay()),
+            ..RelaysConfig::default()
+        },
+    };
+    let edge = EdgeServer::start_with(
+        edge_config.clone(),
+        Some(invite.join_token.clone()),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edge.name(), "hk-1");
+    let info = alice.info().await.unwrap();
+    assert_eq!(info.relays.signal.len(), 1);
+    assert_eq!(info.relays.signal[0].region.as_deref(), Some("hk"));
+    assert!(info.relays.data.is_empty(), "data relay is off by default");
+
+    // The join token works once.
+    edge.shutdown().await;
+    let mut second = edge_config.clone();
+    second.data_dir = world.dir.path().join("edge-copy");
+    second.relay = both_relays();
+    assert!(
+        EdgeServer::start(second, Some(invite.join_token))
+            .await
+            .is_err()
+    );
+    // A restarted edge keeps its identity.
+    let edge = EdgeServer::start_with(edge_config, None, Duration::from_millis(200))
+        .await
+        .unwrap();
+
+    const BULK: usize = 2 << 20;
+    let home = home_node(&world, &alice, vec![bulk_service(BULK).await]).await;
+    allow_data_relay(&alice, "alice").await;
+    let data_url = edge.directory().data[0].url.clone();
+    home.wait_for("node homes on the edge's data relay", |status| {
+        status.home_relay.as_deref() == Some(data_url.as_str())
+    })
+    .await;
+    let phone = device(&alice, ConnectorOptions { relay_only: true }).await;
+    let tunnel = within("open", phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    let (_send, mut recv) = tunnel.open_stream("bulk").await.unwrap();
+    let received = within("bulk download", recv.read_to_end(BULK + 1))
+        .await
+        .unwrap();
+    assert_eq!(received.len(), BULK);
+
+    // Disabling the edge takes it out of the directory and drops its clients.
+    let edges = alice.admin_edges().await.unwrap();
+    alice
+        .admin_update_edge(
+            &edges[0].id,
+            &EdgePatch {
+                enabled: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    within("tunnel loses its relay", async {
+        loop {
+            if alice.info().await.unwrap().relays.signal.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    home.node.shutdown().await;
+    edge.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_administration_api_is_off_unless_configured() {
+    init_tracing();
+    let dir = tempfile::tempdir().unwrap();
+    let config = palveni_connect_server::config::Config {
+        data_dir: dir.path().to_owned(),
+        api: palveni_connect_server::config::ApiConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            admin: false,
+            web: false,
+            client_ip_header: None,
+        },
+        relay: RelaysConfig::default(),
+    };
+    let server = palveni_connect_server::ConnectServer::start(config)
+        .await
+        .unwrap();
+    let hash = palveni_connect_server::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    server
+        .store()
+        .call_blocking(|c| palveni_connect_server::store::users::insert(c, "root", &hash, true, 1))
+        .unwrap();
+    let api = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    api.login("root", PASSWORD).await.unwrap();
+    assert!(matches!(
+        api.admin_settings().await,
+        Err(ClientError::NotFound)
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compromised_control_server_cannot_open_locked_nodes() {
+    use palveni_connect_node::config::LockConfig;
+    use palveni_connect_proto::cert::{CERTIFICATE_VERSION, DeviceCertificate};
+
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    // Alice's lock key stays on her own device; the node pins its public half.
+    let lock_key = SecretIdentity::generate().unwrap();
+    // Also exercises a fixed UDP port, as used with a router port forward.
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let options = palveni_connect_node::NodeOptions {
+        lock: LockConfig {
+            keys: vec![lock_key.public()],
+            revoked_devices: Vec::new(),
+        },
+        port,
+        ..fast_node_options()
+    };
+    let services = vec![echo_service().await, bulk_service(1024).await];
+    let home = home_node_with(&world, &alice, services, options).await;
+    let phone = device(&alice, ConnectorOptions::default()).await;
+
+    // A valid grant alone no longer opens the node.
+    assert_eq!(
+        refused(phone.connector.open(&home.id, None).await),
+        RefusalCode::NotCertified
+    );
+
+    // With a certificate from Alice's lock key (echo only), it does.
+    let certify = |device: &SecretIdentity, services: ServiceScope| {
+        DeviceCertificate {
+            v: CERTIFICATE_VERSION,
+            signer: lock_key.public(),
+            device: device.public(),
+            label: "phone".into(),
+            services,
+            nodes: vec![home.key],
+            issued_at: palveni_connect_proto::time::unix_now(),
+            expires_at: None,
+        }
+        .sign(&lock_key)
+        .unwrap()
+    };
+    phone
+        .connector
+        .set_certificates(vec![certify(&phone.identity, ServiceScope::only(["echo"]))]);
+    let tunnel = within("open", phone.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    let forward = tunnel
+        .forward("echo", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(echo_via(forward.local_addr(), b"locked").await, b"locked");
+    assert_eq!(
+        refused(tunnel.open_stream("bulk").await),
+        RefusalCode::ServiceNotGranted
+    );
+
+    // An attacker who owns the control server, signing key included, mints
+    // a perfectly valid grant for a device of their own…
+    let server_key =
+        SecretIdentity::load(&world.dir.path().join("server").join("server.key")).unwrap();
+    let attacker = device(
+        &world.user("mallory", false).await,
+        ConnectorOptions::default(),
+    )
+    .await;
+    let reply = alice
+        .grant(
+            &home.id,
+            &GrantRequest {
+                device_id: phone.id.clone(),
+                services: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut claims = verify_grant(&reply.grant, &world.server.server_key()).unwrap();
+    claims.client = attacker.identity.public();
+    claims.client_device = attacker.id.clone();
+    let minted = claims.sign(&server_key).unwrap();
+    // …and it is refused: no certificate from Alice's lock key names that device.
+    let answer = raw_hello(attacker.connector.endpoint(), &reply.node, &minted).await;
+    assert!(
+        matches!(
+            answer,
+            NodeFrame::Refused {
+                code: RefusalCode::NotCertified,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    // Copying Alice's certificate does not help: it names her device's key.
+    attacker
+        .connector
+        .set_certificates(vec![certify(&phone.identity, ServiceScope::all())]);
+    assert!(matches!(
+        attacker.connector.open(&home.id, None).await,
+        Err(ClientError::NotFound)
+    ));
+    home.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_guessing_is_rate_limited() {
+    let world = World::start(RelaysConfig::default()).await;
+    world.user("alice", false).await;
+    let api = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    let guesses: Vec<_> = (0..12)
+        .map(|i| {
+            let api = api.clone();
+            tokio::spawn(async move { api.login("alice", &format!("wrong guess {i}")).await })
+        })
+        .collect();
+    let mut limited = 0;
+    for guess in guesses {
+        match guess.await.unwrap() {
+            Err(ClientError::Unauthorized) => {}
+            Err(ClientError::Api { status: 429, .. }) => limited += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    // Ten attempts per account and window, counted before the password check,
+    // so even concurrent guesses cannot exceed them.
+    assert_eq!(limited, 2);
+    assert!(matches!(
+        api.login("alice", PASSWORD).await,
+        Err(ClientError::Api { status: 429, .. })
+    ));
+}

@@ -1,0 +1,50 @@
+//! Errors the client reports to the app.
+
+use palveni_connect_proto::wire::RefusalCode;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// Not signed in, or the session expired.
+    #[error("sign-in required")]
+    Unauthorized,
+    #[error("not found")]
+    NotFound,
+    #[error("not allowed: {0}")]
+    Forbidden(String),
+    #[error("the control server answered {status} ({code}): {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The node refused a tunnel or a stream.
+    #[error("the node refused ({code:?}): {message}")]
+    Refused { code: RefusalCode, message: String },
+    #[error("the tunnel closed: {0}")]
+    Closed(String),
+    #[error("timed out: {0}")]
+    Timeout(&'static str),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("network error: {0}")]
+    Transport(String),
+}
+
+impl ClientError {
+    pub(crate) fn transport(error: impl std::fmt::Display) -> Self {
+        Self::Transport(error.to_string())
+    }
+
+    /// Whether retrying later may succeed without the user doing anything.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Timeout(_) | Self::Closed(_) => true,
+            Self::Refused { code, .. } => matches!(
+                code,
+                RefusalCode::DirectPathRequired | RefusalCode::TargetUnreachable
+            ),
+            Self::Api { status, .. } => *status >= 500,
+            _ => false,
+        }
+    }
+}
