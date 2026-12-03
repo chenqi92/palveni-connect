@@ -1,0 +1,614 @@
+//! Bindings for apps (Swift through UniFFI).
+//!
+//! The surface is small on purpose: an app keeps one [`ConnectClient`] per
+//! account, registers its install once, lists nodes, and asks for a
+//! [`ServiceEndpoint`] per source. The endpoint is a stable loopback port
+//! (`http://127.0.0.1:<port>`) that the app's existing networking code uses
+//! as the source address; tunnels are opened, shared and re-opened behind it.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use palveni_connect_client::{
+    ClientError, Connector, ConnectorOptions, ControlApi, PathKind, ServiceEndpoint as Endpoint,
+};
+use palveni_connect_proto::api::{DeviceView, NodeView, RelayInfo, ServerInfo, ShareRequest};
+use palveni_connect_proto::{SecretIdentity, ServiceScope};
+
+uniffi::setup_scaffolding!("palveni_connect_ffi");
+
+// ------------------------------------------------------------------ errors
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum ConnectError {
+    /// Not signed in, or the session expired.
+    #[error("sign-in required")]
+    Unauthorized,
+    #[error("not found")]
+    NotFound,
+    #[error("not allowed: {message}")]
+    Forbidden { message: String },
+    /// The node refused; `code` is one of the protocol's refusal codes, such
+    /// as `direct_path_required`, `service_not_granted` or `not_certified`.
+    #[error("the node refused ({code}): {message}")]
+    Refused { code: String, message: String },
+    #[error("network error: {message}")]
+    Network { message: String },
+    #[error("timed out: {message}")]
+    Timeout { message: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("server error {status}: {message}")]
+    Server { status: u16, message: String },
+}
+
+impl From<ClientError> for ConnectError {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::Unauthorized => Self::Unauthorized,
+            ClientError::NotFound => Self::NotFound,
+            ClientError::Forbidden(message) => Self::Forbidden { message },
+            ClientError::Refused { code, message } => Self::Refused {
+                code: serde_name(&code),
+                message,
+            },
+            ClientError::Api {
+                status, message, ..
+            } => Self::Server { status, message },
+            ClientError::Closed(message) | ClientError::Transport(message) => {
+                Self::Network { message }
+            }
+            ClientError::Timeout(message) => Self::Timeout {
+                message: message.to_owned(),
+            },
+            ClientError::Invalid(message) => Self::Invalid { message },
+        }
+    }
+}
+
+fn serde_name(code: &palveni_connect_proto::wire::RefusalCode) -> String {
+    format!("{code:?}")
+        .chars()
+        .enumerate()
+        .fold(String::new(), |mut name, (index, c)| {
+            if c.is_uppercase() && index > 0 {
+                name.push('_');
+            }
+            name.extend(c.to_lowercase());
+            name
+        })
+}
+
+fn invalid(message: impl Into<String>) -> ConnectError {
+    ConnectError::Invalid {
+        message: message.into(),
+    }
+}
+
+// ----------------------------------------------------------------- records
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectRelay {
+    pub url: String,
+    pub name: String,
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectServerInfo {
+    pub server_key: String,
+    pub version: String,
+    pub registration_open: bool,
+    pub signal_relays: Vec<ConnectRelay>,
+    /// Empty while the operator has the data relay switched off.
+    pub data_relays: Vec<ConnectRelay>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectUser {
+    pub id: String,
+    pub username: String,
+    pub is_admin: bool,
+    /// Whether this account currently has a data-relay allowance.
+    pub data_relay: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectSession {
+    /// Keep it in the keychain and pass it back with `set_session`.
+    pub token: String,
+    pub expires_at: u64,
+    pub user: ConnectUser,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectDevice {
+    pub id: String,
+    /// `client` (an app install) or `node` (a home node).
+    pub kind: String,
+    pub endpoint_id: String,
+    pub name: String,
+    pub platform: Option<String>,
+    pub created_at: u64,
+    pub last_seen_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectService {
+    pub id: String,
+    pub name: String,
+    /// Hint: `http`, `https`, `smb`, `webdav`, `subsonic`, `tcp`…
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectNode {
+    pub id: String,
+    pub name: String,
+    pub endpoint_id: String,
+    pub owner_name: String,
+    /// True when someone else's node was shared with this account.
+    pub shared: bool,
+    pub online: bool,
+    pub last_seen_at: Option<u64>,
+    pub services: Vec<ConnectService>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectEnrollKey {
+    pub key: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectShare {
+    pub id: String,
+    pub node_id: String,
+    pub grantee_name: String,
+    pub services: Vec<String>,
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectPathKind {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectPath {
+    pub kind: ConnectPathKind,
+    pub rtt_ms: Option<u64>,
+    /// `ip:1.2.3.4:5678` or `relay:https://…`.
+    pub remote: Option<String>,
+}
+
+fn relay(info: &RelayInfo) -> ConnectRelay {
+    ConnectRelay {
+        url: info.url.clone(),
+        name: info.name.clone(),
+        region: info.region.clone(),
+    }
+}
+
+fn server_info(info: &ServerInfo) -> ConnectServerInfo {
+    ConnectServerInfo {
+        server_key: info.server_key.to_string(),
+        version: info.version.clone(),
+        registration_open: info.registration == palveni_connect_proto::api::RegistrationMode::Open,
+        signal_relays: info.relays.signal.iter().map(relay).collect(),
+        data_relays: info.relays.data.iter().map(relay).collect(),
+    }
+}
+
+fn device(view: DeviceView) -> ConnectDevice {
+    ConnectDevice {
+        id: view.id,
+        kind: match view.kind {
+            palveni_connect_proto::api::DeviceKind::Client => "client".to_owned(),
+            palveni_connect_proto::api::DeviceKind::Node => "node".to_owned(),
+        },
+        endpoint_id: view.endpoint_id.to_string(),
+        name: view.name,
+        platform: view.platform,
+        created_at: view.created_at,
+        last_seen_at: view.last_seen_at,
+    }
+}
+
+fn node(view: NodeView) -> ConnectNode {
+    ConnectNode {
+        id: view.id,
+        name: view.name,
+        endpoint_id: view.endpoint_id.to_string(),
+        owner_name: view.owner_name,
+        shared: view.shared,
+        online: view.online,
+        last_seen_at: view.last_seen_at,
+        services: view
+            .services
+            .into_iter()
+            .map(|service| ConnectService {
+                id: service.id,
+                name: service.name,
+                kind: service.kind,
+            })
+            .collect(),
+    }
+}
+
+// ------------------------------------------------------------ device keys
+
+/// A new device secret (32 bytes). Store it in the keychain; it is the
+/// install's identity on every node.
+#[uniffi::export]
+pub fn generate_device_secret() -> Result<Vec<u8>, ConnectError> {
+    SecretIdentity::generate()
+        .map(|identity| identity.secret_bytes().to_vec())
+        .map_err(|error| invalid(error.to_string()))
+}
+
+/// The public key (64 hex characters) of a device secret, for display and
+/// for owners who certify devices for a locked node.
+#[uniffi::export]
+pub fn device_public_key(secret: Vec<u8>) -> Result<String, ConnectError> {
+    Ok(identity(&secret)?.public().to_string())
+}
+
+fn identity(secret: &[u8]) -> Result<SecretIdentity, ConnectError> {
+    let bytes: [u8; 32] = secret
+        .try_into()
+        .map_err(|_| invalid("a device secret is 32 bytes"))?;
+    Ok(SecretIdentity::from_secret_bytes(&bytes))
+}
+
+// ----------------------------------------------------------------- client
+
+/// One account on one control server, from one app install.
+#[derive(uniffi::Object)]
+pub struct ConnectClient {
+    api: ControlApi,
+    identity: SecretIdentity,
+    device_id: Mutex<Option<String>>,
+    certificates: Mutex<Vec<String>>,
+    connector: tokio::sync::Mutex<Option<Connector>>,
+}
+
+impl ConnectClient {
+    fn device_id(&self) -> Option<String> {
+        self.device_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn connector(&self) -> Result<Connector, ConnectError> {
+        let mut guard = self.connector.lock().await;
+        if let Some(connector) = guard.as_ref() {
+            return Ok(connector.clone());
+        }
+        let device_id = self
+            .device_id()
+            .ok_or_else(|| invalid("register this device first (register_device)"))?;
+        let info = self.api.info().await?;
+        let connector = Connector::bind(
+            &self.identity,
+            self.api.clone(),
+            &device_id,
+            &info.relays,
+            ConnectorOptions::default(),
+        )
+        .await?;
+        connector.set_certificates(
+            self.certificates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        );
+        *guard = Some(connector.clone());
+        Ok(connector)
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl ConnectClient {
+    /// `control_url` must be `https://` (plain `http://` only to loopback).
+    /// `device_secret` comes from `generate_device_secret`, kept in the keychain.
+    #[uniffi::constructor]
+    pub fn new(control_url: String, device_secret: Vec<u8>) -> Result<Arc<Self>, ConnectError> {
+        Ok(Arc::new(Self {
+            api: ControlApi::new(&control_url)?,
+            identity: identity(&device_secret)?,
+            device_id: Mutex::new(None),
+            certificates: Mutex::new(Vec::new()),
+            connector: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    pub fn device_public_key(&self) -> String {
+        self.identity.public().to_string()
+    }
+
+    /// Restores a session saved in the keychain (or clears it).
+    pub fn set_session(&self, token: Option<String>) {
+        self.api.set_session_token(token);
+    }
+
+    pub fn session_token(&self) -> Option<String> {
+        self.api.session_token()
+    }
+
+    /// Restores the device id saved after `register_device`.
+    pub fn set_device_id(&self, device_id: Option<String>) {
+        *self
+            .device_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = device_id;
+    }
+
+    /// Owner-signed device certificates, for nodes with the node lock on.
+    pub fn set_certificates(&self, certificates: Vec<String>) {
+        *self
+            .certificates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = certificates;
+    }
+
+    pub async fn server_info(&self) -> Result<ConnectServerInfo, ConnectError> {
+        Ok(server_info(&self.api.info().await?))
+    }
+
+    pub async fn login(
+        &self,
+        username: String,
+        password: String,
+    ) -> Result<ConnectSession, ConnectError> {
+        let session = self.api.login(&username, &password).await?;
+        Ok(ConnectSession {
+            token: session.token,
+            expires_at: session.expires_at,
+            user: ConnectUser {
+                id: session.user.id,
+                username: session.user.username,
+                is_admin: session.user.is_admin,
+                data_relay: session.user.data_relay,
+            },
+        })
+    }
+
+    pub async fn sign_up(
+        &self,
+        username: String,
+        password: String,
+    ) -> Result<ConnectSession, ConnectError> {
+        let session = self.api.sign_up(&username, &password).await?;
+        Ok(ConnectSession {
+            token: session.token,
+            expires_at: session.expires_at,
+            user: ConnectUser {
+                id: session.user.id,
+                username: session.user.username,
+                is_admin: session.user.is_admin,
+                data_relay: session.user.data_relay,
+            },
+        })
+    }
+
+    /// Signs out and closes every tunnel of this client.
+    pub async fn logout(&self) -> Result<(), ConnectError> {
+        if let Some(connector) = self.connector.lock().await.take() {
+            connector.close().await;
+        }
+        self.api.logout().await?;
+        Ok(())
+    }
+
+    pub async fn me(&self) -> Result<ConnectUser, ConnectError> {
+        let user = self.api.me().await?;
+        Ok(ConnectUser {
+            id: user.id,
+            username: user.username,
+            is_admin: user.is_admin,
+            data_relay: user.data_relay,
+        })
+    }
+
+    /// Registers this install under the signed-in account (proving it holds
+    /// the device secret) and remembers its id. Safe to call again.
+    pub async fn register_device(
+        &self,
+        name: String,
+        platform: Option<String>,
+    ) -> Result<ConnectDevice, ConnectError> {
+        let view = self
+            .api
+            .register_device(&self.identity, &name, platform.as_deref())
+            .await?;
+        self.set_device_id(Some(view.id.clone()));
+        Ok(device(view))
+    }
+
+    pub async fn devices(&self) -> Result<Vec<ConnectDevice>, ConnectError> {
+        Ok(self.api.devices().await?.into_iter().map(device).collect())
+    }
+
+    pub async fn remove_device(&self, device_id: String) -> Result<(), ConnectError> {
+        Ok(self.api.remove_device(&device_id).await?)
+    }
+
+    /// Nodes this account owns or that were shared with it.
+    pub async fn nodes(&self) -> Result<Vec<ConnectNode>, ConnectError> {
+        Ok(self.api.nodes().await?.into_iter().map(node).collect())
+    }
+
+    /// Adds the node showing `code` to this account.
+    pub async fn approve_node(&self, code: String) -> Result<ConnectDevice, ConnectError> {
+        Ok(device(self.api.approve_node(&code).await?))
+    }
+
+    /// A one-time key for enrolling a headless node (for example a container).
+    pub async fn create_enroll_key(&self) -> Result<ConnectEnrollKey, ConnectError> {
+        let key = self.api.create_enroll_key().await?;
+        Ok(ConnectEnrollKey {
+            key: key.key,
+            expires_at: key.expires_at,
+        })
+    }
+
+    pub async fn shares(&self, node_id: String) -> Result<Vec<ConnectShare>, ConnectError> {
+        Ok(self
+            .api
+            .shares(&node_id)
+            .await?
+            .into_iter()
+            .map(|share| ConnectShare {
+                id: share.id,
+                node_id: share.node_id,
+                grantee_name: share.grantee_name,
+                services: share.services.ids().to_vec(),
+                expires_at: share.expires_at,
+            })
+            .collect())
+    }
+
+    /// Shares a node; an empty `services` list shares every service.
+    pub async fn share(
+        &self,
+        node_id: String,
+        username: String,
+        services: Vec<String>,
+        expires_at: Option<u64>,
+    ) -> Result<ConnectShare, ConnectError> {
+        let request = ShareRequest {
+            username,
+            services: if services.is_empty() {
+                ServiceScope::all()
+            } else {
+                ServiceScope::only(services)
+            },
+            expires_at,
+        };
+        let share = self.api.share(&node_id, &request).await?;
+        Ok(ConnectShare {
+            id: share.id,
+            node_id: share.node_id,
+            grantee_name: share.grantee_name,
+            services: share.services.ids().to_vec(),
+            expires_at: share.expires_at,
+        })
+    }
+
+    pub async fn unshare(&self, share_id: String) -> Result<(), ConnectError> {
+        Ok(self.api.unshare(&share_id).await?)
+    }
+
+    /// A stable loopback endpoint for one service of a node. Use
+    /// `base_url` as the source's address while the endpoint lives.
+    pub async fn serve(
+        &self,
+        node_id: String,
+        service: String,
+    ) -> Result<Arc<ServiceEndpoint>, ConnectError> {
+        let connector = self.connector().await?;
+        let endpoint = connector
+            .serve(
+                &node_id,
+                &service,
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            )
+            .await?;
+        Ok(Arc::new(ServiceEndpoint { inner: endpoint }))
+    }
+
+    /// Closes every tunnel (for example when the app goes to the background
+    /// for good); endpoints reopen them on their next connection.
+    pub async fn close_tunnels(&self) {
+        if let Some(connector) = self.connector.lock().await.take() {
+            connector.close().await;
+        }
+    }
+}
+
+// --------------------------------------------------------------- endpoint
+
+#[derive(uniffi::Object)]
+pub struct ServiceEndpoint {
+    inner: Endpoint,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl ServiceEndpoint {
+    pub fn port(&self) -> u16 {
+        self.inner.local_addr().port()
+    }
+
+    /// `"<scheme>://127.0.0.1:<port>"`, e.g. scheme `http`.
+    pub fn base_url(&self, scheme: String) -> String {
+        format!("{scheme}://{}", self.inner.local_addr())
+    }
+
+    pub fn node_id(&self) -> String {
+        self.inner.node_id().to_owned()
+    }
+
+    pub fn service(&self) -> String {
+        self.inner.service().to_owned()
+    }
+
+    /// Connects now and checks the service answers.
+    pub async fn warm_up(&self) -> Result<(), ConnectError> {
+        Ok(self.inner.warm_up().await?)
+    }
+
+    pub async fn path(&self) -> Option<ConnectPath> {
+        self.inner.path().await.map(|path| ConnectPath {
+            kind: match path.kind {
+                PathKind::Direct => ConnectPathKind::Direct,
+                PathKind::Relay => ConnectPathKind::Relay,
+                PathKind::Unknown => ConnectPathKind::Unknown,
+            },
+            rtt_ms: path
+                .rtt
+                .map(|rtt| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)),
+            remote: path.remote,
+        })
+    }
+
+    /// Whether the open tunnel may carry data over a relay (`None` when no
+    /// tunnel is open).
+    pub async fn relay_allowed(&self) -> Option<bool> {
+        self.inner.relay_allowed().await
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.last_error()
+    }
+
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_codes_use_the_wire_names() {
+        use palveni_connect_proto::wire::RefusalCode;
+        assert_eq!(
+            serde_name(&RefusalCode::DirectPathRequired),
+            "direct_path_required"
+        );
+        assert_eq!(serde_name(&RefusalCode::NotCertified), "not_certified");
+    }
+
+    #[test]
+    fn device_secrets_round_trip() {
+        let secret = generate_device_secret().unwrap();
+        assert_eq!(secret.len(), 32);
+        assert_eq!(device_public_key(secret.clone()).unwrap().len(), 64);
+        assert!(device_public_key(vec![1, 2, 3]).is_err());
+        assert!(ConnectClient::new("http://connect.example.com".into(), secret).is_err());
+    }
+}

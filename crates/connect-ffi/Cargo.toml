@@ -1,0 +1,33 @@
+[package]
+name = "palveni-connect-ffi"
+description = "Swift (and other language) bindings for the Palveni Connect client, through UniFFI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[lib]
+name = "palveni_connect_ffi"
+# staticlib for the Apple XCFramework; cdylib so uniffi-bindgen can read the
+# interface from a library built on any host.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+palveni-connect-client = { workspace = true, default-features = false }
+palveni-connect-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[lints]
+workspace = true

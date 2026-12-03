@@ -1,0 +1,117 @@
+import Foundation
+import Security
+
+/// Keeps this install's Palveni Connect identity and session in the keychain.
+///
+/// The device secret identifies the install on every node; it never leaves
+/// the device. Items are stored "this device only", so a restored backup on
+/// another device registers as a new device instead of cloning this one.
+public struct DeviceKeychain: Sendable {
+    public let service: String
+
+    /// `service` separates apps (and control servers) that share a keychain
+    /// access group, e.g. `"com.example.app.palveni-connect"`.
+    public init(service: String) {
+        self.service = service
+    }
+
+    /// The device secret, created on first use.
+    public func deviceSecret() throws -> Data {
+        if let existing = try read("device-secret") {
+            return existing
+        }
+        let secret = try Data(generateDeviceSecret())
+        try write("device-secret", secret)
+        return secret
+    }
+
+    public func sessionToken() throws -> String? {
+        try read("session-token").flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    public func setSessionToken(_ token: String?) throws {
+        try write("session-token", token.map { Data($0.utf8) })
+    }
+
+    public func deviceId() throws -> String? {
+        try read("device-id").flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    public func setDeviceId(_ id: String?) throws {
+        try write("device-id", id.map { Data($0.utf8) })
+    }
+
+    // MARK: - Keychain access
+
+    public struct KeychainError: Error, CustomStringConvertible {
+        public let status: OSStatus
+        public var description: String { "keychain error \(status)" }
+    }
+
+    private func query(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    private func read(_ account: String) throws -> Data? {
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        switch status {
+        case errSecSuccess: return result as? Data
+        case errSecItemNotFound: return nil
+        default: throw KeychainError(status: status)
+        }
+    }
+
+    private func write(_ account: String, _ value: Data?) throws {
+        let deleted = SecItemDelete(query(account) as CFDictionary)
+        guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
+            throw KeychainError(status: deleted)
+        }
+        guard let value else { return }
+        var item = query(account)
+        item[kSecValueData as String] = value
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+    }
+}
+
+extension ConnectClient {
+    /// A client for `controlURL` using the identity and session kept in `keychain`.
+    public static func restore(controlURL: String, keychain: DeviceKeychain) throws -> ConnectClient {
+        let client = try ConnectClient(controlUrl: controlURL, deviceSecret: try keychain.deviceSecret())
+        client.setSession(token: try keychain.sessionToken())
+        client.setDeviceId(deviceId: try keychain.deviceId())
+        return client
+    }
+
+    /// Signs in, registers this install (once per account) and saves both in `keychain`.
+    @discardableResult
+    public func signIn(
+        username: String,
+        password: String,
+        deviceName: String,
+        platform: String?,
+        keychain: DeviceKeychain
+    ) async throws -> ConnectSession {
+        let session = try await login(username: username, password: password)
+        try keychain.setSessionToken(session.token)
+        let device = try await registerDevice(name: deviceName, platform: platform)
+        try keychain.setDeviceId(device.id)
+        return session
+    }
+
+    /// Signs out and forgets the session (the device secret stays).
+    public func signOut(keychain: DeviceKeychain) async {
+        try? await logout()
+        try? keychain.setSessionToken(nil)
+        try? keychain.setDeviceId(nil)
+    }
+}
