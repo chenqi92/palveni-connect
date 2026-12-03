@@ -12,18 +12,22 @@ WORK="${WORK:-$ROOT/target/apple}"
 PLATFORMS="${PLATFORMS:-ios ios-sim macos tvos tvos-sim}"
 LIB=libpalveni_connect_ffi.a
 
-declare -A TRIPLES=(
-  [ios]="aarch64-apple-ios"
-  [ios-sim]="aarch64-apple-ios-sim x86_64-apple-ios"
-  [macos]="aarch64-apple-darwin x86_64-apple-darwin"
-  [tvos]="aarch64-apple-tvos"
-  [tvos-sim]="aarch64-apple-tvos-sim"
-)
+# macOS ships bash 3.2: no associative arrays.
+triples() {
+  case "$1" in
+    ios) echo "aarch64-apple-ios" ;;
+    ios-sim) echo "aarch64-apple-ios-sim x86_64-apple-ios" ;;
+    macos) echo "aarch64-apple-darwin x86_64-apple-darwin" ;;
+    tvos) echo "aarch64-apple-tvos" ;;
+    tvos-sim) echo "aarch64-apple-tvos-sim" ;;
+    *) echo "unknown platform $1" >&2; exit 1 ;;
+  esac
+}
 
 cd "$ROOT"
 needed=()
 for platform in $PLATFORMS; do
-  for triple in ${TRIPLES[$platform]}; do needed+=("$triple"); done
+  for triple in $(triples "$platform"); do needed+=("$triple"); done
 done
 rustup target add "${needed[@]}" >/dev/null
 
@@ -53,7 +57,7 @@ args=()
 for platform in $PLATFORMS; do
   mkdir -p "$WORK/$platform"
   inputs=()
-  for triple in ${TRIPLES[$platform]}; do inputs+=("target/$triple/release/$LIB"); done
+  for triple in $(triples "$platform"); do inputs+=("target/$triple/release/$LIB"); done
   lipo -create "${inputs[@]}" -output "$WORK/$platform/$LIB"
   args+=(-library "$WORK/$platform/$LIB" -headers "$WORK/headers")
 done
