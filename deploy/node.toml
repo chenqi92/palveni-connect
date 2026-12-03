@@ -1,0 +1,26 @@
+# 家庭节点：装在 NAS 或家里的服务器上，只转发到下面列出的服务。
+control_url = "https://connect.example.com"
+data_dir = "/data"
+# 控制端的签名公钥（在控制端运行 `palveni-connect key` 得到）。填上后，加入时
+# 控制端出示的公钥不一致就拒绝，防止中间人冒充。
+# server_key = "<64 个十六进制字符>"
+name = "home-nas"
+# port = 41641   # 固定 UDP 端口，便于在路由器上做端口转发（可选）
+
+[[service]]
+id = "navidrome"
+name = "Navidrome"
+kind = "http"
+target = "127.0.0.1:4533"
+
+[[service]]
+id = "smb"
+kind = "smb"
+target = "192.168.1.10:445"
+
+# 节点锁（可选，默认关）：只接受你自己的锁密钥签过证书的设备。
+# 锁密钥在你自己的电脑或手机上生成，公钥手动填到这里，不要经服务端传递：
+#   palveni-connect-cli lock keygen --out ~/palveni-lock.key
+# [lock]
+# keys = ["<锁公钥，64 个十六进制字符>"]
+# revoked_devices = []

@@ -1,0 +1,38 @@
+# Palveni Connect 控制端（容器内路径）。
+data_dir = "/data"
+
+[api]
+# 容器内监听所有地址，宿主机只映射到 127.0.0.1，对外经 TLS 反向代理。
+bind = "0.0.0.0:7270"
+# 远程管理接口：默认关闭。管理在服务器上进行：
+#   docker compose exec connect palveni-connect console
+admin = false
+# 网页管理界面（/admin），需要同时打开 admin；建议只通过 SSH 隧道访问：
+#   ssh -L 7270:127.0.0.1:7270 服务器   然后打开 http://127.0.0.1:7270/admin
+web = false
+# 在反向代理后面时，取客户端真实地址的请求头（用于登录等限速）。
+# 只有代理会覆盖或追加这个头时才设置。
+# client_ip_header = "X-Forwarded-For"
+
+[relay]
+name = "main"
+region = "cn-east"
+
+# 中转必须用正式证书（例如 certbot 或 Caddy 签发后挂载进来）。
+[relay.tls]
+cert_path = "/etc/palveni-connect/certs/fullchain.pem"
+key_path = "/etc/palveni-connect/certs/privkey.pem"
+
+# 信令中转：限速，只够建连和打洞。
+[relay.signal]
+http_bind = "0.0.0.0:3340"
+https_bind = "0.0.0.0:3341"
+quic_bind = "0.0.0.0:7842"   # 保持 7842：端点按这个端口做地址探测
+public_url = "https://connect.example.com:3341"
+
+# 数据中转：全速，消耗本机带宽。即使配置了，也要在控制台「设置」里打开，
+# 并给账号开额度（或对所有账号开放）才会被使用。不想提供就删掉这一段。
+[relay.data]
+http_bind = "0.0.0.0:3350"
+https_bind = "0.0.0.0:3351"
+public_url = "https://connect.example.com:3351"

@@ -1,0 +1,5 @@
+target/
+Docs/
+.git/
+deploy/
+*.sqlite3*

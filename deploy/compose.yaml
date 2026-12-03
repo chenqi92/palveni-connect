@@ -1,0 +1,63 @@
+# 控制端（含信令/数据中转）、边缘中转、家庭节点的示例，按需取用对应服务。
+#   docker compose up -d connect
+#   docker compose exec connect palveni-connect console      # 终端管理界面
+#   docker compose exec connect palveni-connect user add --admin admin
+services:
+  connect:
+    image: ghcr.io/chenqi92/palveni-connect:latest
+    restart: unless-stopped
+    volumes:
+      - ./connect.toml:/etc/palveni-connect/connect.toml:ro
+      - ./certs:/etc/palveni-connect/certs:ro
+      - connect-data:/data
+    ports:
+      - "127.0.0.1:7270:7270"   # 接口：交给宿主机上的 TLS 反向代理
+      - "3340:3340"
+      - "3341:3341"
+      - "7842:7842/udp"
+      - "3350:3350"
+      - "3351:3351"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  edge:
+    image: ghcr.io/chenqi92/palveni-connect:latest
+    restart: unless-stopped
+    command: ["relay", "--edge-config", "/etc/palveni-connect/edge.toml"]
+    environment:
+      - PALVENI_EDGE_JOIN_TOKEN   # 只在第一次启动时需要
+    volumes:
+      - ./edge.toml:/etc/palveni-connect/edge.toml:ro
+      - ./certs:/etc/palveni-connect/certs:ro
+      - edge-data:/data
+    ports:
+      - "3340:3340"
+      - "3341:3341"
+      - "7842:7842/udp"
+      - "3350:3350"
+      - "3351:3351"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    profiles: [edge]
+
+  node:
+    image: ghcr.io/chenqi92/palveni-node:latest
+    restart: unless-stopped
+    # 直连打洞要用宿主机网络；转发目标通常也在局域网。
+    network_mode: host
+    environment:
+      - PALVENI_NODE_ENROLL_KEY   # 在 App 里生成的一次性加入密钥，只在第一次需要
+    volumes:
+      - ./node.toml:/etc/palveni-node/node.toml:ro
+      - node-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    profiles: [node]
+
+volumes:
+  connect-data:
+  edge-data:
+  node-data:
