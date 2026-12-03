@@ -1,15 +1,16 @@
 use palveni_connect_proto::api::{
-    ChannelCreate, ChannelPatch, DeviceKind, DialInfo, EdgeRelay, InviteCreate, InviteState,
-    RelayTier, ServiceInfo, ShareRequest,
+    ChannelCreate, ChannelPatch, DeviceKind, EdgeRelay, InviteCreate, InviteState, RelayTier,
+    ServiceInfo, ShareRequest,
 };
 use palveni_connect_proto::{SecretIdentity, ServiceScope};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::channels::Form;
-use super::text::{ago, date};
+use super::text::{age, ago, date, duration};
 use super::theme::{banner, banner_width, gradient};
 use super::*;
+use crate::store::relay_status::{self, RelayStatus};
 use crate::store::{channels as channel_store, devices, edges};
 
 fn service(id: &str, name: &str, kind: &str) -> ServiceInfo {
@@ -118,10 +119,7 @@ fn sample_store() -> Store {
                 seed += 1;
                 SecretIdentity::from_secret_bytes(&[seed; 32]).public()
             };
-            let relay = DialInfo {
-                relay_url: Some("https://east1.relay.example.com/".into()),
-                direct_addrs: Vec::new(),
-            };
+            let relay = Some("https://east1.relay.example.com/");
             let nodes = [
                 (
                     0,
@@ -173,18 +171,19 @@ fn sample_store() -> Store {
                     None,
                     now - 20 * day,
                 )?;
-                devices::record_sync(c, &node.id, &relay, &services, now - seen_ago)?;
+                devices::record_sync(c, &node.id, relay, &services, now - seen_ago)?;
                 first_node.get_or_insert(node.id);
             }
-            for (owner, device) in [
-                (0, "iPhone"),
-                (0, "MacBook"),
-                (1, "iPad"),
-                (3, "Apple TV"),
-                (4, "iPhone"),
-                (5, "Pixel"),
+            // Most of them were issued a grant a few minutes ago.
+            for (owner, device, granted_ago) in [
+                (0, "iPhone", Some(120)),
+                (0, "MacBook", Some(3 * 3600)),
+                (1, "iPad", Some(300)),
+                (3, "Apple TV", Some(40)),
+                (4, "iPhone", Some(600)),
+                (5, "Pixel", None),
             ] {
-                devices::insert(
+                let device = devices::insert(
                     c,
                     &people[owner].id,
                     DeviceKind::Client,
@@ -194,6 +193,9 @@ fn sample_store() -> Store {
                     None,
                     now - day,
                 )?;
+                if let Some(ago) = granted_ago {
+                    devices::touch(c, &device.id, now - ago)?;
+                }
             }
             if let Some(node) = first_node {
                 let share = ShareRequest {
@@ -216,18 +218,57 @@ fn sample_store() -> Store {
                     },
                 ]
             };
-            for (name, region, host, seen_ago) in [
-                ("east-1", "east", "east1.relay.example.com", Some(6)),
-                ("west-1", "west", "west1.relay.example.com", Some(3 * 3600)),
-                ("south-1", "south", "", None),
+            for (name, region, host, seen_ago, clients, rtt) in [
+                (
+                    "east-1",
+                    "east",
+                    "east1.relay.example.com",
+                    Some(6),
+                    (9, 2),
+                    38,
+                ),
+                (
+                    "west-1",
+                    "west",
+                    "west1.relay.example.com",
+                    Some(3 * 3600),
+                    (4, 0),
+                    112,
+                ),
+                ("south-1", "south", "", None, (0, 0), 0),
             ] {
                 let (_, token, _) = edges::invite(c, name, Some(region), now - 5 * day)?;
                 if let Some(seen_ago) = seen_ago {
                     let (edge, _) =
                         edges::join(c, &token, &relays(host), "0.1.0", now - 5 * day + 600)?;
                     edges::heartbeat(c, &edge.id, "0.1.0", now - seen_ago)?;
+                    relay_status::record(
+                        c,
+                        &RelayStatus {
+                            source: edge.id,
+                            version: Some("0.1.0".into()),
+                            started_at: Some(now - 2 * day - 4 * 3600),
+                            reported_at: now - seen_ago,
+                            signal_clients: Some(clients.0),
+                            data_clients: Some(clients.1),
+                            control_rtt_ms: Some(rtt),
+                        },
+                    )?;
                 }
             }
+            // The control server's own relays, as the running server records them.
+            relay_status::record(
+                c,
+                &RelayStatus {
+                    source: relay_status::LOCAL.into(),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
+                    started_at: Some(now - 3 * day - 5 * 3600),
+                    reported_at: now - 4,
+                    signal_clients: Some(14),
+                    data_clients: Some(3),
+                    control_rtt_ms: None,
+                },
+            )?;
             let on = SettingsPatch {
                 data_relay_enabled: Some(true),
                 ..SettingsPatch::default()
@@ -255,6 +296,7 @@ fn app(lang: Lang) -> App {
         "7aa95f00ab307937e2086d7a1f4e3c87".into(),
         lang,
     );
+    app.web_allowed = true;
     app.refresh();
     app
 }
@@ -298,6 +340,7 @@ fn modals(lang: Lang) -> Vec<Modal> {
             )
             .into(),
         },
+        Modal::WebConsole { choice: 1 },
     ]
 }
 
@@ -342,8 +385,99 @@ fn the_overview_shows_the_banner_and_live_counts() {
     assert!(screen.contains('▀') || screen.contains('█'), "banner drawn");
     assert!(screen.contains("HOME NODES"));
     assert!(screen.contains("east-1"));
-    // 4 of 5 nodes synced recently.
+    // 4 of 5 nodes synced recently; 4 of 6 app devices were issued a grant
+    // within the window.
     assert_eq!(app.snapshot.counts.nodes_online, 4);
+    assert_eq!(
+        (
+            app.snapshot.counts.clients_active,
+            app.snapshot.counts.clients
+        ),
+        (4, 6)
+    );
+    // The relay panel: this server's clients and the edge's round trip.
+    assert!(screen.contains("this server"));
+    assert!(screen.contains("38 ms"));
+    assert!(screen.contains("APP DEVICES"));
+}
+
+#[test]
+fn the_edges_page_shows_live_figures_per_relay() {
+    let mut app = app(Lang::En);
+    app.tab = Tab::Edges;
+    app.tables[Tab::Edges.index()].select(Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    for text in [
+        "14 clients",
+        "3 clients",
+        "running",
+        "east-1",
+        "38 ms",
+        "2 d 4 h",
+        "https://east1.relay.example.com:3341/",
+    ] {
+        assert!(screen.contains(text), "{text}");
+    }
+    // An edge that went quiet shows no stale client count or round trip.
+    let west = app
+        .snapshot
+        .edges
+        .iter()
+        .find(|edge| edge.name == "west-1")
+        .unwrap();
+    assert!(!west.online);
+    assert!(!screen.contains("112 ms"));
+}
+
+#[test]
+fn the_web_console_opens_from_the_settings_page() {
+    let mut app = app(Lang::En);
+    app.tab = Tab::Settings;
+    app.tables[Tab::Settings.index()].select(Some(3));
+    // Enter opens the chooser; 4 opens it for four hours.
+    press(&mut app, "\n");
+    assert!(matches!(app.modal, Some(Modal::WebConsole { .. })));
+    press(&mut app, "4");
+    assert!(app.modal.is_none());
+    let until = app.snapshot.settings.as_ref().unwrap().web_console_until;
+    let now = unix_now();
+    assert!(until.is_some_and(|until| until > now + 4 * 3600 - 60 && until <= now + 4 * 3600));
+    let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("left"), "shows the time left");
+    // Down to the last choice and close it.
+    press(&mut app, "\njj\n");
+    assert_eq!(
+        app.snapshot.settings.as_ref().unwrap().web_console_until,
+        None
+    );
+    // Not allowed by the configuration: it explains instead.
+    app.web_allowed = false;
+    press(&mut app, "\n");
+    assert!(app.modal.is_none());
+    let (message, ok, _) = app.status.clone().unwrap();
+    assert!(!ok && message.contains("connect.toml"), "{message}");
+    let audit = app
+        .store
+        .call_blocking(|c| crate::store::recent_audit(c, 5))
+        .unwrap();
+    assert_eq!(audit[0].action, "web_console.close");
+    assert_eq!(audit[1].action, "web_console.open");
 }
 
 #[test]
@@ -376,6 +510,14 @@ fn dates_and_ages() {
     assert_eq!(date(951_782_400), "2000-02-29 00:00");
     assert_eq!(ago(Lang::Zh, 1000, 990), "刚刚");
     assert_eq!(ago(Lang::En, 10_000, 2_800), "2 h ago");
+    assert_eq!(age(Lang::En, 1000, 992), "8 s ago");
+    assert_eq!(age(Lang::Zh, 1000, 992), "8 秒前");
+    assert_eq!(age(Lang::En, 10_000, 2_800), "2 h ago");
+    assert_eq!(duration(Lang::En, 45), "45 s");
+    assert_eq!(duration(Lang::En, 3600), "1 h");
+    assert_eq!(duration(Lang::En, 3 * 3600 + 300), "3 h 5 min");
+    assert_eq!(duration(Lang::Zh, 4 * 86_400 + 7200), "4 天 2 小时");
+    assert_eq!(duration(Lang::Zh, 86_400), "1 天");
 }
 
 /// Writes the README pictures when `PALVENI_CONSOLE_SVG_DIR` is set.
@@ -400,10 +542,17 @@ fn renders_svg_screenshots_when_asked() {
                 modals(lang).into_iter().nth(2),
                 Some(0),
             ),
-            ("settings", Tab::Settings, None, Some(1)),
+            ("settings", Tab::Settings, None, Some(3)),
         ];
         for (name, tab, modal, selected) in shots {
             let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+            if name == "settings" {
+                // As it looks once the operator opened the web console for an hour.
+                app.store
+                    .call_blocking(|c| ops::web_console::open(c, None, 3600, unix_now()))
+                    .unwrap();
+                app.refresh();
+            }
             app.tab = tab;
             app.modal = modal;
             if let Some(selected) = selected {

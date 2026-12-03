@@ -5,14 +5,22 @@
 //! [`ServiceEndpoint`] per source. The endpoint is a stable loopback port
 //! (`http://127.0.0.1:<port>`) that the app's existing networking code uses
 //! as the source address; tunnels are opened, shared and re-opened behind it.
+//!
+//! The node lock: [`generate_lock_key`] makes the owner's lock key (keep it in
+//! a keychain that syncs between the owner's devices, never on the server),
+//! [`sign_device_certificate`] certifies devices, and
+//! [`ConnectClient::lock_node`] / [`ConnectClient::change_node_lock`] lock a
+//! node through the tunnel.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use palveni_connect_client::lock::{NodeLock, certify_device, fingerprint};
 use palveni_connect_client::{
     ClientError, Connector, ConnectorOptions, ControlApi, PathKind, ServiceEndpoint as Endpoint,
 };
 use palveni_connect_proto::api::{DeviceView, NodeView, RelayInfo, ServerInfo, ShareRequest};
-use palveni_connect_proto::{SecretIdentity, ServiceScope};
+use palveni_connect_proto::time::unix_now;
+use palveni_connect_proto::{EndpointKey, SecretIdentity, ServiceScope};
 
 uniffi::setup_scaffolding!("palveni_connect_ffi");
 
@@ -183,12 +191,69 @@ pub enum ConnectPathKind {
     Unknown,
 }
 
+/// An owner's lock key. `secret` stays on the owner's devices (for example
+/// in a keychain item that syncs between them) and never goes to the
+/// control server.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectLockKey {
+    pub secret: Vec<u8>,
+    /// 64 hex characters: what a node trusts, and what goes into
+    /// `PALVENI_NODE_LOCK_KEYS` in a setup command.
+    pub public_key: String,
+    /// `7aa9-5f00-ab30-7937`, for showing to people.
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectLockKeyInfo {
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+/// A node's lock, as the node itself reports it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectNodeLock {
+    pub locked: bool,
+    pub keys: Vec<ConnectLockKeyInfo>,
+    /// Goes up with every change.
+    pub generation: u64,
+    /// While unlocked and still taking its first lock from the owner's
+    /// device (30 minutes after enrolling with a code): until when.
+    pub first_lock_until: Option<u64>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ConnectPath {
     pub kind: ConnectPathKind,
     pub rtt_ms: Option<u64>,
     /// `ip:1.2.3.4:5678` or `relay:https://…`.
     pub remote: Option<String>,
+}
+
+fn key_info(key: &EndpointKey) -> ConnectLockKeyInfo {
+    ConnectLockKeyInfo {
+        public_key: key.to_string(),
+        fingerprint: fingerprint(key),
+    }
+}
+
+fn node_lock(lock: &NodeLock) -> ConnectNodeLock {
+    ConnectNodeLock {
+        locked: lock.is_locked(),
+        keys: lock.keys.iter().map(key_info).collect(),
+        generation: lock.generation,
+        first_lock_until: lock.first_lock_until,
+    }
+}
+
+fn public_key(text: &str) -> Result<EndpointKey, ConnectError> {
+    text.trim()
+        .parse()
+        .map_err(|_| invalid(format!("`{text}` is not a public key (64 hex characters)")))
+}
+
+fn public_keys(texts: &[String]) -> Result<Vec<EndpointKey>, ConnectError> {
+    texts.iter().map(|text| public_key(text)).collect()
 }
 
 fn relay(info: &RelayInfo) -> ConnectRelay {
@@ -271,6 +336,71 @@ fn identity(secret: &[u8]) -> Result<SecretIdentity, ConnectError> {
     Ok(SecretIdentity::from_secret_bytes(&bytes))
 }
 
+// --------------------------------------------------------------- node lock
+
+fn lock_key(identity: &SecretIdentity) -> ConnectLockKey {
+    let public = identity.public();
+    ConnectLockKey {
+        secret: identity.secret_bytes().to_vec(),
+        public_key: public.to_string(),
+        fingerprint: fingerprint(&public),
+    }
+}
+
+/// A new lock key for the owner. Store `secret` in a keychain that syncs
+/// between the owner's devices; it must never be sent to the server.
+#[uniffi::export]
+pub fn generate_lock_key() -> Result<ConnectLockKey, ConnectError> {
+    SecretIdentity::generate()
+        .map(|identity| lock_key(&identity))
+        .map_err(|error| invalid(error.to_string()))
+}
+
+/// The lock key belonging to a stored secret (32 bytes).
+#[uniffi::export]
+pub fn lock_key_from_secret(secret: Vec<u8>) -> Result<ConnectLockKey, ConnectError> {
+    let identity = identity(&secret).map_err(|_| invalid("a lock key secret is 32 bytes"))?;
+    Ok(lock_key(&identity))
+}
+
+/// `7aa9-5f00-ab30-7937` for a public key (64 hex characters).
+#[uniffi::export]
+pub fn lock_key_fingerprint(public_key: String) -> Result<String, ConnectError> {
+    Ok(fingerprint(&self::public_key(&public_key)?))
+}
+
+/// Certifies a device for the owner's locked nodes: one of the owner's own
+/// devices, or the device of someone a node is shared with (their
+/// `device_public_key`). `services` empty means every service; `nodes`
+/// (node endpoint ids) empty means every node trusting the lock key;
+/// `expires_at` in Unix seconds, `None` for no expiry. The device presents
+/// the result with `set_certificates`.
+#[uniffi::export]
+pub fn sign_device_certificate(
+    lock_secret: Vec<u8>,
+    device_public_key: String,
+    label: String,
+    services: Vec<String>,
+    nodes: Vec<String>,
+    expires_at: Option<u64>,
+) -> Result<String, ConnectError> {
+    let lock = identity(&lock_secret).map_err(|_| invalid("a lock key secret is 32 bytes"))?;
+    let services = if services.is_empty() {
+        ServiceScope::all()
+    } else {
+        ServiceScope::only(services)
+    };
+    Ok(certify_device(
+        &lock,
+        public_key(&device_public_key)?,
+        &label,
+        services,
+        public_keys(&nodes)?,
+        unix_now(),
+        expires_at,
+    )?)
+}
+
 // ----------------------------------------------------------------- client
 
 /// One account on one control server, from one app install.
@@ -279,7 +409,8 @@ pub struct ConnectClient {
     api: ControlApi,
     identity: SecretIdentity,
     device_id: Mutex<Option<String>>,
-    certificates: Mutex<Vec<String>>,
+    /// Shared with the connector, so changes reach tunnels opened later.
+    certificates: Arc<RwLock<Vec<String>>>,
     connector: tokio::sync::Mutex<Option<Connector>>,
 }
 
@@ -307,13 +438,8 @@ impl ConnectClient {
             &info.relays,
             ConnectorOptions::default(),
         )
-        .await?;
-        connector.set_certificates(
-            self.certificates
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        );
+        .await?
+        .with_shared_certificates(self.certificates.clone());
         *guard = Some(connector.clone());
         Ok(connector)
     }
@@ -329,7 +455,7 @@ impl ConnectClient {
             api: ControlApi::new(&control_url)?,
             identity: identity(&device_secret)?,
             device_id: Mutex::new(None),
-            certificates: Mutex::new(Vec::new()),
+            certificates: Arc::new(RwLock::new(Vec::new())),
             connector: tokio::sync::Mutex::new(None),
         }))
     }
@@ -356,10 +482,12 @@ impl ConnectClient {
     }
 
     /// Owner-signed device certificates, for nodes with the node lock on.
+    /// They are presented with every tunnel opened from now on (open ones
+    /// keep what they presented; `close_tunnels` starts over).
     pub fn set_certificates(&self, certificates: Vec<String>) {
         *self
             .certificates
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner) = certificates;
     }
 
@@ -581,6 +709,48 @@ impl ConnectClient {
         Ok(Arc::new(ServiceEndpoint { inner: endpoint }))
     }
 
+    /// A node's lock, read through a tunnel to the node.
+    pub async fn node_lock(&self, node_id: String) -> Result<ConnectNodeLock, ConnectError> {
+        let lock = self.connector().await?.node_lock(&node_id).await?;
+        Ok(node_lock(&lock))
+    }
+
+    /// Locks a node that has no lock yet, through the tunnel: only the
+    /// node's owner can, within 30 minutes of the node enrolling with the
+    /// code it showed. Certify this device with one of the keys and pass the
+    /// certificate to `set_certificates` first: once locked, the node closes
+    /// tunnels of devices it no longer admits. A node set up with
+    /// `PALVENI_NODE_LOCK_KEYS` is locked from its first start instead.
+    pub async fn lock_node(
+        &self,
+        node_id: String,
+        public_keys: Vec<String>,
+    ) -> Result<ConnectNodeLock, ConnectError> {
+        let keys = self::public_keys(&public_keys)?;
+        let lock = self.connector().await?.lock_node(&node_id, keys).await?;
+        Ok(node_lock(&lock))
+    }
+
+    /// Changes a locked node's keys to `public_keys` (rotate, add or remove
+    /// keys), signed with `lock_secret`, one of the node's current lock keys.
+    /// Unlocking takes local access to the node (`palveni-node lock reset`).
+    pub async fn change_node_lock(
+        &self,
+        node_id: String,
+        lock_secret: Vec<u8>,
+        public_keys: Vec<String>,
+    ) -> Result<ConnectNodeLock, ConnectError> {
+        let lock_key =
+            identity(&lock_secret).map_err(|_| invalid("a lock key secret is 32 bytes"))?;
+        let keys = self::public_keys(&public_keys)?;
+        let lock = self
+            .connector()
+            .await?
+            .change_node_lock(&node_id, &lock_key, keys)
+            .await?;
+        Ok(node_lock(&lock))
+    }
+
     /// Closes every tunnel (for example when the app goes to the background
     /// for good); service endpoints reopen them on their next connection.
     pub async fn close_tunnels(&self) {
@@ -670,6 +840,48 @@ mod tests {
             "direct_path_required"
         );
         assert_eq!(serde_name(&RefusalCode::NotCertified), "not_certified");
+    }
+
+    #[test]
+    fn lock_keys_and_certificates() {
+        let lock = generate_lock_key().unwrap();
+        assert_eq!(lock.secret.len(), 32);
+        let again = lock_key_from_secret(lock.secret.clone()).unwrap();
+        assert_eq!(again.public_key, lock.public_key);
+        assert_eq!(
+            lock_key_fingerprint(lock.public_key.clone()).unwrap(),
+            lock.fingerprint
+        );
+        let device = device_public_key(generate_device_secret().unwrap()).unwrap();
+        let certificate = sign_device_certificate(
+            lock.secret.clone(),
+            device.clone(),
+            "phone".into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let trusted: EndpointKey = lock.public_key.parse().unwrap();
+        let verified =
+            palveni_connect_proto::cert::verify_certificate(&certificate, &[trusted]).unwrap();
+        assert_eq!(verified.device.to_string(), device);
+        assert!(verified.services.is_all());
+        assert!(
+            sign_device_certificate(
+                lock.secret,
+                "zz".into(),
+                String::new(),
+                vec![],
+                vec![],
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            serde_name(&palveni_connect_proto::wire::RefusalCode::FirstLockClosed),
+            "first_lock_closed"
+        );
     }
 
     #[test]

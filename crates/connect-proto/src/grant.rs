@@ -145,6 +145,17 @@ pub struct GrantClaims {
     /// Whether the owner's allowance lets this tunnel carry data over a relay.
     /// When false the node only serves the tunnel over a direct path.
     pub relay: bool,
+    /// The device belongs to the node's owner (`user` is `owner`). An
+    /// unlocked node accepts its first lock over a tunnel only from such a
+    /// device, and only shortly after enrolling; an existing lock never
+    /// changes because of it. Left out when false, so grants for everyone
+    /// else read exactly as before; older nodes ignore it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_owner: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl GrantClaims {
@@ -258,7 +269,25 @@ mod tests {
             owner: "u-alice".into(),
             services: ServiceScope::only(["navidrome"]),
             relay: false,
+            is_owner: false,
         }
+    }
+
+    #[test]
+    fn the_owner_flag_is_additive() {
+        let server = identity(1);
+        let plain = claims(&server);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("isOwner").is_none(), "unchanged for non-owners");
+        let owner = GrantClaims {
+            is_owner: true,
+            ..plain.clone()
+        };
+        let token = owner.sign(&server).unwrap();
+        assert!(verify_grant(&token, &server.public()).unwrap().is_owner);
+        // A grant from an older server (no flag) is not an owner grant.
+        let old = plain.sign(&server).unwrap();
+        assert!(!verify_grant(&old, &server.public()).unwrap().is_owner);
     }
 
     #[test]

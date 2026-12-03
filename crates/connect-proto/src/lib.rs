@@ -18,6 +18,7 @@ pub mod api;
 pub mod cert;
 pub mod grant;
 pub mod identity;
+pub mod lock;
 pub mod proof;
 pub mod ticket;
 pub mod time;

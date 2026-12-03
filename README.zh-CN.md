@@ -20,8 +20,8 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - **凭邀请码注册**：默认不开放注册。管理员建好注册渠道，把渠道的邀请码发出去；每个渠道有自己的账号上限和数据中转策略，单个账号还能另行设置。
 - **账号与按服务分享**：节点用节点上显示的代码或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
 - **多地区边缘中转**：新中转用一次性令牌加入；每个端点实测到所有中转的延迟，自动挂在最近的那个上。
-- **服务端碰不到你的内容**：隧道端到端加密。可选的"节点锁"让节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。
-- **默认没有网页前端**：管理在服务器本机的终端界面里进行。网页管理界面也有，但要同时打开管理接口和网页两个开关才会出现。
+- **服务端碰不到你的内容，也不知道你家在哪**：隧道端到端加密，控制端不保存家庭节点的任何网络地址。"节点锁"可以由 App 给每个新节点默认加上，加锁后节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。详见[服务端能看到什么](#服务端能看到什么)。
+- **默认没有网页前端**：管理在服务器本机的终端界面里进行，每个中转的实时数据都能看到。网页管理界面也有，但配置文件允许之后，还要在终端界面里临时开放 1 或 4 小时才会出现。
 
 ## 目录
 
@@ -32,6 +32,7 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - [其他项目如何接入](#其他项目如何接入)
 - [部署](#部署)
 - [管理](#管理)
+- [服务端能看到什么](#服务端能看到什么)
 - [安全模型](#安全模型)
 - [用 AI 助手安装](#用-ai-助手安装)
 - [开发](#开发)
@@ -44,6 +45,7 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 | ![注册渠道](assets/screenshots/console-channels-zh.svg) | ![注册渠道](assets/screenshots/web-channels.png) |
 | ![边缘中转](assets/screenshots/console-edges-zh.svg) | ![边缘中转](assets/screenshots/web-edges.png) |
 | ![邀请边缘中转](assets/screenshots/console-invite-zh.svg) | ![登录](assets/screenshots/web-login.png) |
+| ![设置：网页控制台已开放 1 小时](assets/screenshots/console-settings-zh.svg) | ![设置](assets/screenshots/web-settings.png) |
 
 终端界面按系统语言显示（`LANG` 以 `zh` 开头时为中文，否则为英文）。网页截图为英文界面，网页端同样支持中文。
 
@@ -56,22 +58,23 @@ sequenceDiagram
     participant Control as 控制端
     participant Relay as 信令中转
     participant Node as 家庭节点（NAS）
-    Node->>Control: 同步：我的地址、我的服务
+    Node->>Control: 同步：我的"家"中转、我的服务
     Node->>Relay: 保持连接（它的"家"）
     App->>Control: 申请访问节点 N 的服务 S
-    Control-->>App: 签名授权（10 分钟）+ 节点地址
+    Control-->>App: 签名授权（10 分钟）+ 节点公钥和"家"中转
     App->>Relay: 经中转向节点 N 发起 QUIC 握手
     Relay->>Node: 转发密文
-    App-->>Node: 双方同时向对方的公网地址发包
+    App-->>Node: 在加密连接里互相告知地址
+    App-->>Node: 双方同时向对方的地址发包
     Note over App,Node: QUIC 切到直连路径，中转退出
     App->>Node: 出示授权，之后每条 TCP 连接一条流
     Node->>Node: 离线验证授权，转发到 127.0.0.1:4533
 ```
 
 1. 每个 App 安装、每个家庭节点都有自己的 Ed25519 密钥，公钥就是它在网络上的地址。
-2. 家庭节点常驻连着自己的"家"中转，并把自己的地址报给控制端。
+2. 家庭节点常驻连着自己的"家"中转，并告诉控制端是哪一个。节点从不上报自己的网络地址：控制端既不保存、也不下发你家在哪。
 3. App 要连某个节点时，先向控制端要一张**授权**：控制端签名、10 分钟有效，写明节点、App 自己的公钥、可用的服务，以及是否允许经中转传数据。
-4. App 先经中转连到节点，然后双方同时向对方的公网地址发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包。直连一建立，QUIC 立即切过去。
+4. App 先经中转连到节点，两端在这条端到端加密的连接里互相告知地址，然后同时向对方发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包。直连一建立，QUIC 立即切过去。
 5. 节点用加入时固定下来的控制端公钥离线验证授权，并核对授权里写的正是 QUIC 握手刚刚证明过的那把客户端密钥；之后每条流只转发到它指定的服务，而且只能是配置文件里列出的服务。
 6. 建立不了直连（例如两端都在严格的 NAT 后面）时，隧道留在中转上：走信令中转时节点拒绝传数据；节点主人有额度、走数据中转时全速。
 
@@ -191,7 +194,14 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
   .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.0")
   ```
 
-**节点锁**：节点开了锁时，设备还需要主人用锁密钥签的证书，签发命令是 `palveni-connect-cli lock sign --key lock.key --device <设备公钥>`。App 通过 `Connector::set_certificates` 带上证书。
+**节点锁**：上了锁的节点只接受带着主人锁密钥签发的证书的设备，所以 App 应当默认给每个节点上锁：
+
+1. 为主人生成一次锁密钥（`lock::generate_lock_key`；Apple 平台用 `DeviceKeychain.lockKeyCreatingIfNeeded()`，存在 iCloud 钥匙串里，主人的所有设备都能拿到）。它永远不发给控制端。
+2. 用它给主人的每台设备签证书（`lock::certify_device`、`signDeviceCertificate`，或 `ConnectClient.certifyThisDevice(with:label:)`），并用 `set_certificates` 带上。要把上锁的节点分享给别人，就给对方的设备公钥也签一张。
+3. 新节点生来就上锁：App 生成加入密钥时，给出的部署命令里同时带上 `PALVENI_NODE_ENROLL_KEY` 和 `PALVENI_NODE_LOCK_KEYS=<锁公钥>`。用节点上显示的代码加入的节点，则在加入后 30 分钟内，接受主人设备经隧道设一次锁：`Connector::lock_node` / `ConnectClient.lockNode`。
+4. `node_lock` 经隧道读取节点的锁状态（是否上锁、各锁密钥的指纹）；`change_node_lock` 用当前锁密钥签名，轮换、增加或删除锁密钥。
+
+命令行对应：`palveni-connect-cli lock keygen`、`lock sign --key lock.key --device <设备公钥>`、`lock add <证书>`、`lock status <节点>`、`lock set <节点> --lock-key <公钥>`、`lock change <节点> --key lock.key --lock-key <公钥>`。
 
 ## 部署
 
@@ -215,8 +225,10 @@ docker compose -f deploy/compose.yaml exec connect palveni-connect console
 # 其他地区的边缘中转（令牌来自 `palveni-connect edge invite east-1 --region east`）
 PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
 
-# NAS 上的家庭节点（加入密钥在 App 里生成，或用 `palveni-connect-cli enroll-key`）
-PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile node up -d node
+# NAS 上的家庭节点（加入密钥在 App 里生成，或用 `palveni-connect-cli enroll-key`），
+# 第一次启动就用主人的锁密钥上锁（App 会把两者一起给出）
+PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
+  docker compose -f deploy/compose.yaml --profile node up -d node
 ```
 
 | 端口 | 协议 | 用途 |
@@ -248,12 +260,17 @@ docker exec -it <容器名> palc                    # 在容器里
 
 页面：概览、账号、渠道、节点、边缘中转、设置、审计。`Tab`、`←`、`→` 或 `1`–`7` 换页，`↑`、`↓` 选择，`L` 切换语言，`q` 退出；每页最下面一行列出这一页能做的操作（建渠道和邀请码、改中转模式、邀请边缘中转、改设置等）。
 
+**实时数据**：概览页统计在线的家庭节点（90 秒内同步过）和活跃的客户端设备（15 分钟内取过授权），并列出每一个中转：本服务器的信令中转和数据中转，以及每个边缘中转；每个中转显示当前连接的客户端数、版本、最近一次心跳距今多久、已运行时长，边缘中转还显示它向本服务器发心跳的往返时间。边缘中转页按边缘逐个显示同样的数据和它的地址。运行中的服务每 10 秒记录一次自己的数据，边缘随每次心跳上报。这些都是按中转汇总的数字：不按账号或客户端收集任何数据，也不收集 App 的延迟。
+
+**网页控制台的开放时段**：配置文件允许网页控制台时，可以在设置页把它开放 1 小时或 4 小时，或立即关闭（在这一行按 `enter`）。关闭期间 `/admin` 和管理接口一律返回 404，和没开启时完全一样；到点自动关闭。每次开放、关闭、到期都写进审计记录。配置文件没有允许时，设置页会说明要在 `connect.toml` 里改什么。
+
 ### 命令
 
 ```sh
 palveni-connect console                          # 终端管理界面，在服务器上运行
 palveni-connect user add --admin admin           # 密码在提示时输入，或用 PALVENI_CONNECT_PASSWORD
 palveni-connect settings set --data-relay true   # 数据中转总开关，默认关
+palveni-connect settings set --web-console 1h    # 网页控制台开放 1h 或 4h，或 off 立即关闭
 palveni-connect user set alice --data-relay on   # on、off，或 inherit（跟随渠道）
 palveni-connect channel add early-access --max-accounts 50
 palveni-connect channel invite early-access --uses 10 --days 30
@@ -303,18 +320,21 @@ palveni-connect channel list
 
 打开 `[api] admin = true` 后，管理员也能通过 HTTP 做同样的事：`GET`/`POST /v1/admin/channels`、`PATCH /v1/admin/channels/{编号或名称}`、`GET`/`POST /v1/admin/channels/{编号或名称}/invites`、`DELETE /v1/admin/invites/{编号}`（作废），以及在 `PATCH /v1/admin/users/{id}` 里设置 `channel` 和 `dataRelayMode`。
 
-网页管理界面默认关闭。要用时需同时打开两个开关，并通过 SSH 隧道访问，不要暴露在公网：
+网页管理界面默认关闭。要用时需同时打开两个开关，在服务器上临时开放一段时间，并通过 SSH 隧道访问，不要暴露在公网：
 
 ```toml
 [api]
 bind = "127.0.0.1:7270"
 admin = true   # 远程管理接口
-web = true     # /admin 网页管理界面
+web = true     # /admin 网页管理界面，在服务器上开放期间可用
 ```
 
 ```sh
+palveni-connect settings set --web-console 1h   # 或在终端界面的设置页里开放
 ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:7270/admin
 ```
+
+`web = true` 时，管理接口也跟着这个开放时段走：时段之外 `/v1/admin/*` 同样返回 404。只设 `admin = true`（不开网页控制台）时，管理接口按配置常开。
 
 网页界面的安全措施：
 
@@ -323,6 +343,28 @@ ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:727
 - 数据只按纯文本渲染；
 - 登录令牌只保存在当前标签页（不用 Cookie）。
 
+## 服务端能看到什么
+
+Palveni Connect 的设计目标是：运营控制端的人（包括服务器主人自己），以及攻破控制端的人，都看不到、也碰不到用户的数据。
+
+| 控制端保存的 | 控制端不保存的 |
+|---|---|
+| 用户名、密码哈希、注册渠道和邀请码（只存哈希） | 隧道里传的任何东西：隧道在 App 和节点之间端到端加密 |
+| App 安装和家庭节点的设备名、平台和公钥 | Navidrome、SMB、WebDAV 等服务自己的密码 |
+| 节点名称、节点上各服务的 id、名称和类型，以及节点挂在哪个中转上 | 服务在哪：`target` 地址只留在节点上的 `node.toml` 里 |
+| 分享：谁能在什么期限内打开哪个节点的哪些服务 | 家庭节点的网络地址，公网的和家里局域网的都不存（旧版本存过，升级时会抹掉） |
+| 审计记录、设备最近出现的时间，以及管理界面用的汇总数字 | 锁密钥和设备证书 |
+
+和所有服务器一样，控制端和中转在连接存续期间能看到连接来自哪个地址。它们只在内存里拿来做限速，不保存；默认日志级别下，日志按公钥称呼设备和节点，从不记录 IP 地址。
+
+**没有节点锁时**，授予访问权要信任控制端：节点接受的授权由它签发。掌握控制端的人（运营方或入侵者）可以给自己的设备签授权，打开任何没上锁的节点，能用到什么程度取决于那些服务自己的密码。他们仍然读不到别人的隧道。
+
+**有了节点锁**，节点还要求设备持有只在主人手里的锁密钥签发的证书。控制端仍能不给、撤回访问权，但再也无法授予访问权。App 可以默认给每个节点上锁（见[节点锁](#其他项目如何接入)）：
+
+- **加入时上锁**：App 给出的部署命令里，在加入密钥旁边带上锁公钥（`PALVENI_NODE_LOCK_KEYS`），节点第一次启动就是锁着的，整个过程控制端不参与；
+- **首次使用时上锁**：用节点上显示的代码加入的节点，在加入后 30 分钟内，接受授权里注明是主人的设备经隧道设一次锁。这 30 分钟里要信任控制端说谁是主人；锁一旦设好，控制端签发的任何东西都改不了它；
+- **之后**：只有当前锁密钥签名的请求，或在节点本机操作（`palveni-node lock set`；锁密钥丢失时用 `palveni-node lock reset`），才能改锁。
+
 ## 安全模型
 
 每一层在出问题时能挡住什么：
@@ -330,9 +372,9 @@ ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:727
 1. **传输内容**：隧道是 App 与节点之间端到端加密的 QUIC，控制端和任何中转都读不到。
 2. **家里服务的密码**：隧道只提供网络可达，Navidrome、SMB、WebDAV 仍然要各自登录。请保留这些密码。
 3. **数据库泄露**：密码是 Argon2id 哈希，所有令牌和加入代码都只存哈希。
-4. **签名密钥被盗**：拿到它的人能签授权，从而连到没上锁的节点（仍被第 2 层挡住）。开了**节点锁**的节点还要求设备证书，证书由只存在于主人设备上的锁密钥签发。这样控制端仍能撤销访问，但已经无法授予访问。端到端测试 `a_compromised_control_server_cannot_open_locked_nodes` 用控制端真实的签名密钥签授权，验证了它会被拒绝。
+4. **签名密钥被盗**：拿到它的人能签授权，从而连到没上锁的节点（仍被第 2 层挡住）。开了**节点锁**的节点还要求设备证书，证书由只存在于主人设备上的锁密钥签发。这样控制端仍能撤销访问，但已经无法授予访问。端到端测试 `a_compromised_control_server_cannot_open_locked_nodes` 和 `a_forged_owner_grant_cannot_change_an_existing_lock` 用控制端真实的签名密钥签授权，验证了它既打不开上锁的节点，也改不了节点的锁。
 5. **攻击面**：
-   - 远程管理接口和网页界面默认关闭，管理通过 SSH 在终端界面里进行。
+   - 远程管理接口和网页界面默认关闭，管理通过 SSH 在终端界面里进行。允许网页界面时，也只能在服务器上临时开放一段时间。
    - 容器以非 root 用户、只读根文件系统、不带任何 capability 运行。
    - 登录、注册、邀请码、代码批准、设备注册都按账号和来源地址限速，邀请码还有全局限速，密码哈希的并发数有上限。
 6. **应急处置**：
@@ -340,13 +382,26 @@ ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:727
    2. 重新加入各个节点（它们固定的是旧密钥）。
    3. 让大家重新登录。授权最长 10 分钟有效，旧授权会自然过期。
 
-节点锁的用法：
+节点锁的用法（App 通过 SDK 做的是同样的事）：
 
 ```sh
 palveni-connect-cli lock keygen --out ~/palveni-lock.key        # 在你自己的电脑上
-# node.toml：[lock] keys = ["<打印出来的公钥>"]
 palveni-connect-cli lock sign --key ~/palveni-lock.key --device <设备公钥> --days 365
+
+# 新节点，第一次启动就上锁
+PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> palveni-node run
+# 用代码加入的节点，在 30 分钟内由主人上锁
+palveni-connect-cli lock set <节点 id> --lock-key <锁公钥>
+# 用当前锁密钥签名，轮换、增加或删除锁密钥
+palveni-connect-cli lock change <节点 id> --key ~/palveni-lock.key --lock-key <新公钥>
+
+# 在节点本机
+palveni-node lock status
+palveni-node lock set <锁公钥>   # 本机操作随时有效
+palveni-node lock reset          # 锁密钥丢了：解锁，30 分钟内主人的 App 可以重新上锁
 ```
+
+节点把锁状态存在数据目录的 `lock.json` 里。`node.toml` 里的 `[lock] keys` 仍然有效，算作本机操作：这个列表一改，就替换节点当前的锁。
 
 ## 用 AI 助手安装
 
@@ -381,7 +436,8 @@ palveni-connect-cli lock sign --key ~/palveni-lock.key --device <设备公钥> -
    docker compose logs connect 没有错误。用 docker compose exec connect palveni-connect key
    打印签名公钥，提醒我保存，供 node.toml 使用。
 8. 告诉我如何打开终端管理界面（docker compose exec connect palveni-connect console）、
-   以后如何打开数据中转、如何邀请边缘中转、如何用加入密钥接入家庭节点。
+   以后如何打开数据中转、如何邀请边缘中转、如何用加入密钥接入家庭节点并用
+   PALVENI_NODE_LOCK_KEYS 给它上锁。
 最后汇报你改了什么、验证了什么，以及哪些没能完成。
 ````
 
@@ -409,8 +465,9 @@ Docker Hub 需要在仓库里配置 Secret `DOCKERHUB_TOKEN`（有推送权限�
 - 伪造和冒用授权；
 - 分享范围与撤销；
 - 两级中转及其开关；
-- 边缘中转；
-- 节点锁。
+- 边缘中转及其上报的数据；
+- 节点锁（加入时配置、主人 App 设置、轮换、在节点本机重置）；
+- 网页控制台的开放时段。
 
 | crate | 内容 |
 |---|---|

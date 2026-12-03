@@ -10,6 +10,7 @@ pub mod devices;
 pub mod edges;
 pub mod enroll;
 pub mod identities;
+pub mod relay_status;
 pub mod revocations;
 pub mod sessions;
 pub mod settings;
@@ -29,8 +30,10 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 
 /// Version 2 added registration channels and the per-account data-relay
-/// mode (see [`TO_VERSION_2`]).
-pub const SCHEMA_VERSION: i64 = 2;
+/// mode (see [`TO_VERSION_2`]). Version 3 keeps only the home relay of each
+/// node and wipes the network addresses earlier versions stored (see
+/// [`TO_VERSION_3`]).
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The current schema. Every statement is idempotent: it creates what an
 /// existing database lacks once its tables were brought up to date by the
@@ -90,8 +93,8 @@ CREATE TABLE IF NOT EXISTS devices (
     token_hash    TEXT UNIQUE,
     created_at    INTEGER NOT NULL,
     last_seen_at  INTEGER,
-    addr_json     TEXT,
-    services_json TEXT
+    services_json TEXT,
+    relay_url     TEXT
 );
 CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
 CREATE TABLE IF NOT EXISTS challenges (
@@ -165,6 +168,15 @@ CREATE TABLE IF NOT EXISTS ticket_uses (
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (provider, jti)
 );
+CREATE TABLE IF NOT EXISTS relay_status (
+    source         TEXT PRIMARY KEY,
+    version        TEXT,
+    started_at     INTEGER,
+    reported_at    INTEGER NOT NULL,
+    signal_clients INTEGER,
+    data_clients   INTEGER,
+    control_rtt_ms INTEGER
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
     at      INTEGER NOT NULL,
@@ -205,6 +217,9 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Deleted rows (sessions, tokens, wiped addresses) are overwritten
+        // with zeros instead of lingering in free space of the file.
+        conn.pragma_update(None, "secure_delete", true)?;
         migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -247,6 +262,20 @@ UPDATE users SET data_relay_mode = 'on' WHERE data_relay_allowed = 1;
 ALTER TABLE users DROP COLUMN data_relay_allowed;
 ";
 
+/// Version 2 to 3: a node's home relay gets a column of its own, and the
+/// `addr_json` column, which also held the direct addresses older nodes
+/// reported (their public and home-network IP addresses), is emptied and
+/// dropped. With `secure_delete` on, the old values are overwritten in the
+/// file; [`migrate`] then empties the write-ahead log, which may still hold
+/// earlier copies of those pages.
+const TO_VERSION_3: &str = r"
+ALTER TABLE devices ADD COLUMN relay_url TEXT;
+UPDATE devices SET relay_url = json_extract(addr_json, '$.relayUrl')
+    WHERE addr_json IS NOT NULL AND json_valid(addr_json);
+UPDATE devices SET addr_json = NULL;
+ALTER TABLE devices DROP COLUMN addr_json;
+";
+
 /// Brings the schema up to [`SCHEMA_VERSION`] in one transaction, so a
 /// failed step leaves the database as it was. `PRAGMA user_version` says
 /// which steps an existing database still needs; a database that has tables
@@ -277,15 +306,26 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version == 1 {
         tx.execute_batch(TO_VERSION_2)?;
     }
+    let wipes_addresses = (1..=2).contains(&version);
+    if wipes_addresses {
+        tx.execute_batch(TO_VERSION_3)?;
+    }
     tx.execute_batch(SCHEMA)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
+    if wipes_addresses {
+        // The write-ahead log may still hold page images with the old
+        // addresses; fold it into the database and truncate it. Another
+        // process holding the database open (a console) can prevent the
+        // truncation; the log is then reused and overwritten over time.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
     Ok(())
 }
 
 /// Creates the database file readable only by its owner (SQLite gives the
-/// WAL and shared-memory files the same mode). It holds password hashes,
-/// pending enrollments and the network addresses of every node.
+/// WAL and shared-memory files the same mode). It holds password hashes and
+/// pending enrollments (and no network addresses of nodes).
 fn restrict_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

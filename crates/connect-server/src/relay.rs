@@ -29,7 +29,7 @@ use iroh_relay::server::{
     RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig,
 };
 use palveni_connect_proto::EndpointKey;
-use palveni_connect_proto::api::{RelayDirectory, RelayInfo, TierEndpoints};
+use palveni_connect_proto::api::{RelayDirectory, RelayInfo, TierClients, TierEndpoints};
 use palveni_connect_proto::time::unix_now;
 use tracing::{debug, info, warn};
 
@@ -122,6 +122,14 @@ impl TierAccess {
             .iter()
             .map(|(connection, (endpoint, _))| (*connection, *endpoint))
             .collect()
+    }
+
+    /// Distinct endpoints connected right now.
+    fn clients(&self) -> u64 {
+        let admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        let endpoints: std::collections::HashSet<&EndpointId> =
+            admitted.values().map(|(endpoint, _)| endpoint).collect();
+        u64::try_from(endpoints.len()).unwrap_or(u64::MAX)
     }
 
     /// Connections of endpoints that also hold a newer one.
@@ -233,6 +241,17 @@ impl Relays {
             signal: info(&self.signal),
             data: info(&self.data),
         }
+    }
+
+    /// How many clients each relay has connected right now (a gauge kept by
+    /// the admission hook; nothing per client leaves this process).
+    pub fn client_counts(&self) -> Vec<TierClients> {
+        self.instances()
+            .map(|relay| TierClients {
+                tier: relay.tier,
+                clients: relay.access.clients(),
+            })
+            .collect()
     }
 
     /// Endpoints currently connected, per tier (for an edge heartbeat).

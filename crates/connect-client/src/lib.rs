@@ -6,9 +6,13 @@
 //! 3. Open a [`Tunnel`] to a node and either open raw streams or
 //!    [`Tunnel::forward`] a service to a loopback port that the existing
 //!    network code can use unchanged.
+//!
+//! [`lock`] covers the node lock: owner-held keys, device certificates and
+//! locking a node without going through the control server.
 
 pub mod control;
 pub mod error;
+pub mod lock;
 pub mod tunnel;
 
 pub use control::ControlApi;

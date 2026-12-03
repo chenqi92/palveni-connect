@@ -49,6 +49,7 @@ services:
     network_mode: host
     environment:
       - PALVENI_NODE_ENROLL_KEY   # 在 App 里生成的一次性加入密钥，只在第一次需要
+      - PALVENI_NODE_LOCK_KEYS    # 主人的锁公钥（App 一并给出），第一次启动就上锁
     volumes:
       - ./node.toml:/etc/palveni-node/node.toml:ro
       - node-data:/data

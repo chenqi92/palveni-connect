@@ -189,7 +189,7 @@ pub struct RelayListener {
 /// http_bind = "0.0.0.0:80"
 /// https_bind = "0.0.0.0:443"
 /// quic_bind = "0.0.0.0:7842"
-/// public_url = "https://hk1.relay.example.com"
+/// public_url = "https://east1.relay.example.com"
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -8,11 +8,19 @@
 //! [`ClientFrame::Open`], the node answers [`NodeFrame::Opened`] and then
 //! both sides copy raw bytes until either side finishes.
 //!
+//! A stream may instead carry one request about the node lock
+//! ([`ClientFrame::LockStatus`], [`ClientFrame::SetLock`],
+//! [`ClientFrame::ChangeLock`]), answered with [`NodeFrame::LockState`] or a
+//! refusal. Nodes from before these requests refuse such a stream with
+//! [`RefusalCode::Protocol`] and keep the tunnel open.
+//!
 //! Frames are a big-endian `u32` length followed by that many bytes of JSON.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::identity::EndpointKey;
 
 /// ALPN of the tunnel protocol; bump the suffix for incompatible changes.
 pub const ALPN: &[u8] = b"palveni-connect/tunnel/1";
@@ -27,6 +35,9 @@ pub mod close {
     pub const PROTOCOL: u32 = 4;
     pub const SHUTDOWN: u32 = 5;
     pub const UNENROLLED: u32 = 6;
+    /// The node lock changed and this device's certificates no longer
+    /// admit it.
+    pub const LOCK_CHANGED: u32 = 7;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +61,19 @@ pub enum ClientFrame {
     Open {
         service: String,
     },
+    /// On a stream of its own: the node's lock state.
+    LockStatus,
+    /// On a stream of its own: the first lock of an unlocked node. Accepted
+    /// only from a device whose grant says it is the owner's, within
+    /// [`crate::lock::FIRST_LOCK_WINDOW_SECS`] of enrolling with a code.
+    SetLock {
+        keys: Vec<EndpointKey>,
+    },
+    /// On a stream of its own: a [`crate::lock::LockChange`] token signed by
+    /// a current lock key.
+    ChangeLock {
+        change: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +83,30 @@ pub enum ClientFrame {
     rename_all_fields = "camelCase"
 )]
 pub enum NodeFrame {
-    Welcome { expires_at: u64, node_time: u64 },
-    Renewed { expires_at: u64 },
+    Welcome {
+        expires_at: u64,
+        node_time: u64,
+    },
+    Renewed {
+        expires_at: u64,
+    },
     Opened,
-    Refused { code: RefusalCode, message: String },
+    Refused {
+        code: RefusalCode,
+        message: String,
+    },
+    /// The answer to a lock request.
+    LockState {
+        /// Lock keys the node trusts; empty while it is not locked.
+        keys: Vec<EndpointKey>,
+        /// Goes up with every change, so a signed change names the state it
+        /// replaces.
+        generation: u64,
+        /// While the node is unlocked and accepts its first lock from its
+        /// owner's device: until when (node clock, Unix seconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_lock_until: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +123,18 @@ pub enum RefusalCode {
     NotCertified,
     TargetUnreachable,
     Protocol,
+    /// Lock requests: only the node's owner may set its first lock.
+    NotOwner,
+    /// Lock requests: the node is locked already; change it with a request
+    /// signed by a current lock key.
+    AlreadyLocked,
+    /// Lock requests: the node no longer accepts a first lock over a tunnel
+    /// (the time after enrolling with a code has passed, or it enrolled
+    /// another way); lock it on the node itself.
+    FirstLockClosed,
+    /// Lock requests: the signed change does not verify, is stale, expired
+    /// or names another node.
+    BadLockChange,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +208,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"welcome","expiresAt":1,"nodeTime":2}"#);
+    }
+
+    #[test]
+    fn lock_frames_are_new_stream_requests() {
+        assert_eq!(
+            serde_json::to_string(&ClientFrame::LockStatus).unwrap(),
+            r#"{"type":"lockStatus"}"#
+        );
+        let key = crate::SecretIdentity::from_secret_bytes(&[3; 32]).public();
+        let state = NodeFrame::LockState {
+            keys: vec![key],
+            generation: 2,
+            first_lock_until: None,
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["type"], "lockState");
+        assert!(json.get("firstLockUntil").is_none());
+        assert_eq!(
+            serde_json::to_value(RefusalCode::FirstLockClosed).unwrap(),
+            "first_lock_closed"
+        );
+        // Each is a request of its own, never mistaken for an `open`.
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(r#"{"type":"setLock","keys":[]}"#),
+            Ok(ClientFrame::SetLock { .. })
+        ));
     }
 
     #[tokio::test]

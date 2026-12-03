@@ -20,8 +20,8 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
 - **Accounts and per-service sharing.** Nodes join an account with a code shown on the node or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
-- **The server never holds your content.** Tunnels are end-to-end encrypted; the optional *node lock* makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it.
-- **No web front end by default.** Administration happens in a terminal console on the server itself. A web console exists, but it is off unless you turn on both the administration API and the web console.
+- **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
+- **No web front end by default.** Administration happens in a terminal console on the server itself, with live figures for every relay. A web console exists, but it is off unless the configuration allows it, and even then it opens only for an hour or four at a time from the terminal console.
 
 ## Contents
 
@@ -32,6 +32,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - [Using it from another project](#using-it-from-another-project)
 - [Deploying](#deploying)
 - [Administration](#administration)
+- [What the server can see](#what-the-server-can-see)
 - [Security model](#security-model)
 - [Install with an AI assistant](#install-with-an-ai-assistant)
 - [Development](#development)
@@ -44,6 +45,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 | ![Registration channels](assets/screenshots/console-channels.svg) | ![Registration channels](assets/screenshots/web-channels.png) |
 | ![Edge relays](assets/screenshots/console-edges.svg) | ![Edge relays](assets/screenshots/web-edges.png) |
 | ![Inviting an edge](assets/screenshots/console-invite.svg) | ![Sign-in](assets/screenshots/web-login.png) |
+| ![Settings: the web console opened for an hour](assets/screenshots/console-settings.svg) | ![Settings](assets/screenshots/web-settings.png) |
 
 The terminal console follows your locale (English, or Chinese when `LANG` starts with `zh`).
 
@@ -56,22 +58,23 @@ sequenceDiagram
     participant Control as Control server
     participant Relay as Signal relay
     participant Node as Home node (NAS)
-    Node->>Control: sync: my addresses, my services
+    Node->>Control: sync: my home relay, my services
     Node->>Relay: stay connected (home relay)
     App->>Control: grant for node N, services S
-    Control-->>App: signed grant (10 min) + node addresses
+    Control-->>App: signed grant (10 min) + node key and home relay
     App->>Relay: QUIC handshake to node N (via relay)
     Relay->>Node: forwards ciphertext
-    App-->>Node: both sides send to each other's public address
+    App-->>Node: inside the encrypted connection: our addresses
+    App-->>Node: both sides send to each other's addresses
     Note over App,Node: QUIC moves to the direct path, the relay drops out
     App->>Node: hello + grant, then one stream per TCP connection
     Node->>Node: verify grant offline, forward to 127.0.0.1:4533
 ```
 
 1. Every app install and every home node owns an Ed25519 key; the public key is its address.
-2. A home node stays connected to its home relay and reports its addresses to the control server.
+2. A home node stays connected to its home relay and tells the control server which relay that is. It never reports its network addresses: the control server does not store or hand out where a home is.
 3. To reach a node, the app asks the control server for a **grant**: a token signed by the server, valid for 10 minutes, naming the node, the app's own key, the services and whether relayed data is allowed.
-4. The app dials the node through the relay. Both sides then send packets to each other's public addresses; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
+4. The app dials the node through the relay. Inside that end-to-end encrypted connection the two ends tell each other their addresses, then send packets to each other; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
 5. The node checks the grant offline against the server key it pinned at enrollment, checks that it names the key the QUIC handshake just authenticated, and forwards each stream to the service it names, and only to the services listed in its configuration.
 6. If no direct path can be found (for example both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at full speed.
 
@@ -173,7 +176,14 @@ Apps add it as a remote package pinned to a release; SwiftPM downloads the XCFra
 .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.0")
 ```
 
-**Locked nodes.** If a node has the node lock on, the device also needs a certificate from the owner's lock key: `palveni-connect-cli lock sign --key lock.key --device <device key>`; the app passes it with `Connector::set_certificates`.
+**Locked nodes.** A locked node admits a device only with a certificate from one of its owner's lock keys, so apps should lock every node by default:
+
+1. Make the owner's lock key once (`lock::generate_lock_key`; on Apple platforms `DeviceKeychain.lockKeyCreatingIfNeeded()`, which keeps it in the iCloud Keychain so all of the owner's devices have it). It never goes to the control server.
+2. Certify each of the owner's devices with it (`lock::certify_device`, `signDeviceCertificate`, or `ConnectClient.certifyThisDevice(with:label:)`) and present the certificates with `set_certificates`. To share a locked node, also certify the other person's device key.
+3. Lock new nodes from birth: when the app creates an enrollment key, it shows a setup command with both `PALVENI_NODE_ENROLL_KEY` and `PALVENI_NODE_LOCK_KEYS=<the lock's public key>`. A node that enrolled with the code it showed instead accepts one lock from its owner's device over the tunnel within 30 minutes: `Connector::lock_node` / `ConnectClient.lockNode`.
+4. `node_lock` reads a node's lock (whether it is locked, key fingerprints) through the tunnel; `change_node_lock` rotates, adds or removes keys with a request signed by a current lock key.
+
+From the command line: `palveni-connect-cli lock keygen`, `lock sign --key lock.key --device <device key>`, `lock add <certificate>`, `lock status <node>`, `lock set <node> --lock-key <key>` and `lock change <node> --key lock.key --lock-key <key>`.
 
 ## Deploying
 
@@ -197,8 +207,10 @@ docker compose -f deploy/compose.yaml exec connect palveni-connect console
 # Edge relay in another region (token from `palveni-connect edge invite east-1 --region east`)
 PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
 
-# Home node on a NAS (key created in an app, or with `palveni-connect-cli enroll-key`)
-PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile node up -d node
+# Home node on a NAS (key created in an app, or with `palveni-connect-cli enroll-key`),
+# locked from its first start with the owner's lock key (the app shows both)
+PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<lock public key> \
+  docker compose -f deploy/compose.yaml --profile node up -d node
 ```
 
 | Port | Protocol | Purpose |
@@ -230,12 +242,17 @@ When the server runs in Docker, install [`deploy/palc`](deploy/palc) on the host
 
 Pages: overview, accounts, registration channels, nodes, edge relays, settings, audit log. `Tab`/`←`/`→` or `1`–`7` switch pages, `↑`/`↓` select, `L` switches the language, `q` quits; the bottom line of each page lists its own actions (creating channels and invite codes, relay modes, inviting edges, settings).
 
+**Live figures.** The overview counts home nodes online (synced within 90 seconds) and app devices active (issued a grant within 15 minutes), and lists every relay: this server's signal and data relays and each edge, with the clients connected to each right now, its version, the age of its last heartbeat, its uptime, and for edges the round trip of their heartbeat to this server. The edge relays page shows the same per edge, with its addresses. The running server records its own figures every 10 seconds; edges send theirs with every heartbeat. They are totals per relay: nothing is collected per account or per client, and no latencies of apps.
+
+**Web console window.** Where the configuration allows the web console, the settings page opens it for 1 or 4 hours or closes it (`enter` on its row). While closed, `/admin` and the administration API answer 404, exactly as if they were switched off; at the end of the time it closes by itself. Every opening, closing and expiry goes to the audit log. If the configuration does not allow it, the page says what to set in `connect.toml`.
+
 ### Commands
 
 ```sh
 palveni-connect console                          # terminal console, on the server
 palveni-connect user add --admin admin           # password from a prompt or PALVENI_CONNECT_PASSWORD
 palveni-connect settings set --data-relay true   # the operator switch, off by default
+palveni-connect settings set --web-console 1h    # open the web console for 1h or 4h, or off
 palveni-connect user set alice --data-relay on   # on, off, or inherit (the channel decides)
 palveni-connect channel add early-access --max-accounts 50
 palveni-connect channel invite early-access --uses 10 --days 30
@@ -285,20 +302,45 @@ Changes to a channel take effect like changes to an account: running relays re-c
 
 With `[api] admin = true` the same is available over HTTP to administrators: `GET`/`POST /v1/admin/channels`, `PATCH /v1/admin/channels/{id or name}`, `GET`/`POST /v1/admin/channels/{id or name}/invites`, `DELETE /v1/admin/invites/{id}` (revoke), and `channel` / `dataRelayMode` in `PATCH /v1/admin/users/{id}`.
 
-The web console is off by default. To use it, set both switches and reach it through an SSH tunnel rather than the open internet:
+The web console is off by default. To use it, set both switches, open it for a while on the server, and reach it through an SSH tunnel rather than the open internet:
 
 ```toml
 [api]
 bind = "127.0.0.1:7270"
 admin = true   # remote administration API
-web = true     # web console at /admin
+web = true     # web console at /admin, while opened on the server
 ```
 
 ```sh
+palveni-connect settings set --web-console 1h   # or from the console's settings page
 ssh -L 7270:127.0.0.1:7270 your-server   # then open http://127.0.0.1:7270/admin
 ```
 
+With `web = true` the administration API follows the same window: outside it, `/v1/admin/*` answers 404 too. With `admin = true` alone (no web console), the administration API stays on as configured.
+
 The web console is static, embedded in the binary, loads nothing from elsewhere, runs under a strict Content-Security-Policy, renders data as text only and keeps its token in the tab (no cookies).
+
+## What the server can see
+
+Palveni Connect is built so that whoever runs the control server (its owner included) or takes it over cannot read or reach people's data.
+
+| The control server stores | It does not store |
+|---|---|
+| usernames, password hashes, registration channels and invite codes (hashed) | anything carried by a tunnel: tunnels are end-to-end encrypted between app and node |
+| device names, platforms and public keys, of app installs and home nodes | the passwords of Navidrome, SMB, WebDAV or any other service |
+| node names, the ids, names and kinds of their services, and the relay each node homes on | where a service lives: its `target` address stays in `node.toml` on the node |
+| shares: who may open which services of which node, until when | network addresses of home nodes, public or on the home network (older versions stored them; upgrading wipes them) |
+| audit entries, when devices were last seen, and totals for the consoles | lock keys and device certificates |
+
+Like every server, the control server and the relays see the address a connection comes from while it is open. They use it for rate limits in memory and do not store it, and logs at the default level name devices and nodes by key, never by IP address.
+
+**Without the node lock**, the control server is trusted to grant access: it signs the grants nodes accept. Whoever controls it, the operator or an intruder, could sign a grant for a device of their own and open a tunnel to any node that is not locked, reaching its services as far as the services' own passwords allow. They still cannot read anyone else's tunnels.
+
+**With the node lock**, a node also requires a certificate from a lock key that only its owner holds. The control server can still withhold or revoke access, but it can no longer grant any. Apps can lock every node by default (see [Locked nodes](#using-it-from-another-project)):
+
+- **at enrollment**: the setup command the app shows carries the lock's public key (`PALVENI_NODE_LOCK_KEYS`) next to the enrollment key, so the node is locked from its first start and the control server never takes part;
+- **on first use**: a node that enrolled with the code it showed accepts one lock over the tunnel from a device the grant names as the owner's, within 30 minutes of enrolling. For those minutes this trusts the control server to say who the owner is; after the lock is set, nothing the server signs changes it;
+- **afterwards**: only a request signed by a current lock key changes the lock, or local access to the node (`palveni-node lock set`, or `palveni-node lock reset` when the keys are lost).
 
 ## Security model
 
@@ -307,17 +349,30 @@ What each layer limits if something goes wrong:
 1. **Traffic.** Tunnels are QUIC, end-to-end encrypted between the app and the node. Neither the control server nor any relay can read them.
 2. **Service credentials.** A tunnel only provides reachability; Navidrome, SMB or WebDAV still ask for their own passwords. Keep them.
 3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash.
-4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end test `a_compromised_control_server_cannot_open_locked_nodes` signs grants with the real server key and shows they are refused.
-5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads.
+4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end tests `a_compromised_control_server_cannot_open_locked_nodes` and `a_forged_owner_grant_cannot_change_an_existing_lock` sign grants with the real server key and show they neither open a locked node nor change its lock.
+5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads.
 6. **Recovery.** Stop the server, remove `server.key` (a new one is created), re-enroll the nodes (they pinned the old key), and have people sign in again. Grants live at most 10 minutes.
 
-Node lock in practice:
+Node lock in practice (apps do the same through the SDK):
 
 ```sh
 palveni-connect-cli lock keygen --out ~/palveni-lock.key        # on your own computer
-# node.toml:  [lock] keys = ["<the printed public key>"]
 palveni-connect-cli lock sign --key ~/palveni-lock.key --device <device key> --days 365
+
+# a new node, locked from its first start
+PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<lock public key> palveni-node run
+# a node that enrolled with its code, within 30 minutes (as its owner)
+palveni-connect-cli lock set <node id> --lock-key <lock public key>
+# rotate, add or remove keys, signed with a current one
+palveni-connect-cli lock change <node id> --key ~/palveni-lock.key --lock-key <new public key>
+
+# on the node itself
+palveni-node lock status
+palveni-node lock set <lock public key>   # local access always works
+palveni-node lock reset                   # keys lost: unlock, the owner's app may lock it again within 30 minutes
 ```
+
+The node keeps its lock in `lock.json` in its data directory. `[lock] keys` in `node.toml` still works and counts as local access: when that list changes, it replaces the lock.
 
 ## Install with an AI assistant
 
@@ -357,7 +412,7 @@ Steps:
    docker compose exec connect palveni-connect key and tell me to keep it for node.toml.
 8. Tell me how to open the terminal console (docker compose exec connect palveni-connect
    console), how to switch on the data relay later, how to invite an edge relay, and how to
-   enroll a home node with an enrollment key.
+   enroll a home node with an enrollment key and lock it with PALVENI_NODE_LOCK_KEYS.
 Report what you changed, what you verified and anything you could not do.
 ````
 
@@ -375,7 +430,7 @@ Releases are started by hand: **Actions → Release → Run workflow**, with a v
 
 Docker Hub needs a repository secret `DOCKERHUB_TOKEN` (an access token that may push); the user name is `palveni` unless the repository variable `DOCKERHUB_USERNAME` says otherwise. Without the secret the images go to GHCR only. New GHCR packages start private; make them public once in the package settings.
 
-`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays, and the node lock.
+`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays and their figures, the node lock (from the enrollment configuration, set by the owner's app, rotated, reset on the node), and the web console's opening hours.
 
 | Crate | Contents |
 |---|---|

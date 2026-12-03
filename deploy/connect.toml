@@ -7,7 +7,9 @@ bind = "0.0.0.0:7270"
 # 远程管理接口：默认关闭。管理在服务器上进行：
 #   docker compose exec connect palveni-connect console
 admin = false
-# 网页管理界面（/admin），需要同时打开 admin；建议只通过 SSH 隧道访问：
+# 网页管理界面（/admin），需要同时打开 admin；打开后也只在终端界面「设置」页或
+# `palveni-connect settings set --web-console 1h` 临时开放期间可用（管理接口同样），
+# 到点自动关闭。建议只通过 SSH 隧道访问：
 #   ssh -L 7270:127.0.0.1:7270 服务器   然后打开 http://127.0.0.1:7270/admin
 web = false
 # 在反向代理后面时，取客户端真实地址的请求头（用于登录等限速）。

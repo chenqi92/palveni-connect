@@ -12,13 +12,14 @@ use axum::{Json, Router};
 use palveni_connect_proto::EndpointKey;
 use palveni_connect_proto::api::{
     ChannelCreate, ChannelPatch, ChannelView, InviteCreate, InviteCreated, InviteView,
-    RelayDirectory, ServiceInfo, Settings,
+    RelayDirectory, ServiceInfo, Settings, TierClients,
 };
 use palveni_connect_proto::time::unix_now;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{AdminUser, ApiError, ApiJson, AppState};
 use crate::ops;
+use crate::store::relay_status;
 use crate::store::{settings, views};
 
 /// The most audit records one request returns.
@@ -50,6 +51,19 @@ pub struct EdgeCounts {
     pub online: u64,
 }
 
+/// The control server's own relays, live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRelaysView {
+    pub version: String,
+    /// When this server process started.
+    pub started_at: Option<u64>,
+    /// When it last recorded the figures below (every ten seconds).
+    pub reported_at: Option<u64>,
+    /// Clients connected to each relay it runs (none listed: it runs none).
+    pub clients: Vec<TierClients>,
+}
+
 /// `GET /v1/admin/overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,9 +75,14 @@ pub struct OverviewView {
     pub relays: RelayDirectory,
     pub accounts: AccountCounts,
     pub nodes: NodeCounts,
+    /// App devices registered.
     pub clients: u64,
+    /// App devices issued a grant within the last
+    /// [`ops::ACTIVE_WINDOW_SECS`] seconds.
+    pub clients_active: u64,
     pub shares: u64,
     pub edges: EdgeCounts,
+    pub local_relays: LocalRelaysView,
 }
 
 /// One entry of `GET /v1/admin/nodes`.
@@ -127,7 +146,12 @@ async fn overview(State(state): Shared, _: AdminUser) -> Result<Json<OverviewVie
             let now = unix_now();
             let settings = settings::load(c)?;
             let relays = ops::current_relays(c, &own, &settings, now)?;
-            let counts = views::counts(c, now.saturating_sub(ops::ONLINE_WINDOW_SECS))?;
+            let counts = views::counts(
+                c,
+                now.saturating_sub(ops::ONLINE_WINDOW_SECS),
+                now.saturating_sub(ops::ACTIVE_WINDOW_SECS),
+            )?;
+            let local = relay_status::get(c, relay_status::LOCAL)?;
             let edges = ops::edges::list(c, now)?;
             let count = |keep: &dyn Fn(&palveni_connect_proto::api::EdgeView) -> bool| {
                 u64::try_from(edges.iter().filter(|edge| keep(edge)).count()).unwrap_or(u64::MAX)
@@ -147,12 +171,19 @@ async fn overview(State(state): Shared, _: AdminUser) -> Result<Json<OverviewVie
                     online: counts.nodes_online,
                 },
                 clients: counts.clients,
+                clients_active: counts.clients_active,
                 shares: counts.shares,
                 edges: EdgeCounts {
                     total: count(&|_| true),
                     // Joined and enabled: an unredeemed invitation is no relay yet.
                     enabled: count(&|edge| edge.enabled && !edge.relays.is_empty()),
                     online: count(&|edge| edge.enabled && edge.online),
+                },
+                local_relays: LocalRelaysView {
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    started_at: local.as_ref().and_then(|status| status.started_at),
+                    reported_at: local.as_ref().map(|status| status.reported_at),
+                    clients: local.map(|status| status.clients()).unwrap_or_default(),
                 },
                 settings,
             })

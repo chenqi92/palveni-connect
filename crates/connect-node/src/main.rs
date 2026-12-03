@@ -6,9 +6,14 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use palveni_connect_node::config::NodeConfig;
 use palveni_connect_node::control::ControlClient;
-use palveni_connect_node::enroll::{self, SavedNode};
+use palveni_connect_node::enroll::{self, EnrollMethod, SavedNode};
+use palveni_connect_node::lock::LockState;
 use palveni_connect_node::{Node, NodeOptions};
-use palveni_connect_proto::SecretIdentity;
+use palveni_connect_proto::lock::{
+    FIRST_LOCK_WINDOW_SECS, check_key_count, fingerprint, parse_keys,
+};
+use palveni_connect_proto::time::unix_now;
+use palveni_connect_proto::{EndpointKey, SecretIdentity};
 
 #[derive(Parser)]
 #[command(name = "palveni-node", version, about = "Palveni Connect home node")]
@@ -28,10 +33,37 @@ enum Command {
         key: Option<String>,
     },
     /// Serve tunnels. Enrolls first with PALVENI_NODE_ENROLL_KEY when the
-    /// node has not joined an account yet.
-    Run,
-    /// Show this node's identity, account and services.
+    /// node has not joined an account yet; locks itself at its first start
+    /// with PALVENI_NODE_LOCK_KEYS (lock public keys from the owner's app,
+    /// separated by commas).
+    Run {
+        #[arg(
+            long = "lock-keys",
+            env = "PALVENI_NODE_LOCK_KEYS",
+            value_name = "KEYS"
+        )]
+        lock_keys: Option<String>,
+    },
+    /// Show this node's identity, account, services and lock.
     Status,
+    /// The node lock, changed on the node itself (recovery when the owner's
+    /// lock keys are lost). A running node applies it within one sync.
+    #[command(subcommand)]
+    Lock(LockCommand),
+}
+
+#[derive(Subcommand)]
+enum LockCommand {
+    /// Lock keys, generation and whether the first lock is still open.
+    Status,
+    /// Trust exactly these lock keys (hex public keys).
+    Set {
+        #[arg(required = true)]
+        keys: Vec<EndpointKey>,
+    },
+    /// Unlock the node and let its owner's app set a new first lock within
+    /// the next 30 minutes.
+    Reset,
 }
 
 #[tokio::main]
@@ -53,9 +85,28 @@ async fn main() -> anyhow::Result<()> {
                 "Enrolled into the account of {}. Start the node with `palveni-node run`.",
                 saved.credentials.owner_name
             );
+            if saved.first_lock_until().is_some() {
+                println!(
+                    "Within the next {} minutes, the app can lock this node so that only your \
+                     own devices get in.",
+                    FIRST_LOCK_WINDOW_SECS / 60
+                );
+            }
             Ok(())
         }
-        Command::Run => run(config, identity).await,
+        Command::Run { lock_keys } => {
+            // A list that does not parse must not leave the node unlocked.
+            let lock_keys = match lock_keys.as_deref().map(str::trim) {
+                Some(text) if !text.is_empty() => {
+                    let keys = parse_keys(text).context("PALVENI_NODE_LOCK_KEYS is not valid")?;
+                    check_key_count(&keys).context("PALVENI_NODE_LOCK_KEYS")?;
+                    keys
+                }
+                _ => Vec::new(),
+            };
+            run(config, identity, lock_keys).await
+        }
+        Command::Lock(command) => lock(&config, command),
         Command::Status => {
             println!("node key:    {}", identity.public());
             match SavedNode::load(&config.credentials_path())? {
@@ -73,16 +124,76 @@ async fn main() -> anyhow::Result<()> {
                     service.id, service.target, service.kind
                 );
             }
-            if config.lock.is_on() {
-                for key in &config.lock.keys {
-                    println!("lock key:    {key}");
-                }
-            } else {
-                println!("lock:        off");
-            }
-            Ok(())
+            print_lock(&config)
         }
     }
+}
+
+fn print_lock(config: &NodeConfig) -> anyhow::Result<()> {
+    let Some(state) = LockState::load(&config.lock_path())? else {
+        if config.lock.is_on() {
+            println!("lock:        on at the next start ([lock] keys in node.toml)");
+        } else {
+            println!("lock:        off");
+        }
+        return Ok(());
+    };
+    if state.is_locked() {
+        for key in &state.keys {
+            println!("lock key:    {}  {key}", fingerprint(key));
+        }
+    } else {
+        println!("lock:        off");
+    }
+    println!("generation:  {}", state.generation);
+    if let Some(until) = state.first_lock_open(unix_now()) {
+        println!(
+            "first lock:  the owner's app can lock this node for {} more minutes",
+            until.saturating_sub(unix_now()) / 60
+        );
+    }
+    Ok(())
+}
+
+/// `palveni-node lock …`: changes `lock.json` directly. Whoever can run this
+/// controls the node anyway; it is the way back in when the lock keys are
+/// lost.
+fn lock(config: &NodeConfig, command: LockCommand) -> anyhow::Result<()> {
+    let path = config.lock_path();
+    if let LockCommand::Status = command {
+        return print_lock(config);
+    }
+    let stored = LockState::load(&path)?;
+    let (mut state, _) = LockState::reconcile(stored, &config.lock.keys, &[], None)?;
+    match command {
+        LockCommand::Status => {}
+        LockCommand::Set { keys } => {
+            let keys = palveni_connect_proto::lock::normalize_keys(keys);
+            check_key_count(&keys)?;
+            state.set_locally(keys);
+            println!(
+                "Locked: only devices certified by {} lock key(s) get in.",
+                state.keys.len()
+            );
+        }
+        LockCommand::Reset => {
+            state.reset(unix_now());
+            println!(
+                "Unlocked. Devices no longer need a certificate. Within the next {} minutes, \
+                 the owner's app can set a new lock; after that, lock it here with \
+                 `palveni-node lock set`.",
+                FIRST_LOCK_WINDOW_SECS / 60
+            );
+            if config.lock.is_on() {
+                println!(
+                    "node.toml still lists [lock] keys; they apply again only if you change them."
+                );
+            }
+        }
+    }
+    state.save(&path)?;
+    println!("A running node applies this within one sync (15 seconds).");
+    Ok(())
 }
 
 async fn enroll(
@@ -100,6 +211,11 @@ async fn enroll(
     }
     let control = ControlClient::new(&config.control_url)?;
     let name = config.display_name();
+    let method = if key.is_some() {
+        EnrollMethod::Key
+    } else {
+        EnrollMethod::Code
+    };
     let credentials = match key {
         Some(key) => enroll::with_key(&control, identity, &name, key).await?,
         None => {
@@ -126,12 +242,18 @@ async fn enroll(
     let saved = SavedNode {
         control_url: config.control_url.clone(),
         credentials,
+        enrolled_at: Some(unix_now()),
+        enrolled_with: Some(method),
     };
     saved.save(&path)?;
     Ok(saved)
 }
 
-async fn run(config: NodeConfig, identity: SecretIdentity) -> anyhow::Result<()> {
+async fn run(
+    config: NodeConfig,
+    identity: SecretIdentity,
+    lock_keys: Vec<EndpointKey>,
+) -> anyhow::Result<()> {
     let saved = match SavedNode::load(&config.credentials_path())? {
         Some(saved) => saved,
         None => {
@@ -160,15 +282,12 @@ async fn run(config: NodeConfig, identity: SecretIdentity) -> anyhow::Result<()>
             config.control_url
         );
     }
-    if config.lock.is_on() {
-        tracing::info!(
-            keys = config.lock.keys.len(),
-            "node lock on: only devices certified by the owner's lock keys get in"
-        );
-    }
     let options = NodeOptions {
         port: config.port,
         lock: config.lock.clone(),
+        initial_lock_keys: lock_keys,
+        lock_file: Some(config.lock_path()),
+        first_lock_until: saved.first_lock_until(),
         ..NodeOptions::default()
     };
     let node = Node::start(

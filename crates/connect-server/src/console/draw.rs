@@ -1,6 +1,6 @@
 //! Drawing the console.
 
-use palveni_connect_proto::api::{RegistrationMode, RelayTier};
+use palveni_connect_proto::api::RegistrationMode;
 use palveni_connect_proto::time::unix_now;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
 
-use super::text::{Lang, ago, date, tr};
+use super::text::{Lang, ago, date, duration, tr};
 use super::theme::{
     ACCENT, BAD, DIM, GOOD, INFO, MUTED, ON_ACCENT, SELECTED, TEXT, WARN, banner, banner_width,
     gradient_spans, key, meter, pill,
@@ -180,7 +180,7 @@ impl App {
                 ("e", "enable/disable", "启停"),
                 ("x", "remove", "移除"),
             ],
-            Tab::Settings => &[("enter", "toggle", "切换")],
+            Tab::Settings => &[("enter", "toggle or choose", "切换或选择")],
             _ => &[],
         };
         for (cap, en, zh) in extra {
@@ -225,9 +225,9 @@ impl App {
         }
         self.draw_cards(frame, cards);
         let [left, right] =
-            Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
                 .areas(bottom);
-        self.draw_edge_summary(frame, left);
+        self.draw_relay_panel(frame, left);
         self.draw_activity(frame, right);
     }
 
@@ -248,8 +248,9 @@ impl App {
                 registration: RegistrationMode::Closed,
                 data_relay_enabled: false,
                 data_relay_open_to_all: false,
+                web_console_until: None,
             });
-        let columns = Layout::horizontal([Constraint::Ratio(1, 4); 4]).split(area);
+        let columns = Layout::horizontal([Constraint::Ratio(1, 5); 5]).split(area);
         let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let relay_value = if settings.data_relay_enabled {
             Span::styled("ON", Style::default().fg(GOOD).add_modifier(Modifier::BOLD))
@@ -262,14 +263,15 @@ impl App {
         let relay_caption = if !settings.data_relay_enabled {
             tr(lang, "off by default", "默认关闭").to_owned()
         } else if settings.data_relay_open_to_all {
-            tr(lang, "open to every account", "对所有账号开放").to_owned()
+            tr(lang, "open to all accounts", "对所有账号开放").to_owned()
         } else {
             match lang {
                 Lang::En => format!("{} accounts allowed", counts.data_relay_allowed),
                 Lang::Zh => format!("{} 个账号有额度", counts.data_relay_allowed),
             }
         };
-        let cards: [Card; 4] = [
+        let channels = s.channels.len();
+        let cards: [Card; 5] = [
             Card(
                 tr(lang, "ACCOUNTS", "账号"),
                 vec![
@@ -278,12 +280,8 @@ impl App {
                         Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                     ),
                     muted(match lang {
-                        Lang::En => {
-                            format!("  {} admin · {} disabled", counts.admins, counts.disabled)
-                        }
-                        Lang::Zh => {
-                            format!("  管理员 {} · 停用 {}", counts.admins, counts.disabled)
-                        }
+                        Lang::En => format!("  {} disabled", counts.disabled),
+                        Lang::Zh => format!("  停用 {}", counts.disabled),
                     }),
                 ],
                 (
@@ -291,10 +289,9 @@ impl App {
                     counts.users,
                     GOOD,
                 ),
-                match (lang, counts.clients) {
-                    (Lang::En, 1) => "1 app device".to_owned(),
-                    (Lang::En, n) => format!("{n} app devices"),
-                    (Lang::Zh, n) => format!("客户端设备 {n} 台"),
+                match lang {
+                    Lang::En => format!("{} admin · {channels} channels", counts.admins),
+                    Lang::Zh => format!("管理员 {} · 渠道 {channels}", counts.admins),
                 },
             ),
             Card(
@@ -315,6 +312,19 @@ impl App {
                 },
             ),
             Card(
+                tr(lang, "APP DEVICES", "客户端设备"),
+                vec![
+                    Span::styled(
+                        counts.clients_active.to_string(),
+                        Style::default().fg(INFO).add_modifier(Modifier::BOLD),
+                    ),
+                    muted(format!(" / {}", counts.clients)),
+                    muted(format!("  {}", tr(lang, "active", "活跃"))),
+                ],
+                (counts.clients_active, counts.clients, INFO),
+                tr(lang, "grant in last 15 min", "15 分钟内取过授权").to_owned(),
+            ),
+            Card(
                 tr(lang, "EDGE RELAYS", "边缘中转"),
                 vec![
                     Span::styled(
@@ -331,7 +341,7 @@ impl App {
                 tr(lang, "DATA RELAY", "数据中转"),
                 vec![
                     relay_value,
-                    muted(format!("  {}", tr(lang, "full bandwidth", "全速转发"))),
+                    muted(format!("  {}", tr(lang, "full speed", "全速转发"))),
                 ],
                 (
                     if settings.data_relay_enabled {
@@ -374,43 +384,6 @@ impl App {
         }
     }
 
-    fn draw_edge_summary(&self, frame: &mut Frame<'_>, area: Rect) {
-        let lang = self.lang;
-        let now = unix_now();
-        let mut lines = Vec::new();
-        for edge in &self.snapshot.edges {
-            let (label, color) = edge_state(edge, lang);
-            let mut spans = vec![Span::styled(
-                format!("{:<12}", edge.name),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )];
-            spans.push(muted(format!(
-                "{:<8}",
-                edge.region.clone().unwrap_or_default()
-            )));
-            spans.extend(pill(format!("{label:<8}"), color));
-            spans.push(muted(format!(" {:<16}", tiers(edge, lang))));
-            spans.push(muted(
-                edge.last_seen_at
-                    .map_or("—".to_owned(), |t| ago(lang, now, t)),
-            ));
-            lines.push(Line::from(spans));
-        }
-        if lines.is_empty() {
-            lines.push(Line::from(muted(tr(
-                lang,
-                "No edge relays yet. Press 5, then i, to invite one in another region.",
-                "还没有边缘中转。按 5 再按 i，在其他地区邀请一个。",
-            ))));
-        }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(panel(tr(lang, "Edge relays", "边缘中转"))),
-            area,
-        );
-    }
-
     fn draw_activity(&self, frame: &mut Frame<'_>, area: Rect) {
         let lang = self.lang;
         let now = unix_now();
@@ -421,22 +394,10 @@ impl App {
             .iter()
             .take(rows)
             .map(|entry| {
+                let who = actor(entry.actor_name.as_deref(), entry.actor_id.as_deref(), lang);
                 Line::from(vec![
-                    muted(format!("{:<10}", ago(lang, now, entry.at))),
-                    Span::styled(
-                        format!(
-                            "{:<15}",
-                            truncate(
-                                &actor(
-                                    entry.actor_name.as_deref(),
-                                    entry.actor_id.as_deref(),
-                                    lang
-                                ),
-                                14
-                            )
-                        ),
-                        Style::default().fg(TEXT),
-                    ),
+                    muted(pad(&ago(lang, now, entry.at), 10)),
+                    Span::styled(pad(&truncate(&who, 14), 15), Style::default().fg(TEXT)),
                     Span::styled(entry.action.clone(), Style::default().fg(ACCENT)),
                 ])
             })
@@ -574,56 +535,6 @@ impl App {
         frame.render_stateful_widget(table, area, &mut self.tables[Tab::Nodes.index()]);
     }
 
-    fn draw_edges(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let lang = self.lang;
-        let now = unix_now();
-        let rows = self
-            .snapshot
-            .edges
-            .iter()
-            .map(|edge| {
-                let (label, color) = edge_state(edge, lang);
-                Row::new(vec![
-                    Cell::from(Span::styled(
-                        edge.name.clone(),
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                    )),
-                    Cell::from(edge.region.clone().unwrap_or_default()),
-                    spans_cell(pill(label, color)),
-                    Cell::from(muted(tiers(edge, lang))),
-                    Cell::from(muted(
-                        edge.last_seen_at
-                            .map_or("—".to_owned(), |t| ago(lang, now, t)),
-                    )),
-                    Cell::from(muted(
-                        edge.relays
-                            .first()
-                            .map(|relay| relay.url.clone())
-                            .unwrap_or_default(),
-                    )),
-                ])
-            })
-            .collect();
-        let widths = [
-            Constraint::Length(14),
-            Constraint::Length(10),
-            Constraint::Length(12),
-            Constraint::Length(14),
-            Constraint::Length(12),
-            Constraint::Min(20),
-        ];
-        let header = match lang {
-            Lang::En => header_row(&["Edge", "Region", "Status", "Relays", "Heartbeat", "Address"]),
-            Lang::Zh => header_row(&["边缘", "地区", "状态", "中转", "最近心跳", "地址"]),
-        };
-        let title = match lang {
-            Lang::En => format!("Edge relays ({})", self.snapshot.edges.len()),
-            Lang::Zh => format!("边缘中转（{}）", self.snapshot.edges.len()),
-        };
-        let table = table(title, header, rows, &widths);
-        frame.render_stateful_widget(table, area, &mut self.tables[Tab::Edges.index()]);
-    }
-
     fn draw_settings(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let lang = self.lang;
         let Some(settings) = self.snapshot.settings.clone() else {
@@ -654,7 +565,7 @@ impl App {
                 state(settings.data_relay_enabled),
                 Cell::from(muted(tr(
                     lang,
-                    "Relays traffic at full speed when no direct path exists; uses this server's bandwidth.",
+                    "Full-speed relaying when no direct path exists; uses this server's bandwidth.",
                     "打不通直连时由服务器全速转发，消耗服务器带宽。",
                 ))),
             ]),
@@ -667,10 +578,11 @@ impl App {
                     "关闭时只给本身开了额度、或所在渠道开了数据中转的账号。",
                 ))),
             ]),
+            self.web_console_row(settings.web_console_until),
         ];
         let widths = [
             Constraint::Length(24),
-            Constraint::Length(8),
+            Constraint::Length(10),
             Constraint::Min(20),
         ];
         let header = match lang {
@@ -683,7 +595,104 @@ impl App {
             rows,
             &widths,
         );
-        frame.render_stateful_widget(table, area, &mut self.tables[Tab::Settings.index()]);
+        let [top, notes] =
+            Layout::vertical([Constraint::Length(8), Constraint::Min(3)]).areas(area);
+        frame.render_stateful_widget(table, top, &mut self.tables[Tab::Settings.index()]);
+        let bullet = || Span::styled("▸ ", Style::default().fg(ACCENT));
+        let web = if self.web_allowed {
+            tr(
+                lang,
+                "Web console: allowed by connect.toml. Open it here for 1 or 4 hours; it closes by itself. While closed, /admin and /v1/admin/* answer 404 as if switched off.",
+                "网页控制台：connect.toml 已允许。在这里开放 1 或 4 小时，到点自动关闭；关闭期间 /admin 和 /v1/admin/* 一律返回 404，如同没有开启。",
+            )
+        } else {
+            tr(
+                lang,
+                "Web console: off in connect.toml. Set admin = true and web = true under [api] and restart; then it can be opened here for a while.",
+                "网页控制台：connect.toml 里未启用。在 [api] 下设 admin = true、web = true 并重启后，才能在这里临时开放。",
+            )
+        };
+        let lines = vec![
+            Line::from(vec![
+                bullet(),
+                muted(tr(
+                    lang,
+                    "Changes reach a running server within 15 seconds, and edge relays with their next heartbeat.",
+                    "变更在 15 秒内对运行中的服务生效，边缘中转在下一次心跳时生效。",
+                )),
+            ]),
+            Line::from(vec![bullet(), muted(web)]),
+            Line::from(vec![
+                bullet(),
+                muted(tr(
+                    lang,
+                    "Reach the web console only through an SSH tunnel: ssh -L 7270:127.0.0.1:7270 <server>, then http://127.0.0.1:7270/admin",
+                    "只通过 SSH 隧道访问网页控制台：ssh -L 7270:127.0.0.1:7270 <服务器>，再打开 http://127.0.0.1:7270/admin",
+                )),
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(panel(tr(lang, "Notes", "说明"))),
+            notes,
+        );
+    }
+
+    /// The Settings row of the web console: off in the configuration,
+    /// closed, or open until a time.
+    fn web_console_row(&self, until: Option<u64>) -> Row<'static> {
+        let lang = self.lang;
+        let now = unix_now();
+        let label = Cell::from(tr(lang, "Web console", "网页控制台"));
+        if !self.web_allowed {
+            return Row::new(vec![
+                label,
+                Cell::from(Span::styled(
+                    format!("○ {}", tr(lang, "off", "关")),
+                    Style::default().fg(DIM),
+                )),
+                Cell::from(muted(tr(
+                    lang,
+                    "Off in connect.toml: set admin = true and web = true under [api] first.",
+                    "connect.toml 里未启用：先在 [api] 下设 admin = true、web = true。",
+                ))),
+            ]);
+        }
+        match until.filter(|until| *until > now) {
+            Some(until) => {
+                let date = date(until);
+                let time = date.get(11..).unwrap_or(&date);
+                let left = duration(lang, until - now);
+                Row::new(vec![
+                    label,
+                    spans_cell(pill(tr(lang, "open", "开放"), WARN)),
+                    Cell::from(Span::styled(
+                        match lang {
+                            Lang::En => format!(
+                                "Until {time} UTC ({left} left), then closes by itself. Enter: change."
+                            ),
+                            Lang::Zh => format!(
+                                "开放到 {time}（UTC，还剩 {left}），到点自动关闭。回车可调整。"
+                            ),
+                        },
+                        Style::default().fg(WARN),
+                    )),
+                ])
+            }
+            None => Row::new(vec![
+                label,
+                Cell::from(Span::styled(
+                    format!("○ {}", tr(lang, "closed", "关闭")),
+                    Style::default().fg(DIM),
+                )),
+                Cell::from(muted(tr(
+                    lang,
+                    "Enter: open it for 1 or 4 hours. Closed, /admin answers 404.",
+                    "回车：开放 1 或 4 小时。关闭时 /admin 一律返回 404。",
+                ))),
+            ]),
+        }
     }
 
     fn draw_audit(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -727,6 +736,13 @@ impl App {
     }
 }
 
+/// `text` padded with spaces to `width` terminal cells (wide characters,
+/// such as Chinese, take two).
+fn pad(text: &str, width: usize) -> String {
+    let used = Span::raw(text).width();
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
 /// At most `max` characters, with an ellipsis when cut.
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -746,7 +762,10 @@ fn actor(name: Option<&str>, id: Option<&str>, lang: Lang) -> String {
     }
 }
 
-fn edge_state(edge: &palveni_connect_proto::api::EdgeView, lang: Lang) -> (&'static str, Color) {
+pub(super) fn edge_state(
+    edge: &palveni_connect_proto::api::EdgeView,
+    lang: Lang,
+) -> (&'static str, Color) {
     if !edge.enabled {
         (tr(lang, "disabled", "已停用"), BAD)
     } else if edge.relays.is_empty() {
@@ -758,20 +777,55 @@ fn edge_state(edge: &palveni_connect_proto::api::EdgeView, lang: Lang) -> (&'sta
     }
 }
 
-fn tiers(edge: &palveni_connect_proto::api::EdgeView, lang: Lang) -> String {
-    let names: Vec<&str> = edge
-        .relays
-        .iter()
-        .map(|relay| match relay.tier {
-            RelayTier::Signal => tr(lang, "signal", "信令"),
-            RelayTier::Data => tr(lang, "data", "数据"),
-        })
-        .collect();
-    if names.is_empty() {
-        "—".to_owned()
-    } else {
-        names.join(" + ")
+/// The dialog that opens the web console for a while, or closes it.
+fn web_console_dialog(lang: Lang, choice: usize) -> (String, Vec<Line<'static>>, Color) {
+    let options = [
+        ("1", tr(lang, "Open for 1 hour", "开放 1 小时")),
+        ("4", tr(lang, "Open for 4 hours", "开放 4 小时")),
+        ("c", tr(lang, "Close now", "立即关闭")),
+    ];
+    let mut lines = vec![
+        Line::from(muted(tr(
+            lang,
+            "While open, /admin and the administration API answer; afterwards they answer 404 again.",
+            "开放期间 /admin 和管理接口可用；到点后重新一律返回 404。",
+        ))),
+        Line::from(muted(tr(
+            lang,
+            "Reach it through an SSH tunnel to a server listening on 127.0.0.1 only.",
+            "请通过 SSH 隧道访问只监听 127.0.0.1 的服务。",
+        ))),
+        Line::raw(""),
+    ];
+    for (index, (cap, label)) in options.into_iter().enumerate() {
+        let active = index == choice;
+        let style = if active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let mut spans = vec![Span::styled(
+            if active { "▸ " } else { "  " },
+            Style::default().fg(ACCENT),
+        )];
+        spans.push(key(cap));
+        spans.push(Span::styled(format!(" {label}"), style));
+        lines.push(Line::from(spans));
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        key("↑ ↓"),
+        muted(format!(" {}    ", tr(lang, "choose", "选择"))),
+        key("enter"),
+        muted(format!(" {}    ", tr(lang, "apply", "确定"))),
+        key("esc"),
+        muted(format!(" {}", tr(lang, "cancel", "取消"))),
+    ]));
+    (
+        tr(lang, "Web console", "网页控制台").to_owned(),
+        lines,
+        WARN,
+    )
 }
 
 fn draw_modal(frame: &mut Frame<'_>, modal: &Modal, lang: Lang) {
@@ -843,6 +897,7 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &Modal, lang: Lang) {
             )
         }
         Modal::Form(form) => super::channels::form_dialog(form, lang),
+        Modal::WebConsole { choice } => web_console_dialog(lang, *choice),
         Modal::InviteCode {
             channel,
             code,

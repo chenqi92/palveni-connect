@@ -618,6 +618,13 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     func approveNode(code: String) async throws  -> ConnectDevice
     
     /**
+     * Changes a locked node's keys to `public_keys` (rotate, add or remove
+     * keys), signed with `lock_secret`, one of the node's current lock keys.
+     * Unlocking takes local access to the node (`palveni-node lock reset`).
+     */
+    func changeNodeLock(nodeId: String, lockSecret: Data, publicKeys: [String]) async throws  -> ConnectNodeLock
+    
+    /**
      * Closes every tunnel (for example when the app goes to the background
      * for good); service endpoints reopen them on their next connection.
      */
@@ -644,6 +651,16 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      */
     func linkIdentity(provider: String, ticket: String) async throws 
     
+    /**
+     * Locks a node that has no lock yet, through the tunnel: only the
+     * node's owner can, within 30 minutes of the node enrolling with the
+     * code it showed. Certify this device with one of the keys and pass the
+     * certificate to `set_certificates` first: once locked, the node closes
+     * tunnels of devices it no longer admits. A node set up with
+     * `PALVENI_NODE_LOCK_KEYS` is locked from its first start instead.
+     */
+    func lockNode(nodeId: String, publicKeys: [String]) async throws  -> ConnectNodeLock
+    
     func login(username: String, password: String) async throws  -> ConnectSession
     
     /**
@@ -658,6 +675,11 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      * so paths are re-checked at once.
      */
     func networkChanged() async 
+    
+    /**
+     * A node's lock, read through a tunnel to the node.
+     */
+    func nodeLock(nodeId: String) async throws  -> ConnectNodeLock
     
     /**
      * Nodes this account owns or that were shared with it.
@@ -691,6 +713,8 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     
     /**
      * Owner-signed device certificates, for nodes with the node lock on.
+     * They are presented with every tunnel opened from now on (open ones
+     * keep what they presented; `close_tunnels` starts over).
      */
     func setCertificates(certificates: [String]) 
     
@@ -812,6 +836,27 @@ open func approveNode(code: String)async throws  -> ConnectDevice  {
 }
     
     /**
+     * Changes a locked node's keys to `public_keys` (rotate, add or remove
+     * keys), signed with `lock_secret`, one of the node's current lock keys.
+     * Unlocking takes local access to the node (`palveni-node lock reset`).
+     */
+open func changeNodeLock(nodeId: String, lockSecret: Data, publicKeys: [String])async throws  -> ConnectNodeLock  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_change_node_lock(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(nodeId),FfiConverterData.lower(lockSecret),FfiConverterSequenceString.lower(publicKeys)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConnectNodeLock_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
      * Closes every tunnel (for example when the app goes to the background
      * for good); service endpoints reopen them on their next connection.
      */
@@ -916,6 +961,30 @@ open func linkIdentity(provider: String, ticket: String)async throws   {
         )
 }
     
+    /**
+     * Locks a node that has no lock yet, through the tunnel: only the
+     * node's owner can, within 30 minutes of the node enrolling with the
+     * code it showed. Certify this device with one of the keys and pass the
+     * certificate to `set_certificates` first: once locked, the node closes
+     * tunnels of devices it no longer admits. A node set up with
+     * `PALVENI_NODE_LOCK_KEYS` is locked from its first start instead.
+     */
+open func lockNode(nodeId: String, publicKeys: [String])async throws  -> ConnectNodeLock  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_lock_node(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(nodeId),FfiConverterSequenceString.lower(publicKeys)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConnectNodeLock_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
 open func login(username: String, password: String)async throws  -> ConnectSession  {
     return
         try  await uniffiRustCallAsync(
@@ -985,6 +1054,25 @@ open func networkChanged()async   {
             liftFunc: { $0 },
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * A node's lock, read through a tunnel to the node.
+     */
+open func nodeLock(nodeId: String)async throws  -> ConnectNodeLock  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_node_lock(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConnectNodeLock_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
         )
 }
     
@@ -1111,6 +1199,8 @@ open func sessionToken() -> String?  {
     
     /**
      * Owner-signed device certificates, for nodes with the node lock on.
+     * They are presented with every tunnel opened from now on (open ones
+     * keep what they presented; `close_tunnels` starts over).
      */
 open func setCertificates(certificates: [String])  {try! rustCall() {
         uniffiCallStatus in
@@ -1648,6 +1738,137 @@ public func FfiConverterTypeConnectEnrollKey_lift(_ buf: RustBuffer) throws -> C
 }
 
 
+/**
+ * An owner's lock key. `secret` stays on the owner's devices (for example
+ * in a keychain item that syncs between them) and never goes to the
+ * control server.
+ */
+public struct ConnectLockKey: Equatable, Hashable {
+    public var secret: Data
+    /**
+     * 64 hex characters: what a node trusts, and what goes into
+     * `PALVENI_NODE_LOCK_KEYS` in a setup command.
+     */
+    public var publicKey: String
+    /**
+     * `7aa9-5f00-ab30-7937`, for showing to people.
+     */
+    public var fingerprint: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(secret: Data, 
+        /**
+         * 64 hex characters: what a node trusts, and what goes into
+         * `PALVENI_NODE_LOCK_KEYS` in a setup command.
+         */publicKey: String, 
+        /**
+         * `7aa9-5f00-ab30-7937`, for showing to people.
+         */fingerprint: String) {
+        self.secret = secret
+        self.publicKey = publicKey
+        self.fingerprint = fingerprint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConnectLockKey: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConnectLockKey: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConnectLockKey {
+        return
+            try ConnectLockKey(
+                secret: FfiConverterData.read(from: &buf), 
+                publicKey: FfiConverterString.read(from: &buf), 
+                fingerprint: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConnectLockKey, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.secret, into: &buf)
+        FfiConverterString.write(value.publicKey, into: &buf)
+        FfiConverterString.write(value.fingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectLockKey_lift(_ buf: RustBuffer) throws -> ConnectLockKey {
+    return try FfiConverterTypeConnectLockKey.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConnectLockKey_lower(_ value: ConnectLockKey) -> RustBuffer {
+    return FfiConverterTypeConnectLockKey.lower(value)
+}
+
+
+public struct ConnectLockKeyInfo: Equatable, Hashable {
+    public var publicKey: String
+    public var fingerprint: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(publicKey: String, fingerprint: String) {
+        self.publicKey = publicKey
+        self.fingerprint = fingerprint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConnectLockKeyInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConnectLockKeyInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConnectLockKeyInfo {
+        return
+            try ConnectLockKeyInfo(
+                publicKey: FfiConverterString.read(from: &buf), 
+                fingerprint: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConnectLockKeyInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.publicKey, into: &buf)
+        FfiConverterString.write(value.fingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectLockKeyInfo_lift(_ buf: RustBuffer) throws -> ConnectLockKeyInfo {
+    return try FfiConverterTypeConnectLockKeyInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConnectLockKeyInfo_lower(_ value: ConnectLockKeyInfo) -> RustBuffer {
+    return FfiConverterTypeConnectLockKeyInfo.lower(value)
+}
+
+
 public struct ConnectNode: Equatable, Hashable {
     public var id: String
     public var name: String
@@ -1729,6 +1950,85 @@ public func FfiConverterTypeConnectNode_lift(_ buf: RustBuffer) throws -> Connec
 #endif
 @Sendable public func FfiConverterTypeConnectNode_lower(_ value: ConnectNode) -> RustBuffer {
     return FfiConverterTypeConnectNode.lower(value)
+}
+
+
+/**
+ * A node's lock, as the node itself reports it.
+ */
+public struct ConnectNodeLock: Equatable, Hashable {
+    public var locked: Bool
+    public var keys: [ConnectLockKeyInfo]
+    /**
+     * Goes up with every change.
+     */
+    public var generation: UInt64
+    /**
+     * While unlocked and still taking its first lock from the owner's
+     * device (30 minutes after enrolling with a code): until when.
+     */
+    public var firstLockUntil: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(locked: Bool, keys: [ConnectLockKeyInfo], 
+        /**
+         * Goes up with every change.
+         */generation: UInt64, 
+        /**
+         * While unlocked and still taking its first lock from the owner's
+         * device (30 minutes after enrolling with a code): until when.
+         */firstLockUntil: UInt64?) {
+        self.locked = locked
+        self.keys = keys
+        self.generation = generation
+        self.firstLockUntil = firstLockUntil
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConnectNodeLock: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConnectNodeLock: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConnectNodeLock {
+        return
+            try ConnectNodeLock(
+                locked: FfiConverterBool.read(from: &buf), 
+                keys: FfiConverterSequenceTypeConnectLockKeyInfo.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                firstLockUntil: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConnectNodeLock, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.locked, into: &buf)
+        FfiConverterSequenceTypeConnectLockKeyInfo.write(value.keys, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterOptionUInt64.write(value.firstLockUntil, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectNodeLock_lift(_ buf: RustBuffer) throws -> ConnectNodeLock {
+    return try FfiConverterTypeConnectNodeLock.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConnectNodeLock_lower(_ value: ConnectNodeLock) -> RustBuffer {
+    return FfiConverterTypeConnectNodeLock.lower(value)
 }
 
 
@@ -2584,6 +2884,31 @@ fileprivate struct FfiConverterSequenceTypeConnectDevice: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeConnectLockKeyInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ConnectLockKeyInfo]
+
+    public static func write(_ value: [ConnectLockKeyInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConnectLockKeyInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConnectLockKeyInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConnectLockKeyInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConnectLockKeyInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeConnectNode: FfiConverterRustBuffer {
     typealias SwiftType = [ConnectNode]
 
@@ -2751,6 +3076,60 @@ public func generateDeviceSecret()throws  -> Data  {
     )
 })
 }
+/**
+ * A new lock key for the owner. Store `secret` in a keychain that syncs
+ * between the owner's devices; it must never be sent to the server.
+ */
+public func generateLockKey()throws  -> ConnectLockKey  {
+    return try  FfiConverterTypeConnectLockKey_lift(try rustCallWithError(FfiConverterTypeConnectError_lift) {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_func_generate_lock_key(uniffiCallStatus
+    )
+})
+}
+/**
+ * `7aa9-5f00-ab30-7937` for a public key (64 hex characters).
+ */
+public func lockKeyFingerprint(publicKey: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeConnectError_lift) {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_func_lock_key_fingerprint(
+        FfiConverterString.lower(publicKey),uniffiCallStatus
+    )
+})
+}
+/**
+ * The lock key belonging to a stored secret (32 bytes).
+ */
+public func lockKeyFromSecret(secret: Data)throws  -> ConnectLockKey  {
+    return try  FfiConverterTypeConnectLockKey_lift(try rustCallWithError(FfiConverterTypeConnectError_lift) {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_func_lock_key_from_secret(
+        FfiConverterData.lower(secret),uniffiCallStatus
+    )
+})
+}
+/**
+ * Certifies a device for the owner's locked nodes: one of the owner's own
+ * devices, or the device of someone a node is shared with (their
+ * `device_public_key`). `services` empty means every service; `nodes`
+ * (node endpoint ids) empty means every node trusting the lock key;
+ * `expires_at` in Unix seconds, `None` for no expiry. The device presents
+ * the result with `set_certificates`.
+ */
+public func signDeviceCertificate(lockSecret: Data, devicePublicKey: String, label: String, services: [String], nodes: [String], expiresAt: UInt64?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeConnectError_lift) {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_func_sign_device_certificate(
+        FfiConverterData.lower(lockSecret),
+        FfiConverterString.lower(devicePublicKey),
+        FfiConverterString.lower(label),
+        FfiConverterSequenceString.lower(services),
+        FfiConverterSequenceString.lower(nodes),
+        FfiConverterOptionUInt64.lower(expiresAt),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -2773,7 +3152,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_func_generate_device_secret() != 64216) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_palveni_connect_ffi_checksum_func_generate_lock_key() != 54326) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_func_lock_key_fingerprint() != 45212) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_func_lock_key_from_secret() != 58110) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_func_sign_device_certificate() != 54676) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_approve_node() != 26719) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_change_node_lock() != 60604) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_close_tunnels() != 1711) {
@@ -2794,6 +3188,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_link_identity() != 56377) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_lock_node() != 30999) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_login() != 35475) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2804,6 +3201,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_network_changed() != 6152) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_node_lock() != 41410) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_nodes() != 26468) {
@@ -2827,7 +3227,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_session_token() != 59792) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_certificates() != 5506) {
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_certificates() != 24857) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_device_id() != 59394) {

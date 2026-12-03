@@ -16,11 +16,22 @@ use anyhow::Context as _;
 use palveni_connect_proto::api::{
     EnrollPoll, EnrollStart, EnrollStarted, EnrollStatus, EnrollWithKey, NodeCredentials,
 };
+use palveni_connect_proto::lock::FIRST_LOCK_WINDOW_SECS;
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{SecretIdentity, write_private_file};
 use serde::{Deserialize, Serialize};
 
 use crate::control::ControlClient;
+
+/// How a node joined its owner's account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollMethod {
+    /// The owner typed the code the node showed into a signed-in app.
+    Code,
+    /// A one-time key created in an app (headless installs).
+    Key,
+}
 
 /// What the node keeps on disk after enrolling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +39,11 @@ use crate::control::ControlClient;
 pub struct SavedNode {
     pub control_url: String,
     pub credentials: NodeCredentials,
+    /// When and how it enrolled; files from older versions lack both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_with: Option<EnrollMethod>,
 }
 
 impl SavedNode {
@@ -44,6 +60,17 @@ impl SavedNode {
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         write_private_file(path, &serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("cannot write {}", path.display()))
+    }
+
+    /// Until when the owner's app may set this node's first lock over a
+    /// tunnel: [`FIRST_LOCK_WINDOW_SECS`] after enrolling with a code. Nodes
+    /// enrolled with a key take their lock keys from the enrollment
+    /// configuration instead.
+    pub fn first_lock_until(&self) -> Option<u64> {
+        match (self.enrolled_with, self.enrolled_at) {
+            (Some(EnrollMethod::Code), Some(at)) => Some(at + FIRST_LOCK_WINDOW_SECS),
+            _ => None,
+        }
     }
 }
 

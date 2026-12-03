@@ -24,7 +24,9 @@
 //!
 //! Optional node lock (see `palveni_connect_proto::cert`): with lock keys
 //! listed, the node also requires a device certificate signed by one of them,
-//! so even a compromised control server cannot open tunnels here.
+//! so even a compromised control server cannot open tunnels here. Usually
+//! the owner's app sets the lock (see `crate::lock`); keys listed here are
+//! local access and replace the lock whenever this list changes.
 //!
 //! ```toml
 //! [lock]
@@ -45,7 +47,8 @@ pub const MAX_SERVICES: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     pub control_url: String,
-    /// Holds `node.key` (the node's identity) and `node.json` (its credentials).
+    /// Holds `node.key` (the node's identity), `node.json` (its credentials)
+    /// and `lock.json` (its node lock).
     pub data_dir: PathBuf,
     pub name: Option<String>,
     /// UDP port for direct connections; 0 lets the system pick one.
@@ -185,6 +188,11 @@ impl NodeConfig {
 
     pub fn credentials_path(&self) -> PathBuf {
         self.data_dir.join("node.json")
+    }
+
+    /// The node lock's state (`crate::lock`).
+    pub fn lock_path(&self) -> PathBuf {
+        self.data_dir.join("lock.json")
     }
 
     pub fn display_name(&self) -> String {

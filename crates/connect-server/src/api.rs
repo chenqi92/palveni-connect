@@ -72,7 +72,10 @@ pub struct AppState {
     pub access_changed: Arc<Notify>,
     /// Whether `/v1/admin/*` is served at all (see `ApiConfig::admin`).
     pub admin_api: bool,
-    /// Whether the web console is served at `/admin` (see `ApiConfig::web`).
+    /// Whether the configuration allows the web console at `/admin` (see
+    /// `ApiConfig::web`). It is served only while the operator has opened
+    /// it (see [`crate::ops::web_console`]), and so is the administration
+    /// API then.
     pub web_console: bool,
 }
 
@@ -114,6 +117,35 @@ impl AppState {
             identity_providers: Arc::new(identity_providers),
             access_changed,
         }
+    }
+}
+
+impl AppState {
+    /// Whether `/v1/admin/*` exists right now: the configuration turns it
+    /// on, and where it also allows the web console, both follow the time
+    /// window the operator opened on the server.
+    pub async fn admin_reachable(&self) -> Result<bool, Error> {
+        if !self.admin_api {
+            return Ok(false);
+        }
+        self.web_console_reachable_or(true).await
+    }
+
+    /// Whether the web console is served right now.
+    pub async fn web_console_reachable(&self) -> Result<bool, Error> {
+        if !self.admin_api {
+            return Ok(false);
+        }
+        self.web_console_reachable_or(false).await
+    }
+
+    async fn web_console_reachable_or(&self, without_web: bool) -> Result<bool, Error> {
+        if !self.web_console {
+            return Ok(without_web);
+        }
+        self.store
+            .call(|c| settings::web_console_open(c, unix_now()))
+            .await
     }
 }
 
@@ -321,8 +353,9 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        // Switched off, the administration endpoints do not exist.
-        if !state.admin_api {
+        // Switched off (or, with the web console, not opened right now),
+        // the administration endpoints do not exist.
+        if !state.admin_reachable().await? {
             return Err(Error::NotFound.into());
         }
         let SessionUser(user) = SessionUser::from_request_parts(parts, state).await?;

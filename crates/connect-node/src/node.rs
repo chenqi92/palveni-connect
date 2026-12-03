@@ -7,8 +7,13 @@
 //! authenticated; then each further stream names a service the grant covers.
 //! When the grant does not allow relayed data (the owner has no data-relay
 //! allowance), streams are served only over a direct path.
+//!
+//! With the node lock on, a tunnel also needs a device certificate from one
+//! of the lock keys. Lock requests travel on streams of their own (see
+//! `crate::lock` for where the keys may come from).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,6 +25,7 @@ use palveni_connect_proto::api::{
 };
 use palveni_connect_proto::cert::{MAX_CERTIFICATES, verify_certificate};
 use palveni_connect_proto::grant::{CLOCK_SKEW_SECS, GrantError, MAX_GRANT_LIFETIME_SECS};
+use palveni_connect_proto::lock::{check_key_count, normalize_keys, verify_lock_change};
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, RefusalCode, close};
 use palveni_connect_proto::{EndpointKey, GrantClaims, SecretIdentity, ServiceScope, verify_grant};
@@ -32,13 +38,25 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{LockConfig, ServiceConfig};
 use crate::control::{ControlClient, ControlError};
+use crate::lock::{LockState, Reconciled};
 
 /// Timings, limits and the lock; the defaults suit production, tests
 /// shorten the timings.
 #[derive(Debug, Clone)]
 pub struct NodeOptions {
-    /// Node lock; off by default.
+    /// `[lock]` of node.toml: lock keys (local access, see `crate::lock`)
+    /// and devices refused whatever they present. Off by default.
     pub lock: LockConfig,
+    /// Lock keys of the enrollment configuration (`PALVENI_NODE_LOCK_KEYS`),
+    /// taken only when no lock state is stored yet.
+    pub initial_lock_keys: Vec<EndpointKey>,
+    /// Where the lock state is kept (`lock.json` in the data directory);
+    /// `None` keeps it in memory only.
+    pub lock_file: Option<PathBuf>,
+    /// For a node without stored lock state: until when (Unix seconds) its
+    /// owner's app may set the first lock over a tunnel. Set for a node that
+    /// enrolled with the code it showed, 30 minutes after enrolling.
+    pub first_lock_until: Option<u64>,
     pub sync_every: Duration,
     pub suspended_retry: Duration,
     /// How long a stream waits for a direct path when relayed data is not allowed.
@@ -66,6 +84,9 @@ impl Default for NodeOptions {
     fn default() -> Self {
         Self {
             lock: LockConfig::default(),
+            initial_lock_keys: Vec::new(),
+            lock_file: None,
+            first_lock_until: None,
             sync_every: Duration::from_secs(15),
             suspended_retry: Duration::from_secs(60),
             direct_grace: Duration::from_secs(5),
@@ -91,6 +112,10 @@ pub struct NodeStatus {
     pub relays: Vec<String>,
     pub home_relay: Option<String>,
     pub tunnels: usize,
+    /// The node lock is on.
+    pub locked: bool,
+    /// The lock's generation (goes up with every change).
+    pub lock_generation: u64,
 }
 
 type Refusal = (RefusalCode, String);
@@ -106,8 +131,11 @@ struct Tunnel {
     client: EndpointKey,
     connection: Connection,
     claims: Mutex<GrantClaims>,
-    /// `Some` on a locked node: the certificate the client presented.
-    certified: Option<Certified>,
+    /// The certificates the client presented, checked again when the lock
+    /// changes.
+    certificates: Vec<String>,
+    /// `Some` on a locked node: what the client's certificate allows.
+    certified: Mutex<Option<Certified>>,
     opened: Instant,
     /// Cancelled to cut the data streams (not the tunnel) when a tunnel
     /// without relay allowance has lost its direct path.
@@ -117,6 +145,13 @@ struct Tunnel {
 impl Tunnel {
     fn claims(&self) -> GrantClaims {
         self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn certified(&self) -> Option<Certified> {
+        self.certified
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -155,6 +190,10 @@ struct Shared {
     tunnels: Mutex<HashMap<usize, Arc<Tunnel>>>,
     sync_requested: Notify,
     status: watch::Sender<NodeStatus>,
+    lock: Mutex<LockState>,
+    lock_file: Option<PathBuf>,
+    /// Tells tunnels the lock changed (its generation).
+    lock_changed: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -213,17 +252,17 @@ impl Shared {
         client: &EndpointKey,
         tokens: &[String],
     ) -> Result<Option<Certified>, Refusal> {
-        let lock = &self.options.lock;
-        if !lock.is_on() {
+        let keys = self.lock_state().keys;
+        if keys.is_empty() {
             return Ok(None);
         }
         let refused = |message: String| (RefusalCode::NotCertified, message);
-        if lock.revoked_devices.contains(client) {
+        if self.options.lock.revoked_devices.contains(client) {
             return Err(refused("this device was revoked on this node".into()));
         }
         let mut last = "this node is locked; present a certificate from its owner".to_owned();
         for token in tokens.iter().take(MAX_CERTIFICATES) {
-            let checked = verify_certificate(token, &lock.keys)
+            let checked = verify_certificate(token, &keys)
                 // The local clock, not the control server's: the lock must
                 // hold even when the control server lies about the time.
                 .and_then(|cert| cert.check(client, &self.key, unix_now()).map(|()| cert));
@@ -280,6 +319,182 @@ impl Shared {
                 "this node offers no such service".to_owned(),
             )
         })
+    }
+
+    /// Whether the tunnel's grant still holds (time and revocations).
+    fn check_grant(&self, claims: &GrantClaims) -> Result<(), Refusal> {
+        claims
+            .check_time(self.now())
+            .map_err(|error| (RefusalCode::Expired, error.to_string()))?;
+        if self.is_revoked(claims) {
+            return Err((RefusalCode::Revoked, "access was withdrawn".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn lock_state(&self) -> LockState {
+        self.lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn lock_frame(state: &LockState) -> NodeFrame {
+        NodeFrame::LockState {
+            keys: state.keys.clone(),
+            generation: state.generation,
+            first_lock_until: state.first_lock_open(unix_now()),
+        }
+    }
+
+    /// Stores a new lock state (file first, then memory). The caller holds
+    /// the state's lock.
+    fn store_lock(&self, current: &mut LockState, next: LockState) -> Result<(), Refusal> {
+        if let Some(path) = &self.lock_file
+            && let Err(error) = next.save(path)
+        {
+            error!(%error, "cannot save the node lock");
+            return Err((
+                RefusalCode::Protocol,
+                "the node could not save its lock".to_owned(),
+            ));
+        }
+        *current = next;
+        Ok(())
+    }
+
+    /// The first lock, over a tunnel: only on an unlocked node, only from the
+    /// owner's device, only within the window after enrolling with a code.
+    fn first_lock(
+        &self,
+        claims: &GrantClaims,
+        keys: Vec<EndpointKey>,
+    ) -> Result<NodeFrame, Refusal> {
+        let mut current = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.is_locked() {
+            return Err((
+                RefusalCode::AlreadyLocked,
+                "this node is locked already; change the lock with a request signed by one of \
+                 its lock keys"
+                    .to_owned(),
+            ));
+        }
+        let owner = claims.is_owner
+            && claims.user == claims.owner
+            && claims.owner == self.credentials.owner_id;
+        if !owner {
+            return Err((
+                RefusalCode::NotOwner,
+                "only the node's owner can lock it".to_owned(),
+            ));
+        }
+        if current.first_lock_open(unix_now()).is_none() {
+            return Err((
+                RefusalCode::FirstLockClosed,
+                "this node no longer takes its first lock over a tunnel; lock it on the node \
+                 itself (palveni-node lock set, or [lock] keys in node.toml)"
+                    .to_owned(),
+            ));
+        }
+        let keys = normalize_keys(keys);
+        check_key_count(&keys).map_err(|error| (RefusalCode::Protocol, error.to_string()))?;
+        let mut next = current.clone();
+        next.first_lock(keys);
+        self.store_lock(&mut current, next)?;
+        info!(
+            keys = current.keys.len(),
+            generation = current.generation,
+            "node lock set by the owner's device"
+        );
+        Ok(Self::lock_frame(&current))
+    }
+
+    /// A change signed by a current lock key.
+    fn change_lock(&self, token: &str) -> Result<NodeFrame, Refusal> {
+        let mut current = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let refused = |message: String| (RefusalCode::BadLockChange, message);
+        if !current.is_locked() {
+            return Err(refused(
+                "this node is not locked; there is no lock key to sign a change".to_owned(),
+            ));
+        }
+        let change =
+            verify_lock_change(token, &current.keys).map_err(|error| refused(error.to_string()))?;
+        // The node's own clock: the lock must not depend on anyone else's.
+        change
+            .check(&self.key, current.generation, unix_now())
+            .map_err(|error| refused(error.to_string()))?;
+        let mut next = current.clone();
+        next.apply(&change);
+        self.store_lock(&mut current, next)?;
+        info!(
+            keys = current.keys.len(),
+            generation = current.generation,
+            "node lock changed by a request signed with a lock key"
+        );
+        Ok(Self::lock_frame(&current))
+    }
+
+    /// Picks up a lock state changed on disk by `palveni-node lock`.
+    fn reload_lock(&self) {
+        let Some(path) = &self.lock_file else {
+            return;
+        };
+        let changed = {
+            let mut current = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            match LockState::load(path) {
+                Ok(Some(stored)) if stored != *current => {
+                    info!(
+                        keys = stored.keys.len(),
+                        generation = stored.generation,
+                        "node lock changed on this machine"
+                    );
+                    *current = stored;
+                    true
+                }
+                Ok(_) => false,
+                Err(error) => {
+                    warn!(%error, "cannot read the node lock; keeping the current one");
+                    false
+                }
+            }
+        };
+        if changed {
+            self.lock_changed();
+        }
+    }
+
+    /// Checks a tunnel's certificates against the current lock, closing it
+    /// when they no longer admit it.
+    fn recheck(&self, tunnel: &Tunnel) {
+        match self.certify(&tunnel.client, &tunnel.certificates) {
+            Ok(certified) => {
+                *tunnel
+                    .certified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = certified;
+            }
+            Err((_, message)) => {
+                info!(client = %tunnel.client, "the node lock changed, closing the tunnel");
+                tunnel.close(
+                    close::LOCK_CHANGED,
+                    &format!("the node lock changed: {message}"),
+                );
+            }
+        }
+    }
+
+    /// After the lock changed: every tunnel must still be admitted by it.
+    fn lock_changed(&self) {
+        let state = self.lock_state();
+        for tunnel in self.tunnel_list() {
+            self.recheck(&tunnel);
+        }
+        self.lock_changed.send_replace(state.generation);
+        self.update_status(|status| {
+            status.locked = state.is_locked();
+            status.lock_generation = state.generation;
+        });
     }
 
     fn apply_revocations(&self, revocations: &[Revocation]) {
@@ -406,7 +621,49 @@ impl Node {
             anyhow::bail!("the node credentials are incomplete; enroll again");
         }
         let control = ControlClient::new(control_url)?;
-        let (status_tx, status) = watch::channel(NodeStatus::default());
+        let stored = match &options.lock_file {
+            Some(path) => LockState::load(path)?,
+            None => None,
+        };
+        let (lock, reconciled) = LockState::reconcile(
+            stored,
+            &options.lock.keys,
+            &options.initial_lock_keys,
+            options.first_lock_until,
+        )?;
+        if reconciled != Reconciled::Unchanged
+            && let Some(path) = &options.lock_file
+        {
+            lock.save(path)?;
+        }
+        match (reconciled, lock.is_locked()) {
+            (Reconciled::ConfigChanged, _) => info!(
+                keys = lock.keys.len(),
+                "node.toml lists other lock keys than before; they replace the node lock"
+            ),
+            (_, true) => info!(
+                keys = lock.keys.len(),
+                "node lock on: only devices certified by the owner's lock keys get in"
+            ),
+            (_, false) => {
+                if let Some(until) = lock.first_lock_open(unix_now()) {
+                    info!(
+                        minutes = until.saturating_sub(unix_now()) / 60,
+                        "node lock off; the owner's app can lock this node in the next minutes"
+                    );
+                }
+            }
+        }
+        if !options.initial_lock_keys.is_empty() && reconciled == Reconciled::Unchanged {
+            info!("PALVENI_NODE_LOCK_KEYS is read at the first start only; the stored lock stands");
+        }
+        let (status_tx, status) = watch::channel(NodeStatus {
+            locked: lock.is_locked(),
+            lock_generation: lock.generation,
+            ..NodeStatus::default()
+        });
+        let (lock_changed, _) = watch::channel(lock.generation);
+        let lock_file = options.lock_file.clone();
         let shared = Arc::new(Shared {
             key: identity.public(),
             service_infos: services.iter().map(ServiceConfig::info).collect(),
@@ -423,6 +680,9 @@ impl Node {
             tunnels: Mutex::new(HashMap::new()),
             sync_requested: Notify::new(),
             status: status_tx,
+            lock: Mutex::new(lock),
+            lock_file,
+            lock_changed,
         });
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(shared.clone(), control, identity, cancel.clone()));
@@ -462,11 +722,18 @@ impl Node {
     }
 }
 
+/// What the node tells the control server about where it is: only its home
+/// relay. Its own addresses (public and on the home network) stay out of
+/// the control server: apps learn them, end to end encrypted, from the node
+/// itself once connected through the relay, and move to a direct path.
+/// How long a starting node waits for its home relay before it syncs
+/// anyway (without one, apps cannot reach it until it has a relay).
+const HOME_RELAY_WAIT: Duration = Duration::from_secs(10);
+
 fn dial_info(endpoint: &Endpoint) -> DialInfo {
-    let addr = endpoint.addr();
     DialInfo {
-        relay_url: addr.relay_urls().next().map(ToString::to_string),
-        direct_addrs: addr.ip_addrs().take(32).map(ToString::to_string).collect(),
+        relay_url: endpoint.addr().relay_urls().next().map(ToString::to_string),
+        direct_addrs: Vec::new(),
     }
 }
 
@@ -591,15 +858,27 @@ async fn serve(
     ));
     let _stop_acceptor = accepting.clone().drop_guard();
     let mut addr_watch = endpoint.watch_addr();
-    let mut next_sync = Instant::now();
+    // Until the home relay is known the node has nothing an app could dial,
+    // so the first sync waits for it (briefly): a node reported online
+    // without a relay would only fail the apps that try it right away.
+    let mut next_sync = if relays.is_empty() || dial_info(endpoint).relay_url.is_some() {
+        Instant::now()
+    } else {
+        Instant::now() + HOME_RELAY_WAIT
+    };
+    // The home relay the control server last accepted; `None` before the
+    // first sync.
+    let mut published: Option<Option<String>> = None;
     let outcome = loop {
         tokio::select! {
             () = cancel.cancelled() => break Outcome::Shutdown,
             () = sleep_until(next_sync) => {
+                shared.reload_lock();
                 let addr = dial_info(endpoint);
                 let home_relay = addr.relay_url.clone();
                 match shared.sync(control, addr).await {
                     Ok(reply) => {
+                        published = Some(home_relay.clone());
                         if reply.relays.is_empty() != relays.is_empty() {
                             break Outcome::Rebind(reply.relays);
                         }
@@ -632,8 +911,16 @@ async fn serve(
                 if changed.is_err() {
                     break Outcome::Shutdown;
                 }
-                // Publish new addresses soon, but not on every flap.
-                next_sync = next_sync.min(Instant::now() + Duration::from_secs(1));
+                // Only the home relay is published: sync soon when it first
+                // appears or changes, not on every flap of local addresses.
+                let current = dial_info(endpoint).relay_url;
+                let changed = match &published {
+                    None => current.is_some(),
+                    Some(last) => *last != current,
+                };
+                if changed {
+                    next_sync = next_sync.min(Instant::now() + Duration::from_secs(1));
+                }
             }
             () = shared.sync_requested.notified() => next_sync = Instant::now(),
         }
@@ -835,12 +1122,15 @@ async fn handle_connection(
         client,
         connection: connection.clone(),
         claims: Mutex::new(claims),
-        certified,
+        certificates: certificates.into_iter().take(MAX_CERTIFICATES).collect(),
+        certified: Mutex::new(certified),
         data: Mutex::new(CancellationToken::new()),
         opened: Instant::now(),
     });
     let id = connection.stable_id();
     shared.register(tunnel.clone());
+    // The lock may have changed since the hello was checked.
+    shared.recheck(&tunnel);
     // One device needs few tunnels (reconnects briefly overlap): beyond the
     // limit the oldest are closed, so one grant cannot fill the node.
     let mut mine: Vec<Arc<Tunnel>> = shared
@@ -909,13 +1199,30 @@ async fn run_tunnel(
         }
     };
     // A device certificate that ends also ends the tunnel (local clock).
+    // Which certificate counts may change with the lock.
     let certificate_expiry = async {
-        match tunnel.certified.as_ref().and_then(|cert| cert.expires_at) {
-            Some(at) => {
-                sleep(Duration::from_secs(at.saturating_sub(unix_now()).max(1))).await;
-                tunnel.close(close::INVALID_GRANT, "the device certificate expired");
+        let mut lock_changed = shared.lock_changed.subscribe();
+        loop {
+            let ends = tunnel.certified().and_then(|cert| cert.expires_at);
+            let wait = async {
+                match ends {
+                    Some(at) => {
+                        sleep(Duration::from_secs(at.saturating_sub(unix_now()).max(1))).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = wait => {
+                    tunnel.close(close::INVALID_GRANT, "the device certificate expired");
+                    break;
+                }
+                changed = lock_changed.changed() => {
+                    if changed.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
             }
-            None => std::future::pending::<()>().await,
         }
     };
     let control = async {
@@ -984,6 +1291,42 @@ async fn run_tunnel(
     }
 }
 
+/// Answers one lock request on its own stream. The tunnel was admitted (a
+/// valid grant, and a certificate if the node is locked); a change of the
+/// lock then re-checks every tunnel, this one included, after the answer
+/// went out.
+async fn handle_lock_request(
+    shared: &Arc<Shared>,
+    tunnel: &Arc<Tunnel>,
+    mut send: SendStream,
+    request: ClientFrame,
+) {
+    let claims = tunnel.claims();
+    let answer = shared.check_grant(&claims).and_then(|()| match request {
+        ClientFrame::SetLock { keys } => {
+            shared.first_lock(&claims, keys).map(|frame| (frame, true))
+        }
+        ClientFrame::ChangeLock { change } => {
+            shared.change_lock(&change).map(|frame| (frame, true))
+        }
+        _ => Ok((Shared::lock_frame(&shared.lock_state()), false)),
+    });
+    match answer {
+        Ok((frame, changed)) => {
+            if wire::write_frame(&mut send, &frame).await.is_ok() && send.finish().is_ok() {
+                let _ = timeout(Duration::from_millis(500), send.stopped()).await;
+            }
+            if changed {
+                shared.lock_changed();
+            }
+        }
+        Err((code, message)) => {
+            info!(client = %tunnel.client, ?code, %message, "lock request refused");
+            refuse_stream(&mut send, code, message).await;
+        }
+    }
+}
+
 async fn handle_stream(
     shared: Arc<Shared>,
     tunnel: Arc<Tunnel>,
@@ -996,12 +1339,23 @@ async fn handle_stream(
         wire::read_frame::<_, ClientFrame>(&mut recv),
     )
     .await;
-    let Ok(Ok(ClientFrame::Open { service })) = open else {
-        refuse_stream(&mut send, RefusalCode::Protocol, "expected open".into()).await;
-        return;
+    let service = match open {
+        Ok(Ok(ClientFrame::Open { service })) => service,
+        Ok(Ok(
+            request @ (ClientFrame::LockStatus
+            | ClientFrame::SetLock { .. }
+            | ClientFrame::ChangeLock { .. }),
+        )) => {
+            handle_lock_request(&shared, &tunnel, send, request).await;
+            return;
+        }
+        _ => {
+            refuse_stream(&mut send, RefusalCode::Protocol, "expected open".into()).await;
+            return;
+        }
     };
     let claims = tunnel.claims();
-    let target = match shared.check_open(&claims, tunnel.certified.as_ref(), &service) {
+    let target = match shared.check_open(&claims, tunnel.certified().as_ref(), &service) {
         Ok(service) => service.target.clone(),
         Err((code, message)) => {
             refuse_stream(&mut send, code, message).await;

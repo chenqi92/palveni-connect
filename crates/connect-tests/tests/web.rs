@@ -5,8 +5,8 @@
 
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_server::config::{ApiConfig, Config, RelaysConfig};
-use palveni_connect_server::store::users;
-use palveni_connect_server::{ConnectServer, auth};
+use palveni_connect_server::store::{settings, users};
+use palveni_connect_server::{ConnectServer, auth, ops};
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct horse battery";
@@ -52,6 +52,14 @@ async fn session(server: &ConnectServer, name: &str, admin: bool) -> String {
     reply["token"].as_str().unwrap().to_owned()
 }
 
+/// Opens the web console for an hour, as the terminal console would.
+fn open_web_console(server: &ConnectServer) {
+    server
+        .store()
+        .call_blocking(|c| ops::web_console::open(c, None, 3600, unix_now()))
+        .unwrap();
+}
+
 async fn get(server: &ConnectServer, path: &str, token: Option<&str>) -> reqwest::Response {
     let mut request = reqwest::Client::new().get(format!("{}{path}", server.api_url()));
     if let Some(token) = token {
@@ -86,8 +94,81 @@ async fn the_web_console_needs_the_admin_api() {
 }
 
 #[tokio::test]
+async fn the_web_console_follows_its_opening_hours() {
+    let (_dir, server) = server(true, true).await;
+    let root = session(&server, "root", true).await;
+    let reachable = |server: &ConnectServer, root: &str| {
+        let (url, root) = (server.api_url(), root.to_owned());
+        async move {
+            let client = reqwest::Client::new();
+            let page = client.get(format!("{url}/admin")).send().await.unwrap();
+            let api = client
+                .get(format!("{url}/v1/admin/overview"))
+                .bearer_auth(&root)
+                .send()
+                .await
+                .unwrap();
+            (page.status().as_u16(), api.status().as_u16())
+        }
+    };
+    // Allowed by the configuration, but closed until the operator opens it:
+    // the page and the administration API do not exist, even for root.
+    assert_eq!(reachable(&server, &root).await, (404, 404));
+    let anonymous = get(&server, "/v1/admin/overview", None).await;
+    assert_eq!(anonymous.status(), 404, "no hint that it exists");
+    open_web_console(&server);
+    assert_eq!(reachable(&server, &root).await, (200, 200));
+    // Closed early from the terminal console.
+    server
+        .store()
+        .call_blocking(|c| ops::web_console::close(c, None, unix_now()))
+        .unwrap();
+    assert_eq!(reachable(&server, &root).await, (404, 404));
+    // An opening that ran out closes by itself, and is recorded once.
+    server
+        .store()
+        .call_blocking(|c| settings::set_web_console_until(c, Some(unix_now() - 1)))
+        .unwrap();
+    assert_eq!(reachable(&server, &root).await, (404, 404));
+    let audit = server
+        .store()
+        .call_blocking(|c| {
+            ops::web_console::expire(c, unix_now())?;
+            palveni_connect_server::store::recent_audit(c, 10)
+        })
+        .unwrap();
+    let actions: Vec<&str> = audit.iter().map(|entry| entry.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "web_console.expire",
+            "web_console.close",
+            "web_console.open"
+        ]
+    );
+    // The API cannot open it: the setting is not part of a settings patch.
+    open_web_console(&server);
+    let patched = reqwest::Client::new()
+        .patch(format!("{}/v1/admin/settings", server.api_url()))
+        .bearer_auth(&root)
+        .json(&json!({ "webConsoleUntil": unix_now() + 999_999 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), 200);
+    let until = server
+        .store()
+        .call_blocking(|c| settings::web_console_until(c))
+        .unwrap()
+        .unwrap();
+    assert!(until <= unix_now() + 3600);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn when_on_it_is_served_locked_down() {
     let (_dir, server) = server(true, true).await;
+    open_web_console(&server);
     let index = get(&server, "/admin", None).await;
     assert_eq!(index.status(), 200);
     let headers = index.headers().clone();
@@ -214,19 +295,20 @@ async fn screenshots_of_the_demo_when_asked() {
         )
     });
     let (_dir, server) = server(true, true).await;
+    open_web_console(&server);
     let shots = [
         ("web-login", "#demo/login?theme=dark", (1440, 900)),
-        ("web-overview", "#demo/overview?theme=dark", (1440, 1180)),
+        ("web-overview", "#demo/overview?theme=dark", (1440, 1280)),
         (
             "web-overview-light",
             "#demo/overview?theme=light",
-            (1440, 1180),
+            (1440, 1280),
         ),
         ("web-accounts", "#demo/accounts?theme=dark", (1440, 760)),
         ("web-channels", "#demo/channels?theme=dark", (1440, 860)),
         ("web-edges", "#demo/edges?theme=dark", (1440, 700)),
         ("web-invite", "#demo/edges?theme=dark&token", (1440, 760)),
-        ("web-settings", "#demo/settings?theme=dark", (1440, 700)),
+        ("web-settings", "#demo/settings?theme=dark", (1440, 860)),
         ("web-mobile", "#demo/overview?theme=dark", (390, 1300)),
     ];
     for (name, fragment, (width, height)) in shots {

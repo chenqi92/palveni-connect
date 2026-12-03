@@ -48,6 +48,9 @@ impl Edge {
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,
             version: self.version.clone(),
+            started_at: None,
+            clients: Vec::new(),
+            control_rtt_ms: None,
         }
     }
 

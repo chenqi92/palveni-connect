@@ -65,6 +65,36 @@ pub fn ago(lang: Lang, now: u64, then: u64) -> String {
     }
 }
 
+/// A heartbeat's age: "8 s ago" / "8 秒前" under a minute, else as [`ago`].
+pub fn age(lang: Lang, now: u64, then: u64) -> String {
+    let seconds = now.saturating_sub(then);
+    match (lang, seconds) {
+        (Lang::En, 0..60) => format!("{seconds} s ago"),
+        (Lang::Zh, 0..60) => format!("{seconds} 秒前"),
+        _ => ago(lang, now, then),
+    }
+}
+
+/// A length of time, two units at most: "45 s", "12 min", "3 h 5 min",
+/// "4 d 2 h" / "45 秒", "12 分钟", "3 小时 5 分", "4 天 2 小时".
+pub fn duration(lang: Lang, seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (lang, seconds) {
+        (Lang::En, 0..60) => format!("{seconds} s"),
+        (Lang::En, 60..3600) => format!("{minutes} min"),
+        (Lang::En, 3600..86_400) if minutes == 0 => format!("{} h", seconds / 3600),
+        (Lang::En, 3600..86_400) => format!("{} h {minutes} min", seconds / 3600),
+        (Lang::En, _) if hours == 0 => format!("{days} d"),
+        (Lang::En, _) => format!("{days} d {hours} h"),
+        (Lang::Zh, 0..60) => format!("{seconds} 秒"),
+        (Lang::Zh, 60..3600) => format!("{minutes} 分钟"),
+        (Lang::Zh, 3600..86_400) if minutes == 0 => format!("{} 小时", seconds / 3600),
+        (Lang::Zh, 3600..86_400) => format!("{} 小时 {minutes} 分", seconds / 3600),
+        (Lang::Zh, _) if hours == 0 => format!("{days} 天"),
+        (Lang::Zh, _) => format!("{days} 天 {hours} 小时"),
+    }
+}
+
 /// `YYYY-MM-DD HH:MM` in UTC.
 pub fn date(timestamp: u64) -> String {
     let days = timestamp / 86_400;

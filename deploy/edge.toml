@@ -14,9 +14,9 @@ key_path = "/etc/palveni-connect/certs/privkey.pem"
 http_bind = "0.0.0.0:3340"
 https_bind = "0.0.0.0:3341"
 quic_bind = "0.0.0.0:7842"
-public_url = "https://hk1.relay.example.com:3341"
+public_url = "https://east1.relay.example.com:3341"
 
 [relay.data]
 http_bind = "0.0.0.0:3350"
 https_bind = "0.0.0.0:3351"
-public_url = "https://hk1.relay.example.com:3351"
+public_url = "https://east1.relay.example.com:3351"

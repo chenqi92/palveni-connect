@@ -4,7 +4,7 @@ use palveni_connect_proto::api::DataRelayMode;
 use rusqlite::{Connection, params};
 
 use super::*;
-use crate::store::users;
+use crate::store::{devices, users};
 
 /// The schema of version 1 as released (before sign-in tickets were added),
 /// frozen here: migrations must keep working on databases written with it.
@@ -108,6 +108,182 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
+/// The schema of version 2 as released, frozen like [`V1_SCHEMA`]: nodes'
+/// addresses lived in `devices.addr_json`.
+const V2_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channels (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    note           TEXT,
+    data_relay     INTEGER NOT NULL DEFAULT 0,
+    signup_enabled INTEGER NOT NULL DEFAULT 1,
+    max_accounts   INTEGER,
+    disabled       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_invites (
+    id         TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL UNIQUE,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    max_uses   INTEGER,
+    expires_at INTEGER,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channel_invites_channel ON channel_invites(channel_id);
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash   TEXT NOT NULL,
+    is_admin        INTEGER NOT NULL DEFAULT 0,
+    disabled        INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    channel_id      TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    data_relay_mode TEXT NOT NULL DEFAULT 'inherit'
+                    CHECK (data_relay_mode IN ('inherit', 'on', 'off'))
+);
+CREATE INDEX IF NOT EXISTS users_channel ON users(channel_id);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS devices (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('client', 'node')),
+    endpoint_id   TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    platform      TEXT,
+    token_hash    TEXT UNIQUE,
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER,
+    addr_json     TEXT,
+    services_json TEXT
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS challenges (
+    challenge  TEXT PRIMARY KEY,
+    purpose    TEXT NOT NULL,
+    user_id    TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enrollments (
+    id               TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    poll_secret_hash TEXT NOT NULL,
+    endpoint_id      TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    platform         TEXT,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'claimed')),
+    user_id          TEXT REFERENCES users(id) ON DELETE CASCADE,
+    device_id        TEXT,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enroll_keys (
+    key_hash   TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shares (
+    id              TEXT PRIMARY KEY,
+    node_id         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    services_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    UNIQUE (node_id, grantee_user_id)
+);
+CREATE INDEX IF NOT EXISTS shares_grantee ON shares(grantee_user_id);
+CREATE TABLE IF NOT EXISTS revocations (
+    seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id            TEXT NOT NULL,
+    client_endpoint_id TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revocations_node ON revocations(node_id, seq);
+CREATE TABLE IF NOT EXISTS edges (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    region            TEXT,
+    relays_json       TEXT NOT NULL,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL CHECK (status IN ('invited', 'joined')),
+    invite_hash       TEXT UNIQUE,
+    invite_expires_at INTEGER,
+    token_hash        TEXT UNIQUE,
+    created_at        INTEGER NOT NULL,
+    last_seen_at      INTEGER,
+    version           TEXT
+);
+CREATE TABLE IF NOT EXISTS external_identities (
+    provider     TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    PRIMARY KEY (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS external_identities_user ON external_identities(user_id);
+CREATE TABLE IF NOT EXISTS ticket_uses (
+    provider   TEXT NOT NULL,
+    jti        TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, jti)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    user_id TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT
+);
+";
+
+/// What version 1 and 2 servers stored for a node: its home relay, and the
+/// public and home-network addresses it reported.
+const OLD_ADDR_JSON: &str = r#"{"relayUrl":"https://east1.relay.example.com/","directAddrs":["203.0.113.77:41641","192.168.77.20:41641","[2001:db8::77]:41641"]}"#;
+const OLD_ADDRESSES: [&str; 3] = ["203.0.113.77", "192.168.77.20", "2001:db8::77"];
+
+fn insert_node_with_addresses(c: &Connection, user_id: &str) {
+    c.execute(
+        "INSERT INTO devices (id, user_id, kind, endpoint_id, name, created_at, last_seen_at,
+                              addr_json, services_json)
+         VALUES ('d_node', ?1, 'node',
+                 '7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2',
+                 'home-nas', 1700000000, 1700000100, ?2, '[]')",
+        params![user_id, OLD_ADDR_JSON],
+    )
+    .unwrap();
+}
+
+/// The database file and its write-ahead log hold none of the old addresses.
+fn assert_no_addresses_on_disk(path: &std::path::Path) {
+    for file in [path.to_owned(), path.with_extension("sqlite3-wal")] {
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for address in OLD_ADDRESSES {
+            assert!(
+                !text.contains(address),
+                "{address} still in {}",
+                file.display()
+            );
+        }
+        assert!(!text.contains("directAddrs"), "{}", file.display());
+    }
+}
+
 /// A version 1 database file with two accounts, a session and an audit entry.
 fn version_1_database(dir: &tempfile::TempDir, user_version: i64) -> std::path::PathBuf {
     let path = dir.path().join("connect.sqlite3");
@@ -134,6 +310,7 @@ fn version_1_database(dir: &tempfile::TempDir, user_version: i64) -> std::path::
         [],
     )
     .unwrap();
+    insert_node_with_addresses(&c, "u_alice");
     path
 }
 
@@ -155,8 +332,25 @@ fn user_version(store: &Store) -> i64 {
         .unwrap()
 }
 
+/// Nodes keep their home relay and nothing else about where they are.
+fn check_addresses_wiped(store: &Store) {
+    let device_columns = columns(store, "devices");
+    assert!(device_columns.contains(&"relay_url".to_owned()));
+    assert!(!device_columns.contains(&"addr_json".to_owned()));
+    let node = store
+        .call_blocking(|c| devices::by_id(c, "d_node"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        node.relay_url.as_deref(),
+        Some("https://east1.relay.example.com/")
+    );
+    assert_eq!(node.last_seen_at, Some(1_700_000_100));
+}
+
 fn check_migrated(store: &Store) {
     assert_eq!(user_version(store), SCHEMA_VERSION);
+    check_addresses_wiped(store);
     let user_columns = columns(store, "users");
     assert!(user_columns.contains(&"channel_id".to_owned()));
     assert!(user_columns.contains(&"data_relay_mode".to_owned()));
@@ -216,6 +410,7 @@ fn a_version_1_database_is_migrated_in_place() {
     let store = Store::open(&path).unwrap();
     check_migrated(&store);
     drop(store);
+    assert_no_addresses_on_disk(&path);
     // Opening it again changes nothing.
     let store = Store::open(&path).unwrap();
     assert_eq!(user_version(&store), SCHEMA_VERSION);
@@ -224,6 +419,44 @@ fn a_version_1_database_is_migrated_in_place() {
         .unwrap()
         .unwrap();
     assert_eq!(alice.data_relay_mode, DataRelayMode::On);
+}
+
+#[test]
+fn a_version_2_database_loses_the_node_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect.sqlite3");
+    let c = Connection::open(&path).unwrap();
+    // As a version 2 server ran it: write-ahead log on.
+    c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    c.execute_batch(V2_SCHEMA).unwrap();
+    c.pragma_update(None, "user_version", 2).unwrap();
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, created_at)
+         VALUES ('u_alice', 'alice', 'hash', 1700000000)",
+        [],
+    )
+    .unwrap();
+    insert_node_with_addresses(&c, "u_alice");
+    // An update, as every sync did: older copies of the row in the file.
+    c.execute(
+        "UPDATE devices SET last_seen_at = 1700000100, addr_json = ?1",
+        [OLD_ADDR_JSON],
+    )
+    .unwrap();
+    drop(c);
+    // The check below would see them.
+    let before = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+    assert!(OLD_ADDRESSES.iter().all(|address| before.contains(address)));
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    check_addresses_wiped(&store);
+    drop(store);
+    assert_no_addresses_on_disk(&path);
+    // Opening it again changes nothing.
+    let store = Store::open(&path).unwrap();
+    check_addresses_wiped(&store);
 }
 
 #[test]
@@ -242,7 +475,7 @@ fn a_fresh_database_has_the_current_schema() {
     // The same columns as a migrated database, in the same order.
     let dir = tempfile::tempdir().unwrap();
     let migrated = Store::open(&version_1_database(&dir, 1)).unwrap();
-    for table in ["users", "channels", "channel_invites"] {
+    for table in ["users", "channels", "channel_invites", "devices"] {
         assert_eq!(columns(&fresh, table), columns(&migrated, table), "{table}");
     }
 }

@@ -121,7 +121,10 @@ impl World {
         self.with(|c| {
             let (node, owner) = node_for_token(c, token).unwrap().unwrap();
             let sync = NodeSync {
-                addr: node.addr.clone().unwrap_or_default(),
+                addr: DialInfo {
+                    relay_url: node.relay_url.clone(),
+                    direct_addrs: Vec::new(),
+                },
                 services: node.services.clone(),
                 revocation_cursor: cursor,
             };
@@ -218,7 +221,60 @@ fn nodes_of_one_account_are_invisible_to_another() {
     assert_eq!(claims.client_device, alice_phone.id);
     assert_eq!(claims.client, alice_phone.endpoint_id);
     assert!(claims.services.is_all());
-    assert_eq!(reply.node.direct_addrs, ["192.168.1.2:41641"]);
+    // The node (an older one) reported a direct address: it is neither
+    // stored nor handed out; only the home relay is.
+    assert!(reply.node.direct_addrs.is_empty());
+    assert_eq!(reply.node.relay_url.as_deref(), Some("http://signal.test"));
+}
+
+#[test]
+fn node_addresses_are_never_stored() {
+    let world = World::new();
+    let alice = world.user("alice");
+    // `world.node` syncs with a home-network address, as older nodes did.
+    let (_, node) = world.node(&alice, 30);
+    world.with(|c| {
+        let columns: Vec<String> = c
+            .prepare("SELECT name FROM pragma_table_info('devices')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !columns.iter().any(|column| column.contains("addr")),
+            "{columns:?}"
+        );
+        // Nothing anywhere in the database holds the address.
+        let dump: Vec<String> = c
+            .prepare("SELECT quote(d.relay_url) || ' ' || quote(d.services_json) FROM devices d")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            dump.iter().all(|row| !row.contains("192.168.1.2")),
+            "{dump:?}"
+        );
+        let stored = crate::store::devices::by_id(c, &node.device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.relay_url.as_deref(), Some("http://signal.test"));
+    });
+    // Malformed or excessive addresses from an old node are ignored, not refused.
+    world.with(|c| {
+        let (node, owner) = node_for_token(c, &node.token).unwrap().unwrap();
+        let sync = NodeSync {
+            addr: DialInfo {
+                relay_url: Some("http://signal.test".into()),
+                direct_addrs: vec!["not an address".into(); 100],
+            },
+            services: vec![],
+            revocation_cursor: 0,
+        };
+        node_sync(c, &world.relays, &node, &owner, &sync, NOW).unwrap();
+    });
 }
 
 #[test]

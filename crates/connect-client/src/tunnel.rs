@@ -12,11 +12,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use palveni_connect_proto::api::{GrantReply, GrantRequest, NodeDial, RelayDirectory};
 use palveni_connect_proto::time::unix_now;
-use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, close};
-use palveni_connect_proto::{SecretIdentity, ServiceScope};
+use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, RefusalCode, close};
+use palveni_connect_proto::{EndpointKey, SecretIdentity, ServiceScope};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -25,13 +25,19 @@ use tracing::{debug, warn};
 
 use crate::control::ControlApi;
 use crate::error::ClientError;
+use crate::lock::NodeLock;
 
 /// Per dial attempt; a failed first attempt is retried once with fresh
 /// addresses from a new grant (the node may have just moved).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Grant attempts, a second apart, while a node has not published a relay.
+const UNPUBLISHED_NODE_RETRIES: usize = 5;
 /// The node may wait for a direct path and then for the service to answer.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long after opening a tunnel a stream refused for lack of a direct
+/// path is tried again once one appears (see [`Tunnel::open_stream`]).
+const DIRECT_SETTLE: Duration = Duration::from_secs(10);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +55,7 @@ pub struct Connector {
     certificates: Arc<RwLock<Vec<String>>>,
     /// One shared tunnel per node, for [`Connector::tunnel`].
     shared: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Tunnel>>>,
+    relay_only: bool,
 }
 
 impl Connector {
@@ -87,6 +94,7 @@ impl Connector {
             device_id: device_id.to_owned(),
             certificates: Arc::new(RwLock::new(Vec::new())),
             shared: Arc::default(),
+            relay_only: options.relay_only,
         })
     }
 
@@ -132,6 +140,71 @@ impl Connector {
             .unwrap_or_else(PoisonError::into_inner) = certificates;
     }
 
+    /// Uses a certificate list shared with the caller (for bindings that
+    /// keep their own and change it while the connector runs).
+    pub fn with_shared_certificates(mut self, certificates: Arc<RwLock<Vec<String>>>) -> Self {
+        self.certificates = certificates;
+        self
+    }
+
+    /// The node's lock, read through the tunnel (see [`crate::lock`]).
+    pub async fn node_lock(&self, node_id: &str) -> Result<NodeLock, ClientError> {
+        self.lock_request(node_id, ClientFrame::LockStatus).await
+    }
+
+    /// Sets the first lock of a node that has none: only from the owner's
+    /// device, within 30 minutes of the node enrolling with the code it
+    /// showed. Certify this device with one of `keys` and present the
+    /// certificate ([`Connector::set_certificates`]) first: once locked,
+    /// the node closes tunnels of devices it no longer admits.
+    pub async fn lock_node(
+        &self,
+        node_id: &str,
+        keys: Vec<EndpointKey>,
+    ) -> Result<NodeLock, ClientError> {
+        self.lock_request(node_id, ClientFrame::SetLock { keys })
+            .await
+    }
+
+    /// Changes a locked node's keys (rotate, add, remove: `keys` is the new
+    /// set), signed with one of its current lock keys.
+    pub async fn change_node_lock(
+        &self,
+        node_id: &str,
+        lock_key: &SecretIdentity,
+        keys: Vec<EndpointKey>,
+    ) -> Result<NodeLock, ClientError> {
+        let tunnel = self.tunnel(node_id).await?;
+        let current = tunnel.lock_request(ClientFrame::LockStatus).await?;
+        let change = crate::lock::sign_lock_change(
+            lock_key,
+            tunnel.node_key(),
+            current.generation,
+            keys,
+            unix_now(),
+        )?;
+        tunnel
+            .lock_request(ClientFrame::ChangeLock { change })
+            .await
+    }
+
+    /// One lock request on the node's shared tunnel, retried once on a fresh
+    /// tunnel if the shared one had died.
+    async fn lock_request(
+        &self,
+        node_id: &str,
+        request: ClientFrame,
+    ) -> Result<NodeLock, ClientError> {
+        let tunnel = self.tunnel(node_id).await?;
+        match tunnel.lock_request(request.clone()).await {
+            Err(ClientError::Closed(_) | ClientError::Timeout(_)) => {
+                self.drop_tunnel(node_id).await;
+                self.tunnel(node_id).await?.lock_request(request).await
+            }
+            other => other,
+        }
+    }
+
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
@@ -152,6 +225,21 @@ impl Connector {
             services: services.clone(),
         };
         let mut reply = self.api.grant(node_id, &request).await?;
+        // A node that has just started may not have published its home relay
+        // yet; without it (or an address the transport still remembers)
+        // there is nothing to dial, so wait for it briefly.
+        for _ in 0..UNPUBLISHED_NODE_RETRIES {
+            if self.has_route(&reply.node).await {
+                break;
+            }
+            sleep(Duration::from_secs(1)).await;
+            reply = self.api.grant(node_id, &request).await?;
+        }
+        if !self.has_route(&reply.node).await {
+            return Err(ClientError::Timeout(
+                "the node has not published a relay yet; it may be starting or offline",
+            ));
+        }
         let connection = match self.dial(&reply.node).await {
             Ok(connection) => connection,
             Err(first) => {
@@ -197,12 +285,15 @@ impl Connector {
         let shared = Arc::new(TunnelShared {
             connection,
             node_id: node_id.to_owned(),
+            node_key: reply.node.endpoint_id,
             expires_at: AtomicU64::new(expires_at),
             clock_offset: AtomicI64::new(
                 i64::try_from(i128::from(node_time) - i128::from(unix_now())).unwrap_or(0),
             ),
             relay: AtomicBool::new(reply.relay),
             cancel: CancellationToken::new(),
+            opened: std::time::Instant::now(),
+            relay_only: self.relay_only,
         });
         let renewal = tokio::spawn(renew(shared.clone(), self.api.clone(), request, send, recv));
         Ok(Tunnel {
@@ -211,6 +302,28 @@ impl Connector {
         })
     }
 
+    /// Whether a node can be dialed: a home relay, an address from an older
+    /// control server, or a direct address the transport still remembers.
+    async fn has_route(&self, node: &NodeDial) -> bool {
+        if node.relay_url.is_some() || !node.direct_addrs.is_empty() {
+            return true;
+        }
+        let Ok(id) = EndpointId::from_bytes(node.endpoint_id.as_bytes()) else {
+            return false;
+        };
+        self.endpoint.remote_info(id).await.is_some_and(|known| {
+            known
+                .into_addrs()
+                .any(|info| matches!(info.into_addr(), TransportAddr::Ip(_)))
+        })
+    }
+
+    /// Dials a node by its key and home relay. The control server hands out
+    /// no addresses: the two ends exchange theirs inside the encrypted
+    /// connection and move to a direct path. Direct addresses of the node
+    /// the transport still knows from an earlier connection (learned from
+    /// the node itself, kept in memory only) are tried again right away, so
+    /// a reconnect need not wait for a new round of hole punching.
     async fn dial(&self, node: &NodeDial) -> Result<Connection, ClientError> {
         let id = EndpointId::from_bytes(node.endpoint_id.as_bytes())
             .map_err(|error| ClientError::Invalid(error.to_string()))?;
@@ -218,11 +331,20 @@ impl Connector {
         if let Some(url) = node.relay_url.as_deref().and_then(|url| url.parse().ok()) {
             addr = addr.with_relay_url(url);
         }
+        // Older control servers still send addresses.
         for direct in &node.direct_addrs {
             if let Ok(direct) = direct.parse::<SocketAddr>() {
                 addr = addr.with_ip_addr(direct);
             }
         }
+        if let Some(known) = self.endpoint.remote_info(id).await {
+            for info in known.into_addrs() {
+                if let TransportAddr::Ip(direct) = info.into_addr() {
+                    addr = addr.with_ip_addr(direct);
+                }
+            }
+        }
+
         timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, wire::ALPN))
             .await
             .map_err(|_| ClientError::Timeout("cannot reach the node"))?
@@ -269,11 +391,16 @@ impl Drop for AbortOnDrop {
 struct TunnelShared {
     connection: Connection,
     node_id: String,
+    node_key: EndpointKey,
     /// Grant expiry in the node's (= control server's) clock.
     expires_at: AtomicU64,
     clock_offset: AtomicI64,
     relay: AtomicBool,
     cancel: CancellationToken,
+    /// When the tunnel opened, and whether direct paths are impossible
+    /// (the connector was told never to use them).
+    opened: std::time::Instant,
+    relay_only: bool,
 }
 
 impl TunnelShared {
@@ -325,6 +452,50 @@ impl Tunnel {
         &self.shared.node_id
     }
 
+    /// The node's endpoint key (the QUIC handshake proved the node holds it).
+    pub fn node_key(&self) -> EndpointKey {
+        self.shared.node_key
+    }
+
+    /// Sends one lock request on a stream of its own and reads the answer.
+    pub async fn lock_request(&self, request: ClientFrame) -> Result<NodeLock, ClientError> {
+        let connection = &self.shared.connection;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| closed_reason(connection, &error.to_string()))?;
+        wire::write_frame(&mut send, &request)
+            .await
+            .map_err(|error| closed_reason(connection, &error.to_string()))?;
+        let answer = timeout(HELLO_TIMEOUT, wire::read_frame::<_, NodeFrame>(&mut recv))
+            .await
+            .map_err(|_| ClientError::Timeout("the node did not answer"))?
+            .map_err(|error| closed_reason(connection, &error.to_string()))?;
+        match answer {
+            NodeFrame::LockState {
+                keys,
+                generation,
+                first_lock_until,
+            } => Ok(NodeLock {
+                keys,
+                generation,
+                first_lock_until,
+            }),
+            // Nodes from before lock requests take every stream for an `open`.
+            NodeFrame::Refused {
+                code: RefusalCode::Protocol,
+                message,
+            } if message == "expected open" => Err(ClientError::Refused {
+                code: RefusalCode::Protocol,
+                message: "this node does not take lock requests yet; update it".into(),
+            }),
+            NodeFrame::Refused { code, message } => Err(ClientError::Refused { code, message }),
+            other => Err(ClientError::Invalid(format!(
+                "unexpected answer from the node: {other:?}"
+            ))),
+        }
+    }
+
     /// Whether the node's owner lets this tunnel carry data over a relay.
     /// When false, streams work only once a direct path exists.
     pub fn relay_allowed(&self) -> bool {
@@ -359,7 +530,57 @@ impl Tunnel {
     }
 
     /// Opens a stream to one service of the node.
+    ///
+    /// Without a relay allowance the node serves streams only over a direct
+    /// path. Right after a tunnel opens, the two ends may still be looking
+    /// for one (the transport punches holes at most every few seconds per
+    /// node, so a tunnel opened soon after another attempt can take that
+    /// long); a stream refused for that reason in the first seconds is tried
+    /// again once a direct path appears.
     pub async fn open_stream(
+        &self,
+        service: &str,
+    ) -> Result<(SendStream, RecvStream), ClientError> {
+        match self.open_stream_once(service).await {
+            Err(ClientError::Refused {
+                code: RefusalCode::DirectPathRequired,
+                message,
+            }) if self.may_still_go_direct() => {
+                if self.wait_for_direct().await {
+                    self.open_stream_once(service).await
+                } else {
+                    Err(ClientError::Refused {
+                        code: RefusalCode::DirectPathRequired,
+                        message,
+                    })
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn may_still_go_direct(&self) -> bool {
+        !self.shared.relay_only
+            && !self.relay_allowed()
+            && self.shared.opened.elapsed() < DIRECT_SETTLE
+            && self.path().kind != PathKind::Direct
+    }
+
+    /// Waits until the tunnel has a direct path, or its settling time ends.
+    async fn wait_for_direct(&self) -> bool {
+        let deadline = tokio::time::Instant::from_std(self.shared.opened + DIRECT_SETTLE);
+        loop {
+            if self.path().kind == PathKind::Direct {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline || self.is_closed() {
+                return false;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn open_stream_once(
         &self,
         service: &str,
     ) -> Result<(SendStream, RecvStream), ClientError> {

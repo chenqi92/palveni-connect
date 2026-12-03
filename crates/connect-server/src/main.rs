@@ -223,7 +223,21 @@ enum SettingsCommand {
         /// those whose channel grants it (accounts set to off stay off).
         #[arg(long)]
         data_relay_open_to_all: Option<bool>,
+        /// Open the web console (and with it the administration API) for one
+        /// or four hours, or close it now. Needs `[api] admin = true` and
+        /// `web = true` in the configuration.
+        #[arg(long, value_name = "1h|4h|off")]
+        web_console: Option<WebConsole>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WebConsole {
+    #[value(name = "1h")]
+    OneHour,
+    #[value(name = "4h")]
+    FourHours,
+    Off,
 }
 
 #[tokio::main]
@@ -259,7 +273,8 @@ async fn main() -> anyhow::Result<()> {
                 .as_deref()
                 .and_then(console::Lang::parse)
                 .unwrap_or_else(console::Lang::from_env);
-            console::run_in(store, key, lang)
+            let web_allowed = config.api.admin && config.api.web;
+            console::run_in(store, key, lang, web_allowed)
         }
         Command::Relay { .. } => unreachable!("handled above"),
     }
@@ -521,6 +536,7 @@ fn settings_command(config: &Config, command: SettingsCommand) -> anyhow::Result
             registration,
             data_relay,
             data_relay_open_to_all,
+            web_console,
         } => {
             let patch = SettingsPatch {
                 registration: registration.map(|mode| match mode {
@@ -530,10 +546,43 @@ fn settings_command(config: &Config, command: SettingsCommand) -> anyhow::Result
                 data_relay_enabled: data_relay,
                 data_relay_open_to_all,
             };
-            store.call_blocking(|c| ops::update_settings(c, None, &patch, unix_now()))?
+            if web_console.is_some() && !(config.api.admin && config.api.web) {
+                bail!(
+                    "the web console is switched off in the configuration: set `admin = true` \
+                     and `web = true` under [api] in connect.toml and restart the server first"
+                );
+            }
+            let now = unix_now();
+            store.call_blocking(|c| {
+                if patch != SettingsPatch::default() {
+                    ops::update_settings(c, None, &patch, now)?;
+                }
+                match web_console {
+                    Some(WebConsole::OneHour) => {
+                        ops::web_console::open(c, None, 3600, now)?;
+                    }
+                    Some(WebConsole::FourHours) => {
+                        ops::web_console::open(c, None, 4 * 3600, now)?;
+                    }
+                    Some(WebConsole::Off) => {
+                        ops::web_console::close(c, None, now)?;
+                    }
+                    None => {}
+                }
+                settings::load(c)
+            })?
         }
     };
     println!("{}", serde_json::to_string_pretty(&current)?);
+    if let Some(until) = current
+        .web_console_until
+        .filter(|until| *until > unix_now())
+    {
+        eprintln!(
+            "The web console is open until {} UTC; it closes by itself then.",
+            date(until)
+        );
+    }
     Ok(())
 }
 

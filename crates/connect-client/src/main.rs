@@ -122,6 +122,26 @@ enum LockCommand {
     },
     /// Keep a certificate this machine received; it is presented to locked nodes.
     Add { certificate: String },
+    /// A node's lock, read through the tunnel.
+    Status { node: String },
+    /// Lock a node that has no lock yet: only its owner, within 30 minutes
+    /// of the node enrolling with the code it showed. Certify this machine
+    /// with the key first (`lock sign`, then `lock add`).
+    Set {
+        node: String,
+        /// Lock public keys the node will trust.
+        #[arg(long = "lock-key", required = true)]
+        keys: Vec<EndpointKey>,
+    },
+    /// Change a locked node's keys (the new set), signed with a current lock key.
+    Change {
+        node: String,
+        /// A current lock key of the node (its secret key file).
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long = "lock-key", required = true)]
+        keys: Vec<EndpointKey>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -344,9 +364,72 @@ async fn main() -> anyhow::Result<()> {
         Command::DeviceKey => {
             println!("{}", SecretIdentity::load_or_create(&paths.key)?.public());
         }
+        Command::Lock(LockCommand::Status { node }) => {
+            let lock = connector(&paths, &state).await?.node_lock(&node).await?;
+            print_lock(&lock);
+        }
+        Command::Lock(LockCommand::Set { node, keys }) => {
+            let lock = connector(&paths, &state)
+                .await?
+                .lock_node(&node, keys)
+                .await?;
+            print_lock(&lock);
+        }
+        Command::Lock(LockCommand::Change { node, key, keys }) => {
+            let lock_key = SecretIdentity::load(&key)?;
+            let lock = connector(&paths, &state)
+                .await?
+                .change_node_lock(&node, &lock_key, keys)
+                .await?;
+            print_lock(&lock);
+        }
         Command::Lock(command) => lock(&paths, &mut state, command)?,
     }
     Ok(())
+}
+
+fn print_lock(lock: &palveni_connect_client::lock::NodeLock) {
+    if lock.is_locked() {
+        for key in &lock.keys {
+            println!(
+                "lock key\t{}\t{key}",
+                palveni_connect_client::lock::fingerprint(key)
+            );
+        }
+    } else {
+        println!("unlocked");
+    }
+    println!("generation\t{}", lock.generation);
+    if let Some(until) = lock.first_lock_until {
+        println!(
+            "first lock\topen for {} more minutes",
+            until.saturating_sub(unix_now()) / 60
+        );
+    }
+}
+
+/// This machine's connector, with the certificates it keeps.
+async fn connector(paths: &Paths, state: &State) -> anyhow::Result<Connector> {
+    let api = signed_in(state)?;
+    let device_id = state
+        .device_id
+        .as_deref()
+        .context("this machine is not registered")?;
+    let identity = SecretIdentity::load(&paths.key)?;
+    let info = api.info().await?;
+    if state.server_key.is_some_and(|key| key != info.server_key) {
+        anyhow::bail!("the control server's key changed since you signed in");
+    }
+    let connector = Connector::bind(
+        &identity,
+        api,
+        device_id,
+        &info.relays,
+        ConnectorOptions::default(),
+    )
+    .await?;
+    connector.set_certificates(state.certificates.clone());
+    Ok(connector)
 }
 
 fn lock(paths: &Paths, state: &mut State, command: LockCommand) -> anyhow::Result<()> {
@@ -356,9 +439,10 @@ fn lock(paths: &Paths, state: &mut State, command: LockCommand) -> anyhow::Resul
             key.save_new(&out)?;
             println!("{}", key.public());
             eprintln!(
-                "Lock key written to {}. Add the line above to `[lock] keys` in node.toml on \
-                 each node you want to lock, typing it there yourself: never copy it through \
-                 the control server.",
+                "Lock key written to {}. The line above is its public key: pass it to a new \
+                 node as PALVENI_NODE_LOCK_KEYS, or lock a node with `lock set`, or add it to \
+                 `[lock] keys` in node.toml. The key file itself never goes to the control \
+                 server.",
                 out.display()
             );
         }
@@ -399,6 +483,7 @@ fn lock(paths: &Paths, state: &mut State, command: LockCommand) -> anyhow::Resul
             }
             save_state(&paths.state, state)?;
         }
+        LockCommand::Status { .. } | LockCommand::Set { .. } | LockCommand::Change { .. } => {}
     }
     Ok(())
 }
@@ -410,25 +495,7 @@ async fn forward(
     service: &str,
     listen: SocketAddr,
 ) -> anyhow::Result<()> {
-    let api = signed_in(state)?;
-    let device_id = state
-        .device_id
-        .as_deref()
-        .context("this machine is not registered")?;
-    let identity = SecretIdentity::load(&paths.key)?;
-    let info = api.info().await?;
-    if state.server_key.is_some_and(|key| key != info.server_key) {
-        anyhow::bail!("the control server's key changed since you signed in");
-    }
-    let connector = Connector::bind(
-        &identity,
-        api,
-        device_id,
-        &info.relays,
-        ConnectorOptions::default(),
-    )
-    .await?;
-    connector.set_certificates(state.certificates.clone());
+    let connector = connector(paths, state).await?;
     let tunnel = connector
         .open(node, Some(ServiceScope::only([service])))
         .await

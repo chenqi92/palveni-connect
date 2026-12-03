@@ -34,6 +34,7 @@ use crate::api::AppState;
 use crate::config::Config;
 use crate::relay::{Decider, Relays};
 use crate::store::Store;
+use crate::store::relay_status::{self, RelayStatus};
 
 /// How often admitted relay connections are re-checked without a trigger.
 const REVALIDATE_EVERY: Duration = Duration::from_secs(15);
@@ -97,6 +98,7 @@ impl ConnectServer {
         key: SecretIdentity,
     ) -> anyhow::Result<Self> {
         let server_key = key.public();
+        let started_at = unix_now();
         warn_about_missing_channels(&config, &store);
         let own = Arc::new(std::sync::RwLock::new(RelayDirectory::default()));
         let decider = Decider::Local {
@@ -153,6 +155,36 @@ impl ConnectServer {
                 }
                 relays_for_task.revalidate().await;
                 relays_for_task.drop_superseded();
+            }
+        }));
+
+        // Live figures for the consoles, and the end of a web console opening.
+        let (status_store, status_relays, stop) = (store.clone(), relays.clone(), cancel.clone());
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let now = unix_now();
+                let mut status = RelayStatus {
+                    source: relay_status::LOCAL.to_owned(),
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    started_at: Some(started_at),
+                    reported_at: now,
+                    ..RelayStatus::default()
+                };
+                status.set_clients(&status_relays.client_counts());
+                let recorded = status_store
+                    .call(move |c| {
+                        relay_status::record(c, &status)?;
+                        ops::web_console::expire(c, now)?;
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = recorded {
+                    warn!(%error, "cannot record the relay figures");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(relay_status::REPORT_EVERY_SECS)) => {}
+                }
             }
         }));
 

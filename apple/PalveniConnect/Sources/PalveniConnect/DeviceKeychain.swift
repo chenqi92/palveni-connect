@@ -6,6 +6,11 @@ import Security
 /// The device secret identifies the install on every node; it never leaves
 /// the device. Items are stored "this device only", so a restored backup on
 /// another device registers as a new device instead of cloning this one.
+///
+/// The owner's node lock key is the exception: it belongs to the person,
+/// not the install, so it is kept in the iCloud Keychain and reaches all of
+/// their devices (use the same `service` everywhere). It must never be sent
+/// to the control server.
 public struct DeviceKeychain: Sendable {
     public let service: String
 
@@ -41,6 +46,30 @@ public struct DeviceKeychain: Sendable {
         try write("device-id", id.map { Data($0.utf8) })
     }
 
+    // MARK: - Node lock key (synced between the owner's devices)
+
+    /// The owner's lock key, if one was created on any of their devices.
+    public func lockKey() throws -> ConnectLockKey? {
+        try read("lock-key", synchronizable: true).map { try lockKeyFromSecret(secret: $0) }
+    }
+
+    /// The owner's lock key, created and stored in the iCloud Keychain the
+    /// first time.
+    public func lockKeyCreatingIfNeeded() throws -> ConnectLockKey {
+        if let existing = try lockKey() {
+            return existing
+        }
+        let key = try generateLockKey()
+        try write("lock-key", key.secret, synchronizable: true)
+        return key
+    }
+
+    /// Replaces the lock key (for example after rotating it), or removes it
+    /// from every device of the owner with `nil`.
+    public func setLockKey(_ secret: Data?) throws {
+        try write("lock-key", secret, synchronizable: true)
+    }
+
     // MARK: - Keychain access
 
     public struct KeychainError: Error, CustomStringConvertible {
@@ -48,16 +77,20 @@ public struct DeviceKeychain: Sendable {
         public var description: String { "keychain error \(status)" }
     }
 
-    private func query(_ account: String) -> [String: Any] {
-        [
+    private func query(_ account: String, synchronizable: Bool) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        if synchronizable {
+            query[kSecAttrSynchronizable as String] = true
+        }
+        return query
     }
 
-    private func read(_ account: String) throws -> Data? {
-        var request = query(account)
+    private func read(_ account: String, synchronizable: Bool = false) throws -> Data? {
+        var request = query(account, synchronizable: synchronizable)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -69,15 +102,18 @@ public struct DeviceKeychain: Sendable {
         }
     }
 
-    private func write(_ account: String, _ value: Data?) throws {
-        let deleted = SecItemDelete(query(account) as CFDictionary)
+    private func write(_ account: String, _ value: Data?, synchronizable: Bool = false) throws {
+        let deleted = SecItemDelete(query(account, synchronizable: synchronizable) as CFDictionary)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
             throw KeychainError(status: deleted)
         }
         guard let value else { return }
-        var item = query(account)
+        var item = query(account, synchronizable: synchronizable)
         item[kSecValueData as String] = value
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        // Synced items cannot be "this device only".
+        item[kSecAttrAccessible as String] = synchronizable
+            ? kSecAttrAccessibleAfterFirstUnlock
+            : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
@@ -134,5 +170,22 @@ extension ConnectClient {
         try? await logout()
         try? keychain.setSessionToken(nil)
         try? keychain.setDeviceId(nil)
+    }
+
+    /// Certifies this install with the owner's lock key and presents the
+    /// certificate on every tunnel opened from now on. Returns it, so the app
+    /// can keep it with its other certificates.
+    @discardableResult
+    public func certifyThisDevice(with lockKey: ConnectLockKey, label: String) throws -> String {
+        let certificate = try signDeviceCertificate(
+            lockSecret: lockKey.secret,
+            devicePublicKey: devicePublicKey(),
+            label: label,
+            services: [],
+            nodes: [],
+            expiresAt: nil
+        )
+        setCertificates(certificates: [certificate])
+        return certificate
     }
 }

@@ -270,11 +270,18 @@ pub struct NodeCredentials {
     pub server_key: EndpointKey,
 }
 
-/// How to reach an endpoint: its home relay and direct socket addresses.
+/// Where a node can be dialed: its home relay.
+///
+/// Endpoints find direct paths to each other through iroh's own address
+/// exchange inside the end-to-end encrypted connection, so the control
+/// server needs no network addresses. Current nodes send `direct_addrs`
+/// empty (still present, for older servers that require the field); the
+/// server ignores whatever older nodes put there and never stores it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DialInfo {
     pub relay_url: Option<String>,
+    #[serde(default)]
     pub direct_addrs: Vec<String>,
 }
 
@@ -345,11 +352,15 @@ pub struct GrantRequest {
     pub services: Option<ServiceScope>,
 }
 
+/// What an app needs to dial a node: its key and its home relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeDial {
     pub endpoint_id: EndpointKey,
     pub relay_url: Option<String>,
+    /// Always empty from current servers, which keep no node addresses;
+    /// still sent because older apps require the field.
+    #[serde(default)]
     pub direct_addrs: Vec<String>,
 }
 
@@ -393,6 +404,12 @@ pub struct Settings {
     /// data relay; otherwise only accounts allowed on their own or by their
     /// registration channel. Accounts set to `off` never do. Off by default.
     pub data_relay_open_to_all: bool,
+    /// While the configuration allows the web console, it is open until
+    /// this time (Unix seconds); `None` means closed. Opened and closed only
+    /// on the server itself (terminal console or command line), never
+    /// through the API. Older servers leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_console_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,6 +690,34 @@ pub struct TierEndpoints {
 pub struct EdgeHeartbeat {
     pub connected: Vec<TierEndpoints>,
     pub version: String,
+    /// Live figures for the consoles. Older edges send none; older servers
+    /// ignore them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<EdgeStats>,
+}
+
+/// How many clients one relay has connected right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierClients {
+    pub tier: RelayTier,
+    pub clients: u64,
+}
+
+/// What an edge reports about itself with every heartbeat. Only totals: no
+/// figures per account or per client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeStats {
+    /// Seconds since the edge process started.
+    pub uptime_secs: u64,
+    /// Clients connected to each relay the edge runs.
+    #[serde(default)]
+    pub clients: Vec<TierClients>,
+    /// How long the edge's previous heartbeat took from request to answer,
+    /// in milliseconds: the round trip between the edge and this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_rtt_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +756,17 @@ pub struct EdgeView {
     pub created_at: u64,
     pub last_seen_at: Option<u64>,
     pub version: Option<String>,
+    /// When the edge process started, from its latest heartbeat. This and
+    /// the fields below come from [`EdgeStats`]; older servers and edges
+    /// leave them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// Clients connected to each of its relays, as of its latest heartbeat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<TierClients>,
+    /// Round trip between the edge and the control server, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_rtt_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +821,33 @@ mod tests {
         .unwrap();
         assert_eq!(old_user.data_relay_mode, DataRelayMode::Inherit);
         assert_eq!(old_user.channel, None);
+    }
+
+    #[test]
+    fn edge_statistics_are_additive() {
+        let old_beat: EdgeHeartbeat =
+            serde_json::from_str(r#"{"connected":[],"version":"0.1.0"}"#).unwrap();
+        assert_eq!(old_beat.stats, None);
+        let new_beat = EdgeHeartbeat {
+            stats: Some(EdgeStats {
+                uptime_secs: 60,
+                clients: vec![TierClients {
+                    tier: RelayTier::Signal,
+                    clients: 3,
+                }],
+                control_rtt_ms: Some(42),
+            }),
+            ..old_beat
+        };
+        let json = serde_json::to_value(&new_beat).unwrap();
+        assert_eq!(json["stats"]["clients"][0]["tier"], "signal");
+        assert_eq!(json["stats"]["controlRttMs"], 42);
+        let old_view: EdgeView = serde_json::from_str(
+            r#"{"id":"e_1","name":"east-1","region":null,"relays":[],"enabled":true,
+                "online":false,"createdAt":1,"lastSeenAt":null,"version":null}"#,
+        )
+        .unwrap();
+        assert!(old_view.clients.is_empty() && old_view.started_at.is_none());
     }
 
     #[test]

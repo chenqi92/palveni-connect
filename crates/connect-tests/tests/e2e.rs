@@ -10,8 +10,9 @@ use common::*;
 use palveni_connect_client::{ClientError, ConnectorOptions, PathKind};
 use palveni_connect_proto::api::{
     AdminUserPatch, ChannelCreate, ChannelPatch, DataRelayMode, EdgeInvite, EdgePatch,
-    GrantRequest, InviteCreate, InviteState, SettingsPatch, ShareRequest,
+    GrantRequest, InviteCreate, InviteState, RelayTier, SettingsPatch, ShareRequest,
 };
+use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::wire::{NodeFrame, RefusalCode};
 use palveni_connect_proto::{SecretIdentity, ServiceScope, verify_grant};
 use palveni_connect_server::config::{EdgeConfig, RelaysConfig};
@@ -68,6 +69,11 @@ async fn owners_reach_their_services_and_nobody_else_does() {
         .await
         .unwrap();
     assert_eq!(echo_via(forward.local_addr(), b"hello").await, b"hello");
+    // Without a data-relay allowance the node serves streams only over a
+    // direct path, which the two ends found without the control server
+    // handing out any address: it gives apps the node's key and home relay.
+    assert!(!tunnel.relay_allowed());
+    assert_eq!(tunnel.path().kind, PathKind::Direct);
 
     // Bob cannot see the node, and asking for it looks like it does not exist.
     let bob_phone = device(&bob, ConnectorOptions::default()).await;
@@ -88,6 +94,8 @@ async fn owners_reach_their_services_and_nobody_else_does() {
 
     // A grant Alice obtained is useless from Bob's device: it names Alice's key.
     let reply = alice.grant(&home.id, &request).await.unwrap();
+    assert!(reply.node.direct_addrs.is_empty(), "no addresses served");
+    assert!(reply.node.relay_url.is_some());
     let answer = raw_hello(bob_phone.connector.endpoint(), &reply.node, &reply.grant).await;
     assert!(
         matches!(
@@ -303,6 +311,27 @@ async fn edge_relays_join_and_carry_tunnels() {
         .await
         .unwrap();
     assert_eq!(received.len(), BULK);
+
+    // The edge reports its figures with its heartbeat: clients connected to
+    // each of its relays (the node and the phone on the data relay), its
+    // uptime and the round trip of its previous heartbeat.
+    let reported = within("edge figures", async {
+        loop {
+            let edge = alice.admin_edges().await.unwrap().remove(0);
+            let data = edge
+                .clients
+                .iter()
+                .find(|entry| entry.tier == RelayTier::Data)
+                .map_or(0, |entry| entry.clients);
+            if data >= 2 && edge.control_rtt_ms.is_some() {
+                break edge;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(reported.started_at.is_some_and(|at| at <= unix_now()));
+    assert_eq!(reported.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 
     // Disabling the edge takes it out of the directory and drops its clients.
     let edges = alice.admin_edges().await.unwrap();

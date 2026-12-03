@@ -28,6 +28,9 @@ use crate::store::{
 pub const GRANT_TTL_SECS: u64 = 600;
 /// A node counts as online if it synced within this window.
 pub const ONLINE_WINDOW_SECS: u64 = 90;
+/// An app device counts as active if it was issued a grant within this
+/// window. Open tunnels renew their grant every eight minutes or so.
+pub const ACTIVE_WINDOW_SECS: u64 = 15 * 60;
 const MAX_SERVICES_PER_NODE: usize = 64;
 /// Per account. Caps keep one account from growing the revocation feeds,
 /// the relays' admitted population or the database without bound.
@@ -35,7 +38,6 @@ pub const MAX_CLIENT_DEVICES: usize = 20;
 pub const MAX_NODES: usize = 10;
 /// Accounts one node may be shared with.
 pub const MAX_SHARES_PER_NODE: usize = 32;
-const MAX_DIRECT_ADDRS: usize = 32;
 
 pub fn user_view(settings: &Settings, user: &User) -> UserView {
     UserView {
@@ -364,12 +366,11 @@ pub fn node_for_token(c: &Connection, token: &str) -> Result<Option<(Device, Use
     Ok(owner.map(|owner| (node, owner)))
 }
 
+/// Checks the services a node reports. Direct addresses, which older nodes
+/// still send, are not looked at: they are ignored and never stored.
 fn validate_sync(sync: &NodeSync) -> Result<()> {
     if sync.services.len() > MAX_SERVICES_PER_NODE {
         return Err(Error::invalid("too many services"));
-    }
-    if sync.addr.direct_addrs.len() > MAX_DIRECT_ADDRS {
-        return Err(Error::invalid("too many direct addresses"));
     }
     for service in &sync.services {
         if !is_valid_service_id(&service.id)
@@ -382,14 +383,12 @@ fn validate_sync(sync: &NodeSync) -> Result<()> {
             )));
         }
     }
-    for addr in &sync.addr.direct_addrs {
-        addr.parse::<std::net::SocketAddr>()
-            .map_err(|_| Error::invalid("direct addresses are ip:port"))?;
-    }
     Ok(())
 }
 
-/// A node reports where it is and what it offers, and collects revocations.
+/// A node reports its home relay and what it offers, and collects
+/// revocations. Only the relay is kept of where it is: the control server
+/// stores no network address of any node.
 pub fn node_sync(
     c: &Connection,
     relays: &RelayDirectory,
@@ -403,17 +402,14 @@ pub fn node_sync(
     let current = current_relays(c, relays, &settings, now)?;
     // Only relays this server lists: a node must not make the apps of the
     // people it is shared with dial an arbitrary URL.
-    let mut addr = sync.addr.clone();
-    if let Some(url) = &addr.relay_url
-        && !current
+    let relay_url = sync.addr.relay_url.as_deref().filter(|url| {
+        current
             .signal
             .iter()
             .chain(&current.data)
-            .any(|relay| &relay.url == url)
-    {
-        addr.relay_url = None;
-    }
-    devices::record_sync(c, &node.id, &addr, &sync.services, now)?;
+            .any(|relay| relay.url == *url)
+    });
+    devices::record_sync(c, &node.id, relay_url, &sync.services, now)?;
     let (revocations, cursor, more) = revocations::since(c, &node.id, sync.revocation_cursor)?;
     Ok(NodeSyncReply {
         relays: policy::home_relays(&settings, &current, owner),
@@ -503,17 +499,19 @@ pub fn issue_grant(
         owner: access.owner.id.clone(),
         services,
         relay: policy::tunnel_may_use_relay(&settings, &current, &access.owner),
+        is_owner: access.owner.id == user.id,
     };
     let grant = claims.sign(server_key).map_err(Error::internal)?;
     devices::touch(c, &device.id, now)?;
-    let addr = access.node.addr.clone().unwrap_or_default();
     Ok(GrantReply {
         grant,
         expires_at: claims.exp,
+        // The node's key and home relay are all an app needs: the two ends
+        // find a direct path between themselves once connected.
         node: NodeDial {
             endpoint_id: access.node.endpoint,
-            relay_url: addr.relay_url,
-            direct_addrs: addr.direct_addrs,
+            relay_url: access.node.relay_url.clone(),
+            direct_addrs: Vec::new(),
         },
         relay: claims.relay,
     })
@@ -748,3 +746,4 @@ pub mod edges;
 pub mod identities;
 #[cfg(test)]
 mod tests;
+pub mod web_console;

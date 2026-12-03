@@ -159,7 +159,7 @@ button, input { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------- cards */
 
 .grid { display: grid; gap: 16px; }
-.grid.stats { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 16px; }
+.grid.stats { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-bottom: 16px; }
 .grid.split { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); margin-bottom: 16px; }
 .card {
   position: relative; background: linear-gradient(180deg, var(--panel-2), var(--panel));

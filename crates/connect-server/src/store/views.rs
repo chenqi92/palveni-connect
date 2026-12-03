@@ -1,6 +1,6 @@
 //! Read-only queries for the administration views (console and web console).
 
-use palveni_connect_proto::api::{DialInfo, ServiceInfo};
+use palveni_connect_proto::api::ServiceInfo;
 use rusqlite::{Connection, Row};
 
 use crate::error::Result;
@@ -17,11 +17,16 @@ pub struct Counts {
     pub nodes: u64,
     pub nodes_online: u64,
     pub clients: u64,
+    /// App devices that were issued a grant recently (an open tunnel renews
+    /// its grant every few minutes).
+    pub clients_active: u64,
     pub shares: u64,
 }
 
 /// `online_since`: nodes that synced at or after this time count as online.
-pub fn counts(c: &Connection, online_since: u64) -> Result<Counts> {
+/// `active_since`: app devices issued a grant at or after this time count
+/// as active.
+pub fn counts(c: &Connection, online_since: u64, active_since: u64) -> Result<Counts> {
     Ok(c.query_row(
         "SELECT
             (SELECT COUNT(*) FROM users),
@@ -33,8 +38,9 @@ pub fn counts(c: &Connection, online_since: u64) -> Result<Counts> {
             (SELECT COUNT(*) FROM devices WHERE kind = 'node'),
             (SELECT COUNT(*) FROM devices WHERE kind = 'node' AND last_seen_at >= ?1),
             (SELECT COUNT(*) FROM devices WHERE kind = 'client'),
+            (SELECT COUNT(*) FROM devices WHERE kind = 'client' AND last_seen_at >= ?2),
             (SELECT COUNT(*) FROM shares)",
-        [online_since],
+        [online_since, active_since],
         |row| {
             Ok(Counts {
                 users: row.get(0)?,
@@ -44,7 +50,8 @@ pub fn counts(c: &Connection, online_since: u64) -> Result<Counts> {
                 nodes: row.get(4)?,
                 nodes_online: row.get(5)?,
                 clients: row.get(6)?,
-                shares: row.get(7)?,
+                clients_active: row.get(7)?,
+                shares: row.get(8)?,
             })
         },
     )?)
@@ -76,10 +83,6 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRow> {
         .get::<_, Option<String>>(7)?
         .and_then(|json| serde_json::from_str::<Vec<ServiceInfo>>(&json).ok())
         .unwrap_or_default();
-    let relay_url = row
-        .get::<_, Option<String>>(8)?
-        .and_then(|json| serde_json::from_str::<DialInfo>(&json).ok())
-        .and_then(|addr| addr.relay_url);
     Ok(NodeRow {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -89,7 +92,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRow> {
         created_at: row.get(5)?,
         last_seen_at: row.get(6)?,
         services,
-        relay_url,
+        relay_url: row.get(8)?,
     })
 }
 
@@ -97,7 +100,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRow> {
 pub fn nodes(c: &Connection) -> Result<Vec<NodeRow>> {
     let mut statement = c.prepare(
         "SELECT d.id, d.name, d.platform, d.user_id, u.username, d.created_at, d.last_seen_at,
-                d.services_json, d.addr_json
+                d.services_json, d.relay_url
          FROM devices d JOIN users u ON u.id = d.user_id
          WHERE d.kind = 'node'
          ORDER BY u.username COLLATE NOCASE, d.name COLLATE NOCASE",

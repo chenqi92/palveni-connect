@@ -1,7 +1,7 @@
 //! Devices: app installs (`client`) and home nodes (`node`).
 
 use palveni_connect_proto::EndpointKey;
-use palveni_connect_proto::api::{DeviceKind, DeviceView, DialInfo, ServiceInfo};
+use palveni_connect_proto::api::{DeviceKind, DeviceView, ServiceInfo};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{Error, Result, conflict_on_unique};
@@ -17,8 +17,9 @@ pub struct Device {
     pub platform: Option<String>,
     pub created_at: u64,
     pub last_seen_at: Option<u64>,
-    /// Latest addresses a node published.
-    pub addr: Option<DialInfo>,
+    /// The home relay a node last reported, one this server lists. Nothing
+    /// else about where a node is gets stored: no network addresses.
+    pub relay_url: Option<String>,
     /// Latest services a node published.
     pub services: Vec<ServiceInfo>,
 }
@@ -42,7 +43,7 @@ impl Device {
 }
 
 const COLUMNS: &str = "id, user_id, kind, endpoint_id, name, platform, created_at, \
-                       last_seen_at, addr_json, services_json";
+                       last_seen_at, relay_url, services_json";
 
 fn kind_text(kind: DeviceKind) -> &'static str {
     match kind {
@@ -64,11 +65,6 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Device> {
     let endpoint = endpoint
         .parse::<EndpointKey>()
         .map_err(|e| conversion(3, e.to_string()))?;
-    let addr = row
-        .get::<_, Option<String>>(8)?
-        .map(|json| serde_json::from_str::<DialInfo>(&json))
-        .transpose()
-        .map_err(|e| conversion(8, e.to_string()))?;
     let services = row
         .get::<_, Option<String>>(9)?
         .map(|json| serde_json::from_str::<Vec<ServiceInfo>>(&json))
@@ -84,7 +80,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Device> {
         platform: row.get(5)?,
         created_at: row.get(6)?,
         last_seen_at: row.get(7)?,
-        addr,
+        relay_url: row.get(8)?,
         services,
     })
 }
@@ -125,7 +121,7 @@ pub fn insert(
         platform,
         created_at: now,
         last_seen_at: None,
-        addr: None,
+        relay_url: None,
         services: Vec::new(),
     };
     c.execute(
@@ -202,19 +198,20 @@ pub fn set_token_hash(c: &Connection, id: &str, token_hash: &str) -> Result<()> 
     Ok(())
 }
 
+/// Records a node's sync: when, its home relay and its services.
 pub fn record_sync(
     c: &Connection,
     id: &str,
-    addr: &DialInfo,
+    relay_url: Option<&str>,
     services: &[ServiceInfo],
     now: u64,
 ) -> Result<()> {
     c.execute(
-        "UPDATE devices SET last_seen_at = ?2, addr_json = ?3, services_json = ?4 WHERE id = ?1",
+        "UPDATE devices SET last_seen_at = ?2, relay_url = ?3, services_json = ?4 WHERE id = ?1",
         params![
             id,
             now,
-            serde_json::to_string(addr).map_err(Error::internal)?,
+            relay_url,
             serde_json::to_string(services).map_err(Error::internal)?
         ],
     )?;

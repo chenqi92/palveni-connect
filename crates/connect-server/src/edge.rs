@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use palveni_connect_proto::api::{
     EdgeAdmit, EdgeAdmitReply, EdgeCredentials, EdgeHeartbeat, EdgeHeartbeatReply, EdgeJoin,
-    EdgeRelay, ErrorBody, RelayDirectory, RelayTier, TierEndpoints,
+    EdgeRelay, EdgeStats, ErrorBody, RelayDirectory, RelayTier, TierEndpoints,
 };
 use palveni_connect_proto::{EndpointKey, write_private_file};
 use serde::de::DeserializeOwned;
@@ -70,6 +70,10 @@ pub struct ControlLink {
     in_flight: Semaphore,
     /// When the control server last answered a heartbeat.
     last_heard: Mutex<Instant>,
+    /// When this edge process started.
+    started: Instant,
+    /// How long the last heartbeat took, sent along with the next one.
+    last_rtt: Mutex<Option<Duration>>,
 }
 
 impl ControlLink {
@@ -87,6 +91,8 @@ impl ControlLink {
             cache: Mutex::new(HashMap::new()),
             in_flight: Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT),
             last_heard: Mutex::new(Instant::now()),
+            started: Instant::now(),
+            last_rtt: Mutex::new(None),
         })
     }
 
@@ -248,17 +254,34 @@ impl ControlLink {
         }
     }
 
+    /// The figures this edge reports about itself: uptime, connected
+    /// clients and the round trip of its previous heartbeat.
+    fn stats(&self, relays: &Relays) -> EdgeStats {
+        let rtt = *self.last_rtt.lock().unwrap_or_else(PoisonError::into_inner);
+        EdgeStats {
+            uptime_secs: self.started.elapsed().as_secs(),
+            clients: relays.client_counts(),
+            control_rtt_ms: rtt.map(|rtt| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
     pub async fn heartbeat(
         &self,
         connected: Vec<TierEndpoints>,
+        stats: Option<EdgeStats>,
     ) -> Result<EdgeHeartbeatReply, LinkError> {
         let token = self.token().ok_or(LinkError::NotJoined)?;
         let body = EdgeHeartbeat {
             connected,
             version: VERSION.to_owned(),
+            stats,
         };
-        self.post("/v1/edge/heartbeat", &body, Some(&token), None)
-            .await
+        let sent = Instant::now();
+        let reply = self
+            .post("/v1/edge/heartbeat", &body, Some(&token), None)
+            .await?;
+        *self.last_rtt.lock().unwrap_or_else(PoisonError::into_inner) = Some(sent.elapsed());
+        Ok(reply)
     }
 }
 
@@ -434,8 +457,9 @@ fn pages(connected: Vec<TierEndpoints>) -> Vec<Vec<TierEndpoints>> {
 async fn report(relays: &Relays, link: &ControlLink) {
     let mut enabled = true;
     let mut disconnect = Vec::new();
+    let stats = link.stats(relays);
     for page in pages(relays.connected()) {
-        match link.heartbeat(page).await {
+        match link.heartbeat(page, Some(stats.clone())).await {
             Ok(reply) => {
                 enabled &= reply.enabled;
                 disconnect.extend(reply.disconnect);

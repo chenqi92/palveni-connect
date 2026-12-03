@@ -22,7 +22,8 @@
       password: 'Password',
       signIn: 'Sign in',
       signingIn: 'Signing in…',
-      loginNote: 'The web console is off unless enabled in the configuration. The safest way to use it is an SSH tunnel to a server that listens on 127.0.0.1 only.',
+      loginNote: 'The web console is off unless enabled in the configuration, and then it opens only for an hour or four at a time from the terminal console. The safest way to use it is an SSH tunnel to a server that listens on 127.0.0.1 only.',
+      consoleClosed: 'The web console closed: its time ran out or it was closed on the server. Open it again from the terminal console.',
       notAdmin: 'This account is not an administrator.',
       badLogin: 'Wrong username or password.',
       tooMany: 'Too many attempts. Try again in a few minutes.',
@@ -53,6 +54,8 @@
       statNodesSub: 'online now · {shares} shared',
       statEdges: 'Edge relays',
       statEdgesSub: 'online of {enabled} enabled',
+      statDevices: 'App devices',
+      statDevicesSub: 'active in the last 15 min',
       statRelay: 'Data relay',
       relayOffSub: 'Off by default · costs bandwidth when on',
       relayOpenSub: 'On for every account',
@@ -69,7 +72,19 @@
       secE2e: 'Tunnels are end-to-end encrypted; relays and this server only see ciphertext.',
       secRegistration: 'Self-service registration is {state}.',
       secRemote: 'Remote administration is on (you are using it). Switch it off in the configuration when you are done.',
-      secLock: 'Nodes can add a node lock: tunnels then also need a certificate from the owner, so even a compromised server cannot open them.',
+      secLock: 'Nodes can add a node lock, set from the owner\u2019s app: tunnels then also need a certificate from the owner, so even a compromised server cannot open them.',
+      secAddrs: 'This server keeps no network addresses of home nodes; apps find direct paths through the encrypted connection itself.',
+      liveRelays: 'Relays · live',
+      thisServer: 'this server',
+      clientsNow: '{n} clients',
+      upFor: 'up {d}',
+      rttTo: '{n} ms to this server',
+      notReported: 'not reported',
+      relaysClients: 'Relays · clients',
+      edgesNote: 'The number on a relay is how many clients it has connected now. RTT is the round trip between the edge and this server, measured by the edge on its own heartbeat; no latencies of apps or accounts are collected.',
+      uptime: 'Uptime',
+      rtt: 'RTT',
+      version: 'Version',
       open: 'open',
       closed: 'closed',
       role: 'Role',
@@ -200,6 +215,10 @@
       openOnTitle: 'Open the data relay to every account?',
       openOnBody: 'Every account will be able to relay traffic through this server.',
       settingsNote: 'Changes reach running relays within 15 seconds and edge relays within one heartbeat.',
+      webSetting: 'Web console',
+      webOpen: 'Open',
+      webOpenDesc: 'Open until {time} ({left} left), then it closes by itself. Close it early from the terminal console.',
+      webNote: 'This console is opened and closed only on the server: in the terminal console (Settings) or with palveni-connect settings set --web-console 1h|4h|off. While closed, /admin and the administration API answer 404.',
       saved: 'Saved',
       cancel: 'Cancel',
       confirm: 'Confirm',
@@ -208,7 +227,12 @@
       minAgo: '{n} min ago',
       hAgo: '{n} h ago',
       dAgo: '{n} d ago',
+      sAgo: '{n} s ago',
       never: 'never',
+      dur_s: '{n} s',
+      dur_m: '{n} min',
+      dur_h: '{h} h {m} min',
+      dur_d: '{d} d {h} h',
     },
     zh: {
       console: '控制台',
@@ -217,7 +241,8 @@
       password: '密码',
       signIn: '登录',
       signingIn: '正在登录…',
-      loginNote: '网页控制台默认关闭，需在配置里打开。最安全的用法：服务只监听 127.0.0.1，通过 SSH 隧道打开。',
+      loginNote: '网页控制台默认关闭，需在配置里打开；打开后也只能在终端控制台里临时开放 1 或 4 小时。最安全的用法：服务只监听 127.0.0.1，通过 SSH 隧道打开。',
+      consoleClosed: '网页控制台已关闭：开放时间已到，或已在服务器上关闭。请在终端控制台里重新开放。',
       notAdmin: '这个账号不是管理员。',
       badLogin: '用户名或密码不对。',
       tooMany: '尝试次数过多，请过几分钟再试。',
@@ -248,6 +273,8 @@
       statNodesSub: '当前在线 · 分享 {shares} 个',
       statEdges: '边缘中转',
       statEdgesSub: '在线 / 已启用 {enabled}',
+      statDevices: '客户端设备',
+      statDevicesSub: '15 分钟内活跃',
       statRelay: '数据中转',
       relayOffSub: '默认关闭 · 打开后消耗带宽',
       relayOpenSub: '对所有账号开放',
@@ -264,7 +291,19 @@
       secE2e: '隧道端到端加密，中转和本服务器只看到密文。',
       secRegistration: '自助注册：{state}。',
       secRemote: '远程管理已打开（你正在使用）。用完请在配置里关闭。',
-      secLock: '节点可以开启节点锁：隧道还需要主人签发的证书，即使服务器被攻破也打不开。',
+      secLock: '节点可以开启节点锁（在主人的 App 里设置）：隧道还需要主人签发的证书，即使服务器被攻破也打不开。',
+      secAddrs: '本服务器不保存家庭节点的网络地址；App 通过加密连接本身找到直连路径。',
+      liveRelays: '中转 · 实时',
+      thisServer: '本服务器',
+      clientsNow: '{n} 个客户端',
+      upFor: '已运行 {d}',
+      rttTo: '到本服务器 {n} ms',
+      notReported: '未上报',
+      relaysClients: '中转 · 客户端数',
+      edgesNote: '中转标签上的数字是它当前连接的客户端数。往返是边缘与本服务器之间的往返时间，由边缘在自己的心跳上测得；不收集任何 App 或账号的延迟。',
+      uptime: '运行时长',
+      rtt: '往返',
+      version: '版本',
       open: '开放',
       closed: '关闭',
       role: '角色',
@@ -395,6 +434,10 @@
       openOnTitle: '对所有账号开放数据中转？',
       openOnBody: '所有账号都能经由本服务器转发流量。',
       settingsNote: '变更在 15 秒内对运行中的中转生效，边缘中转在下一次心跳生效。',
+      webSetting: '网页控制台',
+      webOpen: '开放中',
+      webOpenDesc: '开放到 {time}（还剩 {left}），到点自动关闭。可在终端控制台里提前关闭。',
+      webNote: '网页控制台只能在服务器上开放和关闭：终端控制台的「设置」页，或 palveni-connect settings set --web-console 1h|4h|off。关闭期间 /admin 和管理接口一律返回 404。',
       saved: '已保存',
       cancel: '取消',
       confirm: '确认',
@@ -403,7 +446,12 @@
       minAgo: '{n} 分钟前',
       hAgo: '{n} 小时前',
       dAgo: '{n} 天前',
+      sAgo: '{n} 秒前',
       never: '从未',
+      dur_s: '{n} 秒',
+      dur_m: '{n} 分钟',
+      dur_h: '{h} 小时 {m} 分',
+      dur_d: '{d} 天 {h} 小时',
     },
   };
 
@@ -536,6 +584,21 @@
     return t('dAgo', { n: Math.floor(seconds / 86400) });
   }
 
+  // A heartbeat's age, in seconds under a minute.
+  function age(at) {
+    if (!at) return t('never');
+    const seconds = Math.max(0, now() - at);
+    return seconds < 60 ? t('sAgo', { n: seconds }) : ago(at);
+  }
+
+  function duration(seconds) {
+    seconds = Math.max(0, Math.floor(seconds));
+    if (seconds < 60) return t('dur_s', { n: seconds });
+    if (seconds < 3600) return t('dur_m', { n: Math.floor(seconds / 60) });
+    if (seconds < 86400) return t('dur_h', { h: Math.floor(seconds / 3600), m: Math.floor(seconds / 60) % 60 });
+    return t('dur_d', { d: Math.floor(seconds / 86400), h: Math.floor(seconds / 3600) % 24 });
+  }
+
   function when(at) {
     return new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' })
       .format(new Date(at * 1000));
@@ -570,10 +633,27 @@
       renderLogin(t('sessionEnded'));
       throw new ApiError(401, t('sessionEnded'));
     }
+    if (response.status === 404 && path.startsWith('/v1/admin/') && await consoleClosed()) {
+      // The administration API vanished: the console's time ran out or it
+      // was closed on the server.
+      clearSession();
+      renderLogin(t('consoleClosed'));
+      throw new ApiError(401, t('consoleClosed'));
+    }
     if (response.status === 204) return null;
     const data = await response.json().catch(() => null);
     if (!response.ok) throw new ApiError(response.status, (data && data.message) || response.statusText);
     return data;
+  }
+
+  // Whether the administration API is gone as a whole (rather than one
+  // object not found).
+  async function consoleClosed() {
+    const probe = await fetch('/v1/admin/settings', {
+      headers: session.token ? { Authorization: 'Bearer ' + session.token } : {},
+      cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+    }).catch(() => null);
+    return Boolean(probe && probe.status === 404);
   }
 
   function failed(error) {
@@ -590,7 +670,7 @@
     const day = 86400;
     return {
       me: { id: 'u_demo', username: 'alice', isAdmin: true, dataRelay: true },
-      settings: { registration: 'closed', dataRelayEnabled: true, dataRelayOpenToAll: false },
+      settings: { registration: 'closed', dataRelayEnabled: true, dataRelayOpenToAll: false, webConsoleUntil: now() + 3300 },
       channels: [
         ['early-access', 'First testers', true, true, false, 50, 90],
         ['friends', 'Friends and family', false, true, false, 20, 70],
@@ -627,14 +707,17 @@
         services: services.map(([id, label]) => ({ id, name: label, kind: 'http' })),
       })),
       edges: [
-        ['east-1', 'east', true, true, 6], ['west-1', 'west', true, false, 3 * 3600], ['south-1', 'south', true, null, null],
-      ].map(([name, region, enabled, online, seen], index) => ({
+        ['east-1', 'east', true, true, 6, [9, 2], 38], ['west-1', 'west', true, false, 3 * 3600, [4, 0], 112], ['south-1', 'south', true, null, null, null, null],
+      ].map(([name, region, enabled, online, seen, clients, rtt], index) => ({
         id: 'e_demo' + index, name, region, enabled, online: Boolean(online), createdAt: at(5 * day),
         lastSeenAt: seen === null ? null : at(seen), version: online === null ? null : '0.1.0',
         relays: online === null ? [] : [
           { tier: 'signal', url: `https://${name.replace('-', '')}.relay.example.com:3341/` },
           { tier: 'data', url: `https://${name.replace('-', '')}.relay.example.com:3351/` },
         ],
+        startedAt: online === null ? null : at(2 * day + 4 * 3600),
+        clients: clients ? [{ tier: 'signal', clients: clients[0] }, { tier: 'data', clients: clients[1] }] : [],
+        controlRttMs: rtt,
       })),
       audit: [
         [40, 'alice', 'edge.invite', 'e_demo2'], [20 * 60, 'grace', 'user.signup', 'ch_demo0 ci_demo4c1d9a7e'],
@@ -752,8 +835,12 @@
         },
         accounts: { total: users.length, admins: users.filter((u) => u.isAdmin).length, disabled: users.filter((u) => u.disabled).length, dataRelayAllowed: users.map(demoUser).filter((u) => u.dataRelayAllowed).length },
         nodes: { total: data.nodes.length, online: data.nodes.filter((n) => n.online).length },
-        clients: 14, shares: 3,
+        clients: 14, clientsActive: 9, shares: 3,
         edges: { total: data.edges.length, enabled: enabled.length, online: enabled.filter((e) => e.online).length },
+        localRelays: {
+          version: '0.1.0', startedAt: now() - 3 * 86400 - 5 * 3600, reportedAt: now() - 4,
+          clients: [{ tier: 'signal', clients: 14 }, { tier: 'data', clients: 3 }],
+        },
       };
     }
     throw new ApiError(404, 'not found');
@@ -973,6 +1060,7 @@
     main.append(h('div', { class: 'grid stats' },
       stat({ label: t('statAccounts'), glyph: 'accounts', value: accounts.total, sub: t('statAccountsSub', { admins: accounts.admins, disabled: accounts.disabled, devices: overview.clients }), ratio: accounts.total ? (accounts.total - accounts.disabled) / accounts.total : 0, tone: 'good' }),
       stat({ label: t('statNodes'), glyph: 'nodes', value: overview.nodes.online, small: '/ ' + overview.nodes.total, sub: t('statNodesSub', { shares: overview.shares }), ratio: overview.nodes.total ? overview.nodes.online / overview.nodes.total : 0, tone: 'good' }),
+      stat({ label: t('statDevices'), glyph: 'activity', value: overview.clientsActive ?? 0, small: '/ ' + overview.clients, sub: t('statDevicesSub'), ratio: overview.clients ? (overview.clientsActive ?? 0) / overview.clients : 0, tone: 'info' }),
       stat({ label: t('statEdges'), glyph: 'edges', value: overview.edges.online, small: '/ ' + overview.edges.enabled, sub: t('statEdgesSub', { enabled: overview.edges.enabled }), ratio: overview.edges.enabled ? overview.edges.online / overview.edges.enabled : 0, tone: 'info' }),
       stat({ label: t('statRelay'), glyph: 'relay', value: relayOn ? t('on') : t('off'), valueClass: relayOn ? 'on' : 'off', sub: relaySub, ratio: relayOn ? (settings.dataRelayOpenToAll ? 1 : accounts.total ? accounts.dataRelayAllowed / accounts.total : 0) : 0 }),
     ));
@@ -993,18 +1081,44 @@
       card(t('relayDirectory'), 'globe', relayRows.length ? h('div', { class: 'list' }, relayRows) : h('div', { class: 'empty' }, t('noRelays'))),
       card(t('recentActivity'), 'activity', activity.length ? h('div', { class: 'list' }, activity) : h('div', { class: 'empty' }, t('nothingYet')))));
 
-    const edgeRows = edges.slice(0, 6).map((edge) => h('div', { class: 'list-row' },
-      edgePill(edge), h('div', { class: 'grow' }, h('div', { class: 'title' }, edge.name, edge.region ? h('span', { class: 'tag' }, edge.region) : null)),
-      h('div', { class: 'meta' }, edge.lastSeenAt ? ago(edge.lastSeenAt) : '—')));
+    const local = overview.localRelays || { clients: [] };
+    const localLive = Boolean(local.reportedAt && now() - local.reportedAt <= 45);
+    const relayLines = [
+      relayLine(t('thisServer'), null, localLive ? pill(t('online'), 'good') : pill(t('notReported'), ''),
+        localLive ? local.clients : [], localLive ? local.startedAt : null, null, local.reportedAt),
+      ...edges.filter((edge) => edge.relays.length).slice(0, 6).map((edge) => {
+        const live = edge.enabled && edge.online;
+        return relayLine(edge.name, edge.region, edgePill(edge), live ? edge.clients || [] : [],
+          live ? edge.startedAt : null, live ? edge.controlRttMs : null, edge.lastSeenAt);
+      }),
+    ];
     const posture = [
       ['lock', t('secE2e')],
+      ['globe', t('secAddrs')],
       ['accounts', t('secRegistration', { state: settings.registration === 'open' ? t('open') : t('closed') })],
       ['alert', t('secRemote')],
       ['shield', t('secLock')],
     ].map(([glyph, text]) => h('div', { class: 'list-row' }, icon(glyph, 17), h('div', { class: 'grow' }, text)));
     main.append(h('div', { class: 'grid split' },
       card(t('security'), 'shield', h('div', { class: 'list' }, posture)),
-      card(t('edges'), 'edges', edgeRows.length ? h('div', { class: 'list' }, edgeRows) : h('div', { class: 'empty' }, t('noEdges')))));
+      card(t('liveRelays'), 'relay', h('div', { class: 'list' }, relayLines))));
+  }
+
+  // "signal 14 clients · data 3 clients" for a relay's live figures.
+  function clientSummary(clients) {
+    return (clients || []).map((entry) => t(entry.tier) + ' ' + t('clientsNow', { n: entry.clients })).join(' · ');
+  }
+
+  function relayLine(name, region, state, clients, startedAt, rttMs, reportedAt) {
+    const facts = [clientSummary(clients)];
+    if (startedAt) facts.push(t('upFor', { d: duration(now() - startedAt) }));
+    if (rttMs !== null && rttMs !== undefined) facts.push(t('rttTo', { n: rttMs }));
+    return h('div', { class: 'list-row' },
+      state,
+      h('div', { class: 'grow' },
+        h('div', { class: 'title' }, name, region ? h('span', { class: 'tag' }, region) : null),
+        h('div', { class: 'meta' }, facts.filter(Boolean).join(' · ') || '—')),
+      h('div', { class: 'meta' }, reportedAt ? age(reportedAt) : '—'));
   }
 
   function edgePill(edge) {
@@ -1220,13 +1334,22 @@
     const act = async (edge, run) => {
       try { await run(); toast(t('saved')); edgesPage(main).catch(failed); } catch (error) { failed(error); }
     };
-    const rows = edges.map((edge) => h('tr', null,
-      h('td', { class: 'name' }, edge.name),
+    const rows = edges.map((edge) => {
+      const live = edge.enabled && edge.online;
+      // The number on a relay tag: clients connected to it now.
+      const count = (tier) => {
+        const entry = live ? (edge.clients || []).find((item) => item.tier === tier) : null;
+        return entry ? ' · ' + entry.clients : '';
+      };
+      return h('tr', null,
+      h('td', { class: 'name nowrap' }, edge.name, edge.relays.length ? h('div', { class: 'dim mono' }, edge.relays[0].url.replace(/^https?:\/\//, '').replace(/\/$/, '')) : null),
       h('td', null, edge.region ? h('span', { class: 'tag' }, edge.region) : '—'),
       h('td', null, edgePill(edge)),
-      h('td', null, edge.relays.length ? h('span', { class: 'pills' }, edge.relays.map((relay) => pill(t(relay.tier), relay.tier === 'data' ? 'accent plain' : 'info plain'))) : '—'),
-      h('td', { class: 'dim' }, edge.lastSeenAt ? ago(edge.lastSeenAt) : '—'),
-      h('td', { class: 'mono dim' }, edge.relays.length ? edge.relays[0].url : ''),
+      h('td', { class: 'nowrap' }, edge.relays.length ? h('span', { class: 'pills' }, edge.relays.map((relay) => pill(t(relay.tier) + count(relay.tier), relay.tier === 'data' ? 'accent plain' : 'info plain'))) : '—'),
+      h('td', { class: 'dim nowrap' }, edge.lastSeenAt ? age(edge.lastSeenAt) : '—'),
+      h('td', { class: 'dim nowrap' }, live && edge.startedAt ? duration(now() - edge.startedAt) : '—'),
+      h('td', { class: 'num nowrap' }, live && edge.controlRttMs !== null && edge.controlRttMs !== undefined ? edge.controlRttMs + ' ms' : h('span', { class: 'dim' }, '—')),
+      h('td', { class: 'mono dim' }, edge.version || '—'),
       h('td', { class: 'actions' }, h('div', { class: 'row-actions' },
         h('button', { class: 'btn small', type: 'button', onclick: () => act(edge, () => api('PATCH', '/v1/admin/edges/' + encodeURIComponent(edge.id), { enabled: !edge.enabled })) },
           icon('power', 14), edge.enabled ? t('disable') : t('enable')),
@@ -1234,9 +1357,11 @@
           if (await confirmDialog(t('removeTitle', { name: edge.name }), t('removeBody'), true)) {
             act(edge, () => api('DELETE', '/v1/admin/edges/' + encodeURIComponent(edge.id)));
           }
-        } }, icon('trash', 14), t('remove'))))));
+        } }, icon('trash', 14), t('remove')))));
+    });
     main.append(tableCard(t('edges') + ' · ' + edges.length, 'edges',
-      [t('edge'), t('region'), t('status'), t('relays'), t('heartbeat'), t('address'), t('actions')], rows, t('noEdges')));
+      [t('edge'), t('region'), t('status'), t('relaysClients'), t('heartbeat'), t('uptime'), t('rtt'), t('version'), t('actions')], rows, t('noEdges')));
+    main.append(h('div', { class: 'callout' }, icon('info', 17), h('div', null, t('edgesNote'))));
     // Demo only: show the token dialog straight away (for screenshots).
     if (demo && new URLSearchParams(location.hash.split('?')[1] || '').has('token')) {
       showToken(main, 'south-2', 'pcj_DEMO-not-a-real-token-q8sXo4dZbN9uL5eWfGaT');
@@ -1310,7 +1435,18 @@
       row(t('openSetting'), t('openDesc'), settings.dataRelayOpenToAll,
         () => change({ dataRelayOpenToAll: !settings.dataRelayOpenToAll }, settings.dataRelayOpenToAll ? null
           : { title: t('openOnTitle'), body: t('openOnBody'), danger: false })),
-      h('div', { class: 'callout' }, icon('info', 17), h('div', null, t('settingsNote')))));
+      webConsoleRow(settings.webConsoleUntil),
+      h('div', { class: 'callout' }, icon('info', 17), h('div', null, t('settingsNote'))),
+      h('div', { class: 'callout' }, icon('alert', 17), h('div', null, t('webNote')))));
+  }
+
+  // Read only: the web console is opened and closed on the server itself.
+  function webConsoleRow(until) {
+    const left = until ? until - now() : 0;
+    const time = until ? new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-US', { timeStyle: 'short' }).format(new Date(until * 1000)) : '';
+    return h('div', { class: 'setting' },
+      h('div', { class: 'text' }, h('b', null, t('webSetting')), h('span', null, t('webOpenDesc', { time, left: duration(left) }))),
+      pill(t('webOpen'), 'warn'));
   }
 
   async function auditPage(main) {

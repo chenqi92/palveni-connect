@@ -4,10 +4,12 @@
 //! directly, so administering the server needs no network endpoint at all:
 //! there is no web front end whose bugs could let anyone in. Changes reach a
 //! running server at its next relay check (within 15 seconds) and edges
-//! within one heartbeat.
+//! within one heartbeat. Where the configuration allows the web console, it
+//! is opened here for an hour or four, and closes by itself.
 
 mod channels;
 mod draw;
+mod relays;
 pub mod svg;
 pub mod text;
 mod theme;
@@ -25,6 +27,7 @@ use ratatui::widgets::TableState;
 
 use crate::error::{Error, Result};
 use crate::ops;
+use crate::store::relay_status::{self, RelayStatus};
 use crate::store::users::{self, User};
 use crate::store::views::{self, AuditRow, Counts, NodeRow};
 use crate::store::{Store, settings};
@@ -86,6 +89,8 @@ struct Snapshot {
     audit: Vec<AuditRow>,
     /// Nodes that synced at or after this time are online.
     online_since: u64,
+    /// The running server's own relays, as it last recorded them.
+    local: Option<RelayStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +108,9 @@ enum Action {
     ToggleRegistration,
     ToggleDataRelay,
     ToggleOpenToAll,
+    /// Opens the web console for this many seconds.
+    OpenWebConsole(u64),
+    CloseWebConsole,
 }
 
 enum Modal {
@@ -127,12 +135,19 @@ enum Modal {
         code: String,
         limits: String,
     },
+    /// Open the web console for 1 or 4 hours, or close it.
+    WebConsole { choice: usize },
 }
+
+/// The choices of [`Modal::WebConsole`], in order.
+const WEB_CONSOLE_CHOICES: [Option<u64>; 3] = [Some(3600), Some(4 * 3600), None];
 
 struct App {
     store: Store,
     server_key: String,
     lang: Lang,
+    /// The configuration allows the web console (`[api] admin` and `web`).
+    web_allowed: bool,
     tab: Tab,
     tables: [TableState; 7],
     /// The selected channel's invites, and whether the arrows move in them.
@@ -145,14 +160,21 @@ struct App {
 }
 
 /// Runs the console until the operator quits, in the locale's language.
-pub fn run(store: Store, server_key: String) -> anyhow::Result<()> {
-    run_in(store, server_key, Lang::from_env())
+/// `web_allowed`: the configuration allows the web console.
+pub fn run(store: Store, server_key: String, web_allowed: bool) -> anyhow::Result<()> {
+    run_in(store, server_key, Lang::from_env(), web_allowed)
 }
 
 /// Runs the console in `lang`.
-pub fn run_in(store: Store, server_key: String, lang: Lang) -> anyhow::Result<()> {
+pub fn run_in(
+    store: Store,
+    server_key: String,
+    lang: Lang,
+    web_allowed: bool,
+) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     let mut app = App::new(store, server_key, lang);
+    app.web_allowed = web_allowed;
     let result = app.run(&mut terminal);
     ratatui::restore();
     result
@@ -169,7 +191,7 @@ fn load(store: &Store) -> Result<Snapshot> {
             .collect::<Result<Vec<_>>>()?;
         Ok(Snapshot {
             settings: Some(settings::load(c)?),
-            counts: views::counts(c, online_since)?,
+            counts: views::counts(c, online_since, now.saturating_sub(ops::ACTIVE_WINDOW_SECS))?,
             users: users::list(c)?,
             channels,
             invites,
@@ -177,6 +199,7 @@ fn load(store: &Store) -> Result<Snapshot> {
             edges: ops::edges::list(c, now)?,
             audit: views::audit(c, AUDIT_ROWS)?,
             online_since,
+            local: relay_status::get(c, relay_status::LOCAL)?,
         })
     })
 }
@@ -187,6 +210,7 @@ impl App {
             store,
             server_key,
             lang,
+            web_allowed: false,
             tab: Tab::Overview,
             tables: Default::default(),
             invite_table: TableState::default(),
@@ -218,6 +242,11 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        // Records an opening of the web console that ran out (the server
+        // does the same; whoever comes first writes the audit entry).
+        let _ = self
+            .store
+            .call_blocking(|c| ops::web_console::expire(c, unix_now()));
         match load(&self.store) {
             Ok(snapshot) => self.snapshot = snapshot,
             Err(error) => {
@@ -234,7 +263,7 @@ impl App {
             self.snapshot.channels.len(),
             self.snapshot.nodes.len(),
             self.snapshot.edges.len(),
-            3,
+            4,
             self.snapshot.audit.len(),
         ];
         for (table, len) in self.tables.iter_mut().zip(lengths) {
@@ -462,6 +491,18 @@ impl App {
                     );
                 }
                 Some(2) => self.apply(Action::ToggleOpenToAll),
+                Some(3) if self.web_allowed => {
+                    self.modal = Some(Modal::WebConsole { choice: 0 });
+                }
+                Some(3) => self.say(
+                    tr(
+                        lang,
+                        "The web console is off in connect.toml: set admin = true and web = true under [api] and restart first.",
+                        "网页控制台在 connect.toml 里是关闭的：先在 [api] 下设 admin = true 和 web = true 并重启服务。",
+                    )
+                    .to_owned(),
+                    false,
+                ),
                 _ => {}
             },
             _ => {}
@@ -472,6 +513,30 @@ impl App {
         match modal {
             Modal::Token { .. } | Modal::InviteCode { .. } => {}
             Modal::Form(form) => self.on_form_key(form, key),
+            Modal::WebConsole { mut choice } => {
+                let count = WEB_CONSOLE_CHOICES.len();
+                let chosen = match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                        choice = (choice + 1) % count;
+                        None
+                    }
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                        choice = (choice + count - 1) % count;
+                        None
+                    }
+                    KeyCode::Char('1') => Some(0),
+                    KeyCode::Char('4') => Some(1),
+                    KeyCode::Char('c' | '0') => Some(2),
+                    KeyCode::Enter | KeyCode::Char(' ') => Some(choice),
+                    _ => None,
+                };
+                match chosen.and_then(|index| WEB_CONSOLE_CHOICES.get(index)) {
+                    Some(Some(secs)) => self.apply(Action::OpenWebConsole(*secs)),
+                    Some(None) => self.apply(Action::CloseWebConsole),
+                    None => self.modal = Some(Modal::WebConsole { choice }),
+                }
+            }
             Modal::Confirm {
                 title,
                 message,
@@ -660,6 +725,27 @@ impl App {
                         lang,
                         "Saved. A running server applies it within 15 seconds.",
                         "设置已保存，运行中的服务在 15 秒内生效。",
+                    )
+                    .to_owned())
+                }
+                Action::OpenWebConsole(secs) => {
+                    let until = ops::web_console::open(c, None, *secs, now)?;
+                    let time = text::date(until);
+                    Ok(match lang {
+                        Lang::En => format!(
+                            "Web console open until {time} UTC; it closes by itself. Reach it through an SSH tunnel."
+                        ),
+                        Lang::Zh => format!(
+                            "网页控制台开放到 {time}（UTC），到点自动关闭。请通过 SSH 隧道访问。"
+                        ),
+                    })
+                }
+                Action::CloseWebConsole => {
+                    ops::web_console::close(c, None, now)?;
+                    Ok(tr(
+                        lang,
+                        "Web console closed: /admin and the administration API answer 404.",
+                        "网页控制台已关闭：/admin 和管理接口一律返回 404。",
                     )
                     .to_owned())
                 }

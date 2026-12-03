@@ -12,10 +12,14 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 use crate::policy;
 use crate::store::edges::{self, Edge};
+use crate::store::relay_status::{self, RelayStatus};
 use crate::store::{audit, settings};
 
 /// Upper bound on endpoints one heartbeat may ask about.
 pub const MAX_HEARTBEAT_ENDPOINTS: usize = 50_000;
+/// Figures beyond these are not believed (they are only displayed).
+const MAX_REPORTED_CLIENTS: u64 = 100_000_000;
+const MAX_REPORTED_RTT_MS: u64 = 600_000;
 const MAX_URL_LEN: usize = 512;
 
 pub fn invite(
@@ -99,6 +103,29 @@ pub fn heartbeat(
     }
     let version: String = beat.version.chars().take(64).collect();
     edges::heartbeat(c, &edge.id, &version, now)?;
+    if let Some(stats) = &beat.stats {
+        let mut status = RelayStatus {
+            source: edge.id.clone(),
+            version: Some(version.clone()),
+            started_at: Some(now.saturating_sub(stats.uptime_secs)),
+            reported_at: now,
+            control_rtt_ms: stats
+                .control_rtt_ms
+                .filter(|rtt| *rtt <= MAX_REPORTED_RTT_MS),
+            ..RelayStatus::default()
+        };
+        let counts: Vec<_> = stats
+            .clients
+            .iter()
+            .filter(|entry| edge.relay_url(entry.tier).is_some())
+            .map(|entry| palveni_connect_proto::api::TierClients {
+                tier: entry.tier,
+                clients: entry.clients.min(MAX_REPORTED_CLIENTS),
+            })
+            .collect();
+        status.set_clients(&counts);
+        relay_status::record(c, &status)?;
+    }
     if !edge.enabled {
         return Ok(EdgeHeartbeatReply {
             enabled: false,
@@ -153,8 +180,20 @@ pub fn admit(
     policy::relay_admission(c, &settings, &current, request.tier, &request.endpoint, now)
 }
 
+/// Every edge with the figures of its latest heartbeat.
 pub fn list(c: &Connection, now: u64) -> Result<Vec<EdgeView>> {
-    Ok(edges::list(c)?.iter().map(|edge| edge.view(now)).collect())
+    edges::list(c)?
+        .iter()
+        .map(|edge| {
+            let mut view = edge.view(now);
+            if let Some(status) = relay_status::get(c, &edge.id)? {
+                view.started_at = status.started_at;
+                view.clients = status.clients();
+                view.control_rtt_ms = status.control_rtt_ms;
+            }
+            Ok(view)
+        })
+        .collect()
 }
 
 fn find(c: &Connection, id_or_name: &str) -> Result<Edge> {
@@ -195,6 +234,7 @@ pub fn patch(
 pub fn remove(c: &Connection, actor_id: Option<&str>, edge: &str, now: u64) -> Result<()> {
     let edge = find(c, edge)?;
     edges::remove(c, &edge.id)?;
+    relay_status::remove(c, &edge.id)?;
     audit(c, now, actor_id, "edge.remove", &edge.id)?;
     Ok(())
 }

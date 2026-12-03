@@ -1,5 +1,7 @@
 //! The web console at `/admin`. Served only with `[api] web` (which needs
-//! `[api] admin`); otherwise these paths do not exist.
+//! `[api] admin`), and then only while the operator has opened it on the
+//! server for a while (`crate::ops::web_console`); otherwise these paths do
+//! not exist.
 //!
 //! The console is three static files compiled into the binary. It loads
 //! nothing from elsewhere, runs no inline code, and talks only to this API
@@ -37,9 +39,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/icon.svg", get(icon))
 }
 
-fn serve(state: &AppState, content_type: &'static str, body: &'static str) -> Response {
-    if !state.web_console {
-        return ApiError(Error::NotFound).into_response();
+async fn serve(state: &AppState, content_type: &'static str, body: &'static str) -> Response {
+    match state.web_console_reachable().await {
+        Ok(true) => {}
+        Ok(false) => return ApiError(Error::NotFound).into_response(),
+        Err(error) => return ApiError(error).into_response(),
     }
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
@@ -69,17 +73,17 @@ fn serve(state: &AppState, content_type: &'static str, body: &'static str) -> Re
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> Response {
-    serve(&state, "text/html; charset=utf-8", INDEX)
+    serve(&state, "text/html; charset=utf-8", INDEX).await
 }
 
 async fn styles(State(state): State<Arc<AppState>>) -> Response {
-    serve(&state, "text/css; charset=utf-8", STYLES)
+    serve(&state, "text/css; charset=utf-8", STYLES).await
 }
 
 async fn script(State(state): State<Arc<AppState>>) -> Response {
-    serve(&state, "text/javascript; charset=utf-8", SCRIPT)
+    serve(&state, "text/javascript; charset=utf-8", SCRIPT).await
 }
 
 async fn icon(State(state): State<Arc<AppState>>) -> Response {
-    serve(&state, "image/svg+xml", ICON)
+    serve(&state, "image/svg+xml", ICON).await
 }
