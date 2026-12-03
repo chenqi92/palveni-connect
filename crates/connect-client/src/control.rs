@@ -4,9 +4,10 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use palveni_connect_proto::api::{
-    AdminCreateUser, AdminUserPatch, AdminUserView, Challenge, Credentials, DeviceView, EdgeInvite,
-    EdgeInviteReply, EdgePatch, EdgeView, EnrollApprove, EnrollKey, ErrorBody, GrantReply,
-    GrantRequest, LinkedIdentity, NodeView, RegisterDevice, ServerInfo, Session, Settings,
+    AdminCreateUser, AdminUserPatch, AdminUserView, Challenge, ChannelCreate, ChannelPatch,
+    ChannelView, Credentials, DeviceView, EdgeInvite, EdgeInviteReply, EdgePatch, EdgeView,
+    EnrollApprove, EnrollKey, ErrorBody, GrantReply, GrantRequest, InviteCreate, InviteCreated,
+    InviteView, LinkedIdentity, NodeView, RegisterDevice, ServerInfo, Session, Settings,
     SettingsPatch, ShareRequest, ShareView, TicketExchange, UserView,
 };
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
@@ -195,6 +196,7 @@ impl ControlApi {
         let body = Credentials {
             username: username.to_owned(),
             password: password.to_owned(),
+            invite_code: None,
         };
         let session: Session = self
             .call(Method::POST, "/v1/auth/login", Some(&body))
@@ -203,10 +205,24 @@ impl ControlApi {
         Ok(session)
     }
 
-    pub async fn sign_up(&self, username: &str, password: &str) -> Result<Session, ClientError> {
+    /// Creates an account and signs it in. `invite_code` is a registration
+    /// channel's code: required while the server's registration is closed
+    /// (see [`ServerInfo::invites`]), optional while it is open, where it
+    /// puts the account in that channel. Every unusable code is refused
+    /// with the same 403 answer.
+    pub async fn sign_up(
+        &self,
+        username: &str,
+        password: &str,
+        invite_code: Option<&str>,
+    ) -> Result<Session, ClientError> {
         let body = Credentials {
             username: username.to_owned(),
             password: password.to_owned(),
+            invite_code: invite_code
+                .map(str::trim)
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned),
         };
         let session: Session = self
             .call(Method::POST, "/v1/auth/register", Some(&body))
@@ -369,6 +385,52 @@ impl ControlApi {
     ) -> Result<AdminUserView, ClientError> {
         let path = format!("/v1/admin/users/{}", check_id(user_id)?);
         self.call(Method::PATCH, &path, Some(patch)).await
+    }
+
+    pub async fn admin_channels(&self) -> Result<Vec<ChannelView>, ClientError> {
+        self.call::<(), _>(Method::GET, "/v1/admin/channels", None)
+            .await
+    }
+
+    pub async fn admin_create_channel(
+        &self,
+        request: &ChannelCreate,
+    ) -> Result<ChannelView, ClientError> {
+        self.call(Method::POST, "/v1/admin/channels", Some(request))
+            .await
+    }
+
+    /// `channel` is a channel id or name.
+    pub async fn admin_update_channel(
+        &self,
+        channel: &str,
+        patch: &ChannelPatch,
+    ) -> Result<ChannelView, ClientError> {
+        let path = format!("/v1/admin/channels/{}", check_id(channel)?);
+        self.call(Method::PATCH, &path, Some(patch)).await
+    }
+
+    pub async fn admin_channel_invites(
+        &self,
+        channel: &str,
+    ) -> Result<Vec<InviteView>, ClientError> {
+        let path = format!("/v1/admin/channels/{}/invites", check_id(channel)?);
+        self.call::<(), _>(Method::GET, &path, None).await
+    }
+
+    /// The reply carries the code; the server keeps only its hash.
+    pub async fn admin_create_invite(
+        &self,
+        channel: &str,
+        request: &InviteCreate,
+    ) -> Result<InviteCreated, ClientError> {
+        let path = format!("/v1/admin/channels/{}/invites", check_id(channel)?);
+        self.call(Method::POST, &path, Some(request)).await
+    }
+
+    pub async fn admin_revoke_invite(&self, invite_id: &str) -> Result<(), ClientError> {
+        let path = format!("/v1/admin/invites/{}", check_id(invite_id)?);
+        self.call_empty::<()>(Method::DELETE, &path, None).await
     }
 
     pub async fn admin_edges(&self) -> Result<Vec<EdgeView>, ClientError> {

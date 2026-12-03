@@ -1,8 +1,9 @@
 //! Multi-tenant isolation and relay entitlement, against an in-memory database.
 
 use palveni_connect_proto::api::{
-    AdminUserPatch, DeviceKind, DialInfo, EnrollStart, GrantRequest, NodeCredentials, NodeSync,
-    RegisterDevice, RelayDirectory, RelayInfo, ServiceInfo, SettingsPatch, ShareRequest,
+    AdminUserPatch, DataRelayMode, DeviceKind, DialInfo, EnrollStart, GrantRequest,
+    NodeCredentials, NodeSync, RegisterDevice, RelayDirectory, RelayInfo, ServiceInfo,
+    SettingsPatch, ShareRequest,
 };
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{SecretIdentity, ServiceScope, verify_grant};
@@ -13,7 +14,7 @@ use crate::ops::identities;
 use crate::policy::{RelayTier, relay_admission};
 use crate::store::{Store, challenges, settings, users};
 
-const NOW: u64 = 1_800_000_000;
+pub(super) const NOW: u64 = 1_800_000_000;
 
 fn relay_info(url: &str) -> RelayInfo {
     RelayInfo {
@@ -23,14 +24,14 @@ fn relay_info(url: &str) -> RelayInfo {
     }
 }
 
-struct World {
-    store: Store,
-    server: SecretIdentity,
-    relays: RelayDirectory,
+pub(super) struct World {
+    pub(super) store: Store,
+    pub(super) server: SecretIdentity,
+    pub(super) relays: RelayDirectory,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             store: Store::open_in_memory().unwrap(),
             server: SecretIdentity::from_secret_bytes(&[1; 32]),
@@ -41,19 +42,19 @@ impl World {
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
         self.store.call_blocking(|c| Ok(f(c))).unwrap()
     }
 
-    fn user(&self, name: &str) -> User {
+    pub(super) fn user(&self, name: &str) -> User {
         self.with(|c| users::insert(c, name, "$argon2id$v=19$unused", false, NOW).unwrap())
     }
 
-    fn reload(&self, user: &User) -> User {
+    pub(super) fn reload(&self, user: &User) -> User {
         self.with(|c| users::by_id(c, &user.id).unwrap().unwrap())
     }
 
-    fn client(&self, user: &User, seed: u8) -> (SecretIdentity, DeviceView) {
+    pub(super) fn client(&self, user: &User, seed: u8) -> (SecretIdentity, DeviceView) {
         let identity = SecretIdentity::from_secret_bytes(&[seed; 32]);
         let view = self.with(|c| {
             let (challenge, _) =
@@ -70,7 +71,7 @@ impl World {
         (identity, view)
     }
 
-    fn node(&self, owner: &User, seed: u8) -> (SecretIdentity, NodeCredentials) {
+    pub(super) fn node(&self, owner: &User, seed: u8) -> (SecretIdentity, NodeCredentials) {
         let identity = SecretIdentity::from_secret_bytes(&[seed; 32]);
         let credentials = self.with(|c| {
             let (key, _) = create_enroll_key(c, owner, NOW).unwrap();
@@ -100,7 +101,7 @@ impl World {
         (identity, credentials)
     }
 
-    fn grant(
+    pub(super) fn grant(
         &self,
         user: &User,
         node_id: &str,
@@ -116,7 +117,7 @@ impl World {
         })
     }
 
-    fn sync_revocations(&self, token: &str, cursor: u64) -> NodeSyncReply {
+    pub(super) fn sync_revocations(&self, token: &str, cursor: u64) -> NodeSyncReply {
         self.with(|c| {
             let (node, owner) = node_for_token(c, token).unwrap().unwrap();
             let sync = NodeSync {
@@ -128,7 +129,7 @@ impl World {
         })
     }
 
-    fn admit(&self, tier: RelayTier, identity: &SecretIdentity) -> bool {
+    pub(super) fn admit(&self, tier: RelayTier, identity: &SecretIdentity) -> bool {
         self.with(|c| {
             let settings = settings::load(c).unwrap();
             let current = current_relays(c, &self.relays, &settings, NOW).unwrap();
@@ -136,7 +137,7 @@ impl World {
         })
     }
 
-    fn settings(&self, patch: SettingsPatch) {
+    pub(super) fn settings(&self, patch: SettingsPatch) {
         let admin = self.user(&format!("admin{}", rand_suffix()));
         self.with(|c| update_settings(c, Some(&admin.id), &patch, NOW).unwrap());
     }
@@ -597,10 +598,10 @@ fn disabling_an_account_cuts_both_directions() {
     let bob = world.user("bob");
     let admin = world.user("root");
     world.with(|c| {
-        users::patch(
+        users::update(
             c,
             &admin.id,
-            &AdminUserPatch {
+            &users::Changes {
                 is_admin: Some(true),
                 ..Default::default()
             },
@@ -657,10 +658,10 @@ fn the_last_administrator_stays() {
     let world = World::new();
     let admin = world.user("root");
     world.with(|c| {
-        users::patch(
+        users::update(
             c,
             &admin.id,
-            &AdminUserPatch {
+            &users::Changes {
                 is_admin: Some(true),
                 ..Default::default()
             },
@@ -762,7 +763,10 @@ fn accounts_have_device_quotas() {
     assert!(matches!(result, Err(Error::Conflict(_))));
 }
 
-fn provider(signup: bool, relay: bool) -> (crate::config::IdentityProvider, SecretIdentity) {
+pub(super) fn provider(
+    signup: bool,
+    relay: bool,
+) -> (crate::config::IdentityProvider, SecretIdentity) {
     let key = SecretIdentity::from_secret_bytes(&[77; 32]);
     let provider = crate::config::IdentityProvider {
         id: "primuse-ai".into(),
@@ -771,11 +775,12 @@ fn provider(signup: bool, relay: bool) -> (crate::config::IdentityProvider, Secr
         audience: "palveni-connect".into(),
         allow_signup: signup,
         relay_from_ticket: relay,
+        channel: None,
     };
     (provider, key)
 }
 
-fn ticket_claims(
+pub(super) fn ticket_claims(
     sub: &str,
     jti: &str,
     relay: Option<bool>,
@@ -809,12 +814,14 @@ fn provider_tickets_sign_in_once_each_and_follow_the_ticket() {
     assert!(first.user.username.starts_with("primuse-ai-"));
     let user = world.with(|c| users::by_id(c, &first.user.id).unwrap().unwrap());
     assert_eq!(user.password_hash, identities::NO_PASSWORD);
-    assert!(user.data_relay_allowed);
+    assert_eq!(user.data_relay_mode, DataRelayMode::On);
+    assert!(user.channel_id.is_none());
 
-    // The same identity comes back to the same account; a downgrade removes relay.
+    // The same identity comes back to the same account; a ticket without
+    // the grant hands the decision back to the channel.
     let again = exchange(&with_signup, ticket_claims("acct-1", "t2", Some(false))).unwrap();
     assert_eq!(again.user.id, first.user.id);
-    assert!(!world.reload(&user).data_relay_allowed);
+    assert_eq!(world.reload(&user).data_relay_mode, DataRelayMode::Inherit);
 
     // A ticket works once.
     assert!(matches!(

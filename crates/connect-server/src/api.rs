@@ -386,12 +386,13 @@ impl FromRequestParts<Arc<AppState>> for EdgeAuth {
 
 async fn info(State(state): Shared) -> AppResult<Json<ServerInfo>> {
     let own = state.relays.clone();
-    let (current, relays) = state
+    let (current, relays, invites) = state
         .store
         .call(move |c| {
             let current = settings::load(c)?;
             let relays = ops::current_relays(c, &own, &current, unix_now())?;
-            Ok((current, relays))
+            let invites = crate::store::channels::any_accepts_signups(c)?;
+            Ok((current, relays, invites))
         })
         .await?;
     Ok(Json(ServerInfo {
@@ -399,36 +400,53 @@ async fn info(State(state): Shared) -> AppResult<Json<ServerInfo>> {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         registration: current.registration,
         relays,
+        invites,
     }))
 }
 
+/// Sign-up. While registration is closed only an invite code opens an
+/// account; while it is open a code is optional and picks the channel.
 async fn register(
     State(state): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<Credentials>,
 ) -> AppResult<Json<Session>> {
+    let invite_code = body
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned);
     let mode = state.store.call(|c| settings::load(c)).await?.registration;
-    if mode != RegistrationMode::Open {
+    if mode != RegistrationMode::Open && invite_code.is_none() {
         return Err(Error::forbidden("registration is closed on this server").into());
     }
     users::validate_username(&body.username)?;
     users::validate_password(&body.password)?;
+    // Attempts count before the code is checked, so concurrent guesses
+    // cannot all slip past the limits: per address, and for codes also
+    // across every address together.
     state
         .address_limiter
         .attempt(&client_address(&state, &headers, peer))?;
+    if let Some(code) = invite_code.clone() {
+        state.global_code_limiter.attempt(GLOBAL_CODE_FAILURES)?;
+        // A bad code is turned away before the password is hashed.
+        state
+            .store
+            .call(move |c| ops::channels::check_invite(c, &code, unix_now()))
+            .await?;
+    }
     let hash = hash_password(body.password).await?;
+    let (username, code) = (body.username, invite_code.clone());
     let session = state
         .store
-        .call(move |c| {
-            let now = unix_now();
-            let tx = c.transaction()?;
-            let user = users::insert(&tx, &body.username, &hash, false, now)?;
-            let session = ops::open_session(&tx, &user, now)?;
-            tx.commit()?;
-            Ok(session)
-        })
+        .call(move |c| ops::channels::sign_up(c, &username, &hash, code.as_deref(), unix_now()))
         .await?;
+    if invite_code.is_some() {
+        state.global_code_limiter.refund(GLOBAL_CODE_FAILURES);
+    }
     Ok(Json(session))
 }
 

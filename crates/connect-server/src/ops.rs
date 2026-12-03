@@ -5,10 +5,10 @@
 //! hashing happens before these functions are called.
 
 use palveni_connect_proto::api::{
-    DeviceKind, DeviceView, EnrollPollResult, EnrollStart, EnrollStarted, EnrollStatus,
-    EnrollWithKey, GrantReply, GrantRequest, NodeCredentials, NodeDial, NodeSync, NodeSyncReply,
-    NodeView, RegisterDevice, RelayDirectory, RelayInfo, RelayTier, Session, Settings,
-    SettingsPatch, ShareRequest, ShareView, UserView,
+    DataRelayMode, DeviceKind, DeviceView, EnrollPollResult, EnrollStart, EnrollStarted,
+    EnrollStatus, EnrollWithKey, GrantReply, GrantRequest, NodeCredentials, NodeDial, NodeSync,
+    NodeSyncReply, NodeView, RegisterDevice, RelayDirectory, RelayInfo, RelayTier, Session,
+    Settings, SettingsPatch, ShareRequest, ShareView, UserView,
 };
 use palveni_connect_proto::grant::GRANT_VERSION;
 use palveni_connect_proto::proof::{ProofPurpose, verify_proof};
@@ -640,7 +640,8 @@ pub fn patch_user(
             "the last active administrator cannot be removed",
         ));
     }
-    let after = users::patch(&tx, user_id, patch)?;
+    let changes = user_changes(&tx, patch)?;
+    let after = users::update(&tx, user_id, &changes)?;
     if after.disabled && !before.disabled {
         sessions::delete_for_user(&tx, &after.id)?;
         policy::revoke_user_everywhere(&tx, &after.id, now)?;
@@ -660,6 +661,37 @@ pub fn patch_user(
     )?;
     tx.commit()?;
     Ok(after)
+}
+
+/// Resolves an administrator's patch: the channel by id or name, and the old
+/// yes/no allowance (yes is `on`, no is `inherit`) unless a mode is given.
+fn user_changes(
+    c: &Connection,
+    patch: &palveni_connect_proto::api::AdminUserPatch,
+) -> Result<users::Changes> {
+    let data_relay_mode = patch.data_relay_mode.or(patch.data_relay_allowed.map(|on| {
+        if on {
+            DataRelayMode::On
+        } else {
+            DataRelayMode::Inherit
+        }
+    }));
+    let channel_id = match &patch.channel {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(name)) if name.trim().is_empty() => Some(None),
+        Some(Some(name)) => {
+            let channel = crate::store::channels::find(c, name)?
+                .ok_or_else(|| Error::invalid(format!("there is no channel `{name}`")))?;
+            Some(Some(channel.id))
+        }
+    };
+    Ok(users::Changes {
+        disabled: patch.disabled,
+        is_admin: patch.is_admin,
+        data_relay_mode,
+        channel_id,
+    })
 }
 
 // ----------------------------------------------------------------- relays
@@ -709,6 +741,9 @@ pub fn prune(c: &Connection, now: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod channel_tests;
+pub mod channels;
 pub mod edges;
 pub mod identities;
 #[cfg(test)]

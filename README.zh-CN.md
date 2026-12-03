@@ -16,7 +16,8 @@
 Palveni Connect 是一个可以自己部署的小型连接服务，只做一件事：让 [Primuse](https://github.com/chenqi92/primuse) 这类 App 在外面也能打开家里的 Navidrome、Jellyfin、SMB、WebDAV。不需要在路由器上开端口，服务运营方也看不到传输的内容。
 
 - **点对点优先**：网络允许时，App 和家庭节点基于 QUIC（[iroh](https://github.com/n0-computer/iroh)）直接通信，中转只负责帮忙建立连接。
-- **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建立连接。全速的"数据中转"要运营方打开，并给账号开额度才能用。
+- **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建立连接。全速的"数据中转"要运营方打开，并给注册渠道或账号开额度才能用。
+- **凭邀请码注册**：默认不开放注册。管理员建好注册渠道，把渠道的邀请码发出去；每个渠道有自己的账号上限和数据中转策略，单个账号还能另行设置。
 - **账号与按服务分享**：节点用节点上显示的代码或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
 - **多地区边缘中转**：新中转用一次性令牌加入；每个端点实测到所有中转的延迟，自动挂在最近的那个上。
 - **服务端碰不到你的内容**：隧道端到端加密。可选的"节点锁"让节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。
@@ -40,6 +41,7 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 | 终端管理界面（`palveni-connect console`） | 网页管理界面（默认关闭） |
 |---|---|
 | ![账号](assets/screenshots/console-accounts-zh.svg) | ![账号](assets/screenshots/web-accounts.png) |
+| ![注册渠道](assets/screenshots/console-channels-zh.svg) | ![注册渠道](assets/screenshots/web-channels.png) |
 | ![边缘中转](assets/screenshots/console-edges-zh.svg) | ![边缘中转](assets/screenshots/web-edges.png) |
 | ![邀请边缘中转](assets/screenshots/console-invite-zh.svg) | ![登录](assets/screenshots/web-login.png) |
 
@@ -109,7 +111,7 @@ flowchart LR
 **两级中转**：
 
 - 信令中转接受所有已注册的端点，每条连接默认限速 8 KiB/s，够建连、远不够传音视频。
-- 数据中转只接受有额度的账号；节点主人有额度时，被分享的人访问这个节点也能用，用的是节点主人的额度。数据中转还要运营方打开开关才生效。
+- 数据中转只接受有额度的账号（账号自己的，或所在注册渠道给的）；节点主人有额度时，被分享的人访问这个节点也能用，用的是节点主人的额度。数据中转还要运营方打开开关才生效。
 - 授权里带一个 `relay` 标记。没有这个标记时，节点只在直连建立后才转发数据。
 - 有额度的节点只挂在数据中转上，并被挡在信令中转之外。
 
@@ -181,7 +183,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 
 - [`apple/PalveniConnect`](apple/PalveniConnect) 是建在同一个 Rust 客户端上的 Swift 包（iOS 16、macOS 13、tvOS 16），绑定由 UniFFI 生成；XCFramework 用 `scripts/build-xcframework.sh` 在 Mac 上构建。
 - `ConnectClient` 负责登录、设备、节点和分享。`ConnectClient.serve` 返回 `ServiceEndpoint`：每个节点和服务一个本机回环端口，进程存活期间不变，带 `warmUp()`、`path()` 和 `stop()`。
-- `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里。
+- `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里；`signIn(…)` 和 `signUp(…, inviteCode:…)` 负责登录或注册、注册本机设备并把两者存好。`serverInfo().invites` 告诉 App 要不要显示邀请码输入框。
 - 访问 HTTPS 服务时连本机回环端口，证书按服务自己的主机名校验。
 
 **节点锁**：节点开了锁时，设备还需要主人用锁密钥签的证书，签发命令是 `palveni-connect-cli lock sign --key lock.key --device <设备公钥>`。App 通过 `Connector::set_certificates` 带上证书。
@@ -225,13 +227,54 @@ PALVENI_NODE_ENROLL_KEY=pck_... docker compose -f deploy/compose.yaml --profile 
 palveni-connect console                          # 终端管理界面，在服务器上运行
 palveni-connect user add --admin admin           # 密码在提示时输入，或用 PALVENI_CONNECT_PASSWORD
 palveni-connect settings set --data-relay true   # 数据中转总开关，默认关
-palveni-connect user set alice --data-relay true # 给某个账号开额度
+palveni-connect user set alice --data-relay on   # on、off，或 inherit（跟随渠道）
+palveni-connect channel add early-access --max-accounts 50
+palveni-connect channel invite early-access --uses 10 --days 30
 palveni-connect edge invite east-1 --region east # 生成边缘中转的一次性加入令牌
 palveni-connect edge list
 palveni-connect key                              # 节点固定的授权签名公钥
 ```
 
 这些命令直接操作数据库，服务运行时也能用；运行中的服务在 15 秒内感知变化。
+
+### 账号、注册渠道与邀请码
+
+默认不开放注册，谁都不能自己建账号。账号有三个来源：
+
+1. **管理员**：`user add`、两个管理界面，或管理接口。
+2. **邀请码**：在 App 里用某个*注册渠道*的邀请码注册，账号归入这个渠道。
+3. **身份服务**：`[[identity_provider]]` 打开 `allow_signup` 后，第一次用受信任服务的票据登录时自动建账号；再写上 `channel = "<渠道名>"`，这些账号就归入该渠道（见 [`deploy/connect.toml`](deploy/connect.toml)）。
+
+`settings set --registration open` 开放注册后，谁都能注册；邀请码可填可不填，填了就进入对应渠道。
+
+渠道替它名下的账号决定两件事：能不能再进新账号（注册开关、可选的账号上限、是否停用），以及能不能用数据中转：
+
+```sh
+palveni-connect channel add early-access --max-accounts 50 --note "First testers"
+palveni-connect channel invite early-access --uses 10 --days 30   # 打印邀请码，只这一次
+palveni-connect channel invites early-access     # 编号、已用次数、上限、到期和状态；不含邀请码本身
+palveni-connect channel revoke ci_…              # 按编号作废
+palveni-connect channel set early-access --data-relay true        # 渠道里「跟随渠道」的账号可用数据中转
+palveni-connect channel set early-access --signup false           # 暂停新注册，已有账号不受影响
+palveni-connect channel set early-access --disabled true          # 不再注册、不再给数据中转，账号照常用
+palveni-connect channel set early-access --max-accounts none
+palveni-connect user set dave --channel early-access              # 或 --channel none
+palveni-connect channel list
+```
+
+**邀请码**形如 `7QK2-M9XD-4TPA`：12 位 Crockford base32（60 位随机数），在手机上也好输入；不区分大小写，空格和连字符可有可无，O、I、L 分别当作 0、1、1。邀请码只在生成时显示一次，服务器只保存它的 SHA-256 哈希。邀请码可用的条件是：没有作废、没有过期、还有剩余次数，且所在渠道启用、开着注册、没到账号上限。任何一条不满足，得到的回答都一样，别人无法借此探出邀请码的状态；具体原因只写进审计记录。注册请求在核对邀请码之前就计数限速（按来源地址，以及所有地址合计），次数的扣减和建账号在同一个事务里完成。App 读 `GET /v1/info` 里的 `invites`（有启用且开着注册的渠道时为 true）决定是否显示邀请码输入框，注册时把邀请码作为 `inviteCode` 随 `POST /v1/auth/register` 一起发送。
+
+**按渠道、按账号控制数据中转**。总开关打开时，由每个账号的模式决定：
+
+| 账号模式 | 能否用数据中转 |
+|---|---|
+| `inherit`（默认，跟随渠道） | 所在渠道给（渠道存在、启用、`--data-relay true`），或打开了「对所有账号开放」时可以 |
+| `on` | 可以，不管渠道怎么设 |
+| `off` | 不可以，不管渠道和「对所有账号开放」怎么设 |
+
+渠道的变更和账号的变更生效方式相同：运行中的中转在 15 秒内重新核对（通过管理接口修改时立即核对），节点在下一次同步时搬到或离开数据中转，新签的授权按新结果。分享出去的节点仍然用节点主人的额度。旧数据库会原地迁移：原来有额度的账号变为 `on`，其余为 `inherit`。打开 `relay_from_ticket` 时，票据给了中转就把账号设为 `on`，没给就设回 `inherit`；管理员设为 `off` 的账号保持关闭。
+
+打开 `[api] admin = true` 后，管理员也能通过 HTTP 做同样的事：`GET`/`POST /v1/admin/channels`、`PATCH /v1/admin/channels/{编号或名称}`、`GET`/`POST /v1/admin/channels/{编号或名称}/invites`、`DELETE /v1/admin/invites/{编号}`（作废），以及在 `PATCH /v1/admin/users/{id}` 里设置 `channel` 和 `dataRelayMode`。
 
 网页管理界面默认关闭。要用时需同时打开两个开关，并通过 SSH 隧道访问，不要暴露在公网：
 
@@ -264,7 +307,7 @@ ssh -L 7270:127.0.0.1:7270 你的服务器   # 然后打开 http://127.0.0.1:727
 5. **攻击面**：
    - 远程管理接口和网页界面默认关闭，管理通过 SSH 在终端界面里进行。
    - 容器以非 root 用户、只读根文件系统、不带任何 capability 运行。
-   - 登录、注册、代码批准、设备注册都按账号和来源地址限速，密码哈希的并发数有上限。
+   - 登录、注册、邀请码、代码批准、设备注册都按账号和来源地址限速，邀请码还有全局限速，密码哈希的并发数有上限。
 6. **应急处置**：
    1. 停掉控制端，删除 `server.key`（会自动生成新的）。
    2. 重新加入各个节点（它们固定的是旧密钥）。

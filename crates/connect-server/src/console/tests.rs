@@ -1,14 +1,16 @@
 use palveni_connect_proto::api::{
-    DeviceKind, DialInfo, EdgeRelay, RelayTier, ServiceInfo, ShareRequest,
+    ChannelCreate, ChannelPatch, DeviceKind, DialInfo, EdgeRelay, InviteCreate, InviteState,
+    RelayTier, ServiceInfo, ShareRequest,
 };
 use palveni_connect_proto::{SecretIdentity, ServiceScope};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
+use super::channels::Form;
 use super::text::{ago, date};
 use super::theme::{banner, banner_width, gradient};
 use super::*;
-use crate::store::{devices, edges};
+use crate::store::{channels as channel_store, devices, edges};
 
 fn service(id: &str, name: &str, kind: &str) -> ServiceInfo {
     ServiceInfo {
@@ -43,11 +45,68 @@ fn sample_store() -> Store {
                 )?);
             }
             let allow = AdminUserPatch {
-                data_relay_allowed: Some(true),
+                data_relay_mode: Some(DataRelayMode::On),
                 ..AdminUserPatch::default()
             };
             ops::patch_user(c, None, &people[0].id, &allow, now - 30 * day)?;
-            ops::patch_user(c, None, &people[3].id, &allow, now - 12 * day)?;
+
+            // Registration channels: early testers get the data relay,
+            // friends do not (one of them is switched off by hand).
+            for (name, note, relay, max, age) in [
+                ("early-access", Some("First testers"), true, Some(50), 90),
+                ("friends", Some("Friends and family"), false, Some(20), 70),
+                ("partners", None, false, None, 30),
+            ] {
+                let request = ChannelCreate {
+                    name: name.into(),
+                    note: note.map(str::to_owned),
+                    data_relay: relay,
+                    max_accounts: max,
+                };
+                ops::channels::create(c, None, &request, now - age * day)?;
+            }
+            let disable_channel = ChannelPatch {
+                disabled: Some(true),
+                ..ChannelPatch::default()
+            };
+            ops::channels::patch(c, None, "partners", &disable_channel, now - 4 * day)?;
+            for (person, channel) in [
+                (3, "early-access"),
+                (4, "early-access"),
+                (1, "friends"),
+                (5, "friends"),
+            ] {
+                let join = AdminUserPatch {
+                    channel: Some(Some(channel.into())),
+                    ..AdminUserPatch::default()
+                };
+                ops::patch_user(c, None, &people[person].id, &join, now - 10 * day)?;
+            }
+            let off = AdminUserPatch {
+                data_relay_mode: Some(DataRelayMode::Off),
+                ..AdminUserPatch::default()
+            };
+            ops::patch_user(c, None, &people[5].id, &off, now - day)?;
+            for (channel, uses, max_uses, days, age, revoke) in [
+                ("early-access", 3, Some(10), Some(30), 2, false),
+                ("early-access", 5, Some(5), None, 40, false),
+                ("early-access", 0, None, Some(30), 45, false),
+                ("early-access", 1, Some(20), None, 60, true),
+                ("friends", 2, None, None, 20, false),
+            ] {
+                let request = InviteCreate {
+                    max_uses,
+                    valid_days: days,
+                };
+                let created =
+                    ops::channels::create_invite(c, None, channel, &request, now - age * day)?;
+                for _ in 0..uses {
+                    channel_store::use_invite(c, &created.invite.id, now - age * day + 60)?;
+                }
+                if revoke {
+                    ops::channels::revoke_invite(c, None, &created.invite.id, now - 3 * day)?;
+                }
+            }
             let disable = AdminUserPatch {
                 disabled: Some(true),
                 ..AdminUserPatch::default()
@@ -60,7 +119,7 @@ fn sample_store() -> Store {
                 SecretIdentity::from_secret_bytes(&[seed; 32]).public()
             };
             let relay = DialInfo {
-                relay_url: Some("https://hk1.relay.example.com/".into()),
+                relay_url: Some("https://east1.relay.example.com/".into()),
                 direct_addrs: Vec::new(),
             };
             let nodes = [
@@ -174,6 +233,16 @@ fn sample_store() -> Store {
                 ..SettingsPatch::default()
             };
             ops::update_settings(c, None, &on, now - 2 * day)?;
+            // The history above was written out of order; a real server
+            // writes it as it happens.
+            c.execute_batch(
+                "CREATE TEMP TABLE history AS SELECT at, user_id, action, detail FROM audit
+                    ORDER BY at, seq;
+                 DELETE FROM audit;
+                 INSERT INTO audit (at, user_id, action, detail)
+                    SELECT at, user_id, action, detail FROM history ORDER BY rowid;
+                 DROP TABLE history;",
+            )?;
             Ok(())
         })
         .unwrap();
@@ -204,13 +273,30 @@ fn modals(lang: Lang) -> Vec<Modal> {
             danger: false,
         },
         Modal::InviteEdge {
-            name: "sg-1".into(),
-            region: "sg".into(),
+            name: "south-2".into(),
+            region: "south".into(),
             focus: 1,
         },
         Modal::Token {
-            edge: "sg-1".into(),
+            edge: "south-2".into(),
             token: "pcj_3tq2v6hYp0Jm7cR1kq8sXo4dZbN9uL5eWfGaTy2iHc".into(),
+        },
+        Modal::Form({
+            let mut form = Form::add_channel();
+            form.fields[0].value = "spring-beta".into();
+            form.fields[2].value = "100".into();
+            form
+        }),
+        Modal::Form(Form::create_invite("early-access")),
+        Modal::InviteCode {
+            channel: "early-access".into(),
+            code: "7QK2-M9XD-4TPA".into(),
+            limits: tr(
+                lang,
+                "10 sign-ups  ·  valid 30 days",
+                "可注册 10 次  ·  30 天内有效",
+            )
+            .into(),
         },
     ]
 }
@@ -228,6 +314,10 @@ fn every_page_and_dialog_draws() {
                 app.tab = tab;
                 terminal.draw(|frame| app.draw(frame)).unwrap();
             }
+            app.tab = Tab::Channels;
+            app.invite_focus = true;
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            app.invite_focus = false;
             for modal in modals(lang) {
                 app.modal = Some(modal);
                 terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -298,9 +388,10 @@ fn renders_svg_screenshots_when_asked() {
     std::fs::create_dir_all(&dir).unwrap();
     for (lang, suffix) in [(Lang::En, ""), (Lang::Zh, "-zh")] {
         let mut app = app(lang);
-        let shots: [(&str, Tab, Option<Modal>, Option<usize>); 6] = [
+        let shots: [(&str, Tab, Option<Modal>, Option<usize>); 7] = [
             ("overview", Tab::Overview, None, None),
             ("accounts", Tab::Users, None, Some(0)),
+            ("channels", Tab::Channels, None, Some(0)),
             ("nodes", Tab::Nodes, None, Some(0)),
             ("edges", Tab::Edges, None, Some(0)),
             (
@@ -323,5 +414,152 @@ fn renders_svg_screenshots_when_asked() {
                 svg::buffer_to_svg(terminal.backend().buffer(), "palveni-connect console");
             std::fs::write(dir.join(format!("console-{name}{suffix}.svg")), picture).unwrap();
         }
+    }
+}
+
+#[test]
+fn the_channels_page_lists_channels_and_their_codes() {
+    let mut app = app(Lang::En);
+    let names: Vec<&str> = app
+        .snapshot
+        .channels
+        .iter()
+        .map(|channel| channel.name.as_str())
+        .collect();
+    assert_eq!(names, ["early-access", "friends", "partners"]);
+    let early = &app.snapshot.channels[0];
+    assert_eq!((early.accounts, early.active_invites), (2, 1));
+    let states: Vec<InviteState> = app.snapshot.invites[0]
+        .iter()
+        .map(|invite| invite.state)
+        .collect();
+    assert_eq!(
+        states,
+        [
+            InviteState::Active,
+            InviteState::UsedUp,
+            InviteState::Expired,
+            InviteState::Revoked
+        ]
+    );
+    app.tab = Tab::Channels;
+    let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    for text in [
+        "early-access",
+        "First testers",
+        "2 / 50",
+        "used up",
+        "revoked",
+    ] {
+        assert!(screen.contains(text), "{text}");
+    }
+    // Accounts show their channel and relay mode.
+    app.tab = Tab::Users;
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("friends") && screen.contains("inherit"));
+}
+
+fn press(app: &mut App, keys: &str) {
+    for c in keys.chars() {
+        let code = match c {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            c => KeyCode::Char(c),
+        };
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+}
+
+#[test]
+fn channels_and_codes_are_managed_from_the_keyboard() {
+    let mut app = app(Lang::Zh);
+    app.tab = Tab::Channels;
+    // A new channel with a limit, typed into the form.
+    press(&mut app, "nspring-beta\t\t25\n");
+    assert!(app.modal.is_none(), "{:?}", app.status);
+    let created = app.selected_channel().unwrap().clone();
+    assert_eq!(created.name, "spring-beta");
+    assert_eq!(created.max_accounts, Some(25));
+    // Letters are not accepted in a number field.
+    press(&mut app, "i3x\tq7\n");
+    let (code, channel) = match &app.modal {
+        Some(Modal::InviteCode { code, channel, .. }) => (code.clone(), channel.clone()),
+        _ => (String::new(), String::new()),
+    };
+    assert!(!code.is_empty(), "no code shown: {:?}", app.status);
+    assert_eq!(channel, "spring-beta");
+    assert!(channel_store::normalize_code(&code).is_some());
+    let invite = app
+        .store
+        .call_blocking(|c| channel_store::invite_by_code(c, &code))
+        .unwrap()
+        .unwrap();
+    assert_eq!(invite.max_uses, Some(3));
+    assert!(invite.expires_at.is_some());
+    press(&mut app, " ");
+    assert!(app.modal.is_none());
+    // Sign-up off and on, relay on after confirming.
+    press(&mut app, "s");
+    assert!(!app.selected_channel().unwrap().signup_enabled);
+    press(&mut app, "s");
+    press(&mut app, "ry");
+    assert!(app.selected_channel().unwrap().data_relay);
+    // Into the codes, revoke the new one after confirming.
+    press(&mut app, "\nxy");
+    assert_eq!(app.selected_invites()[0].state, InviteState::Revoked);
+    // Back to the channels; disabling asks first and can be cancelled.
+    press(&mut app, "\ndn");
+    assert!(!app.selected_channel().unwrap().disabled);
+    press(&mut app, "dy");
+    assert!(app.selected_channel().unwrap().disabled);
+    // The audit log has all of it, and never the code.
+    let audit = app
+        .store
+        .call_blocking(|c| crate::store::recent_audit(c, 50))
+        .unwrap();
+    let bare = code.replace('-', "");
+    assert!(
+        audit
+            .iter()
+            .all(|entry| { !entry.detail.clone().unwrap_or_default().contains(&bare) })
+    );
+    for action in [
+        "channel.create",
+        "channel.invite.create",
+        "channel.patch",
+        "channel.invite.revoke",
+    ] {
+        assert!(audit.iter().any(|entry| entry.action == action), "{action}");
+    }
+}
+
+#[test]
+fn the_relay_key_cycles_an_accounts_mode() {
+    let mut app = app(Lang::En);
+    app.tab = Tab::Users;
+    // bob: inherit, then on, off and inherit again.
+    app.tables[Tab::Users.index()].select(Some(1));
+    for expected in [
+        DataRelayMode::On,
+        DataRelayMode::Off,
+        DataRelayMode::Inherit,
+    ] {
+        press(&mut app, "r");
+        assert_eq!(app.selected_user().unwrap().data_relay_mode, expected);
     }
 }

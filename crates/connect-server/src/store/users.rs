@@ -1,6 +1,6 @@
 //! Accounts.
 
-use palveni_connect_proto::api::{AdminUserPatch, AdminUserView};
+use palveni_connect_proto::api::{AdminUserView, DataRelayMode};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{Error, Result, conflict_on_unique};
@@ -13,25 +13,57 @@ pub struct User {
     pub password_hash: String,
     pub is_admin: bool,
     pub disabled: bool,
-    pub data_relay_allowed: bool,
+    /// The registration channel the account belongs to.
+    pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
+    /// Read with the account: its channel exists, is enabled and grants the
+    /// data relay. Accounts set to inherit follow it.
+    pub channel_data_relay: bool,
+    pub data_relay_mode: DataRelayMode,
     pub created_at: u64,
 }
 
 impl User {
+    /// The account's own allowance, resolved through its channel; the
+    /// operator switch and "open to every account" are not counted.
+    pub fn data_relay_allowed(&self) -> bool {
+        match self.data_relay_mode {
+            DataRelayMode::On => true,
+            DataRelayMode::Off => false,
+            DataRelayMode::Inherit => self.channel_data_relay,
+        }
+    }
+
     pub fn admin_view(&self) -> AdminUserView {
         AdminUserView {
             id: self.id.clone(),
             username: self.username.clone(),
             is_admin: self.is_admin,
             disabled: self.disabled,
-            data_relay_allowed: self.data_relay_allowed,
+            data_relay_allowed: self.data_relay_allowed(),
             created_at: self.created_at,
+            data_relay_mode: self.data_relay_mode,
+            channel_id: self.channel_id.clone(),
+            channel: self.channel_name.clone(),
         }
     }
 }
 
-const COLUMNS: &str =
-    "id, username, password_hash, is_admin, disabled, data_relay_allowed, created_at";
+/// Accounts with their channel's name and relay grant.
+const SELECT: &str = "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled,
+        u.channel_id, ch.name, COALESCE(ch.data_relay = 1 AND ch.disabled = 0, 0),
+        u.data_relay_mode, u.created_at
+    FROM users u LEFT JOIN channels ch ON ch.id = u.channel_id";
+
+fn mode_from_sql(index: usize, text: &str) -> rusqlite::Result<DataRelayMode> {
+    DataRelayMode::parse(text).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("unknown data relay mode {text}").into(),
+        )
+    })
+}
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -40,8 +72,11 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<User> {
         password_hash: row.get(2)?,
         is_admin: row.get(3)?,
         disabled: row.get(4)?,
-        data_relay_allowed: row.get(5)?,
-        created_at: row.get(6)?,
+        channel_id: row.get(5)?,
+        channel_name: row.get(6)?,
+        channel_data_relay: row.get(7)?,
+        data_relay_mode: mode_from_sql(8, &row.get::<_, String>(8)?)?,
+        created_at: row.get(9)?,
     })
 }
 
@@ -76,43 +111,39 @@ pub fn insert(
     is_admin: bool,
     now: u64,
 ) -> Result<User> {
+    insert_in(c, username, password_hash, is_admin, None, now)
+}
+
+/// Creates an account in a channel (`channel_id`), or in none.
+pub fn insert_in(
+    c: &Connection,
+    username: &str,
+    password_hash: &str,
+    is_admin: bool,
+    channel_id: Option<&str>,
+    now: u64,
+) -> Result<User> {
     validate_username(username)?;
-    let user = User {
-        id: new_id("u"),
-        username: username.to_owned(),
-        password_hash: password_hash.to_owned(),
-        is_admin,
-        disabled: false,
-        data_relay_allowed: false,
-        created_at: now,
-    };
+    let id = new_id("u");
     c.execute(
-        "INSERT INTO users (id, username, password_hash, is_admin, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            user.id,
-            user.username,
-            user.password_hash,
-            user.is_admin,
-            now
-        ],
+        "INSERT INTO users (id, username, password_hash, is_admin, created_at, channel_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, username, password_hash, is_admin, now, channel_id],
     )
     .map_err(|e| conflict_on_unique(e, "the username is taken"))?;
-    Ok(user)
+    by_id(c, &id)?.ok_or_else(|| Error::internal("account vanished"))
 }
 
 pub fn by_id(c: &Connection, id: &str) -> Result<Option<User>> {
-    Ok(c.query_row(
-        &format!("SELECT {COLUMNS} FROM users WHERE id = ?1"),
-        [id],
-        from_row,
+    Ok(
+        c.query_row(&format!("{SELECT} WHERE u.id = ?1"), [id], from_row)
+            .optional()?,
     )
-    .optional()?)
 }
 
 pub fn by_name(c: &Connection, username: &str) -> Result<Option<User>> {
     Ok(c.query_row(
-        &format!("SELECT {COLUMNS} FROM users WHERE username = ?1"),
+        &format!("{SELECT} WHERE u.username = ?1"),
         [username],
         from_row,
     )
@@ -120,23 +151,39 @@ pub fn by_name(c: &Connection, username: &str) -> Result<Option<User>> {
 }
 
 pub fn list(c: &Connection) -> Result<Vec<User>> {
-    let mut statement = c.prepare(&format!(
-        "SELECT {COLUMNS} FROM users ORDER BY created_at, id"
-    ))?;
+    let mut statement = c.prepare(&format!("{SELECT} ORDER BY u.created_at, u.id"))?;
     let users = statement
         .query_map([], from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(users)
 }
 
-pub fn patch(c: &Connection, id: &str, patch: &AdminUserPatch) -> Result<User> {
+/// What [`update`] changes; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub disabled: Option<bool>,
+    pub is_admin: Option<bool>,
+    pub data_relay_mode: Option<DataRelayMode>,
+    /// `Some(None)` takes the account out of its channel.
+    pub channel_id: Option<Option<String>>,
+}
+
+pub fn update(c: &Connection, id: &str, changes: &Changes) -> Result<User> {
     let changed = c.execute(
         "UPDATE users SET
             disabled = COALESCE(?2, disabled),
             is_admin = COALESCE(?3, is_admin),
-            data_relay_allowed = COALESCE(?4, data_relay_allowed)
+            data_relay_mode = COALESCE(?4, data_relay_mode),
+            channel_id = CASE WHEN ?5 THEN ?6 ELSE channel_id END
          WHERE id = ?1",
-        params![id, patch.disabled, patch.is_admin, patch.data_relay_allowed],
+        params![
+            id,
+            changes.disabled,
+            changes.is_admin,
+            changes.data_relay_mode.map(DataRelayMode::as_str),
+            changes.channel_id.is_some(),
+            changes.channel_id.clone().flatten(),
+        ],
     )?;
     if changed == 0 {
         return Err(Error::NotFound);

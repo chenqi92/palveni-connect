@@ -11,6 +11,8 @@ pub struct Counts {
     pub users: u64,
     pub admins: u64,
     pub disabled: u64,
+    /// Accounts with an allowance of their own or through their channel
+    /// (see [`crate::store::users::User::data_relay_allowed`]).
     pub data_relay_allowed: u64,
     pub nodes: u64,
     pub nodes_online: u64,
@@ -25,7 +27,9 @@ pub fn counts(c: &Connection, online_since: u64) -> Result<Counts> {
             (SELECT COUNT(*) FROM users),
             (SELECT COUNT(*) FROM users WHERE is_admin = 1),
             (SELECT COUNT(*) FROM users WHERE disabled = 1),
-            (SELECT COUNT(*) FROM users WHERE data_relay_allowed = 1),
+            (SELECT COUNT(*) FROM users u LEFT JOIN channels ch ON ch.id = u.channel_id
+                WHERE u.data_relay_mode = 'on'
+                   OR (u.data_relay_mode = 'inherit' AND ch.data_relay = 1 AND ch.disabled = 0)),
             (SELECT COUNT(*) FROM devices WHERE kind = 'node'),
             (SELECT COUNT(*) FROM devices WHERE kind = 'node' AND last_seen_at >= ?1),
             (SELECT COUNT(*) FROM devices WHERE kind = 'client'),

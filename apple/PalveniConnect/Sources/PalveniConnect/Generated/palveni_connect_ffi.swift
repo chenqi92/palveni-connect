@@ -711,7 +711,13 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     
     func shares(nodeId: String) async throws  -> [ConnectShare]
     
-    func signUp(username: String, password: String) async throws  -> ConnectSession
+    /**
+     * Creates an account and signs it in. `invite_code` is a registration
+     * channel's code (`XXXX-XXXX-XXXX`; case, spaces and hyphens do not
+     * matter): required while registration is closed, optional while it is
+     * open. Every unusable code is refused with the same `Forbidden` error.
+     */
+    func signUp(username: String, password: String, inviteCode: String?) async throws  -> ConnectSession
     
     func unshare(shareId: String) async throws 
     
@@ -1174,12 +1180,18 @@ open func shares(nodeId: String)async throws  -> [ConnectShare]  {
         )
 }
     
-open func signUp(username: String, password: String)async throws  -> ConnectSession  {
+    /**
+     * Creates an account and signs it in. `invite_code` is a registration
+     * channel's code (`XXXX-XXXX-XXXX`; case, spaces and hyphens do not
+     * matter): required while registration is closed, optional while it is
+     * open. Every unusable code is refused with the same `Forbidden` error.
+     */
+open func signUp(username: String, password: String, inviteCode: String? = nil)async throws  -> ConnectSession  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_palveni_connect_ffi_fn_method_connectclient_sign_up(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(username),FfiConverterString.lower(password)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(username),FfiConverterString.lower(password),FfiConverterOptionString.lower(inviteCode)
                 )
             },
             pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
@@ -1851,18 +1863,30 @@ public struct ConnectServerInfo: Equatable, Hashable {
      * Empty while the operator has the data relay switched off.
      */
     public var dataRelays: [ConnectRelay]
+    /**
+     * Some registration channel takes sign-ups with an invite code: offer
+     * a field for one in the sign-up form (required while
+     * `registration_open` is false). False with older servers.
+     */
+    public var invites: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(serverKey: String, version: String, registrationOpen: Bool, signalRelays: [ConnectRelay], 
         /**
          * Empty while the operator has the data relay switched off.
-         */dataRelays: [ConnectRelay]) {
+         */dataRelays: [ConnectRelay], 
+        /**
+         * Some registration channel takes sign-ups with an invite code: offer
+         * a field for one in the sign-up form (required while
+         * `registration_open` is false). False with older servers.
+         */invites: Bool) {
         self.serverKey = serverKey
         self.version = version
         self.registrationOpen = registrationOpen
         self.signalRelays = signalRelays
         self.dataRelays = dataRelays
+        self.invites = invites
     }
 
     
@@ -1885,7 +1909,8 @@ public struct FfiConverterTypeConnectServerInfo: FfiConverterRustBuffer {
                 version: FfiConverterString.read(from: &buf), 
                 registrationOpen: FfiConverterBool.read(from: &buf), 
                 signalRelays: FfiConverterSequenceTypeConnectRelay.read(from: &buf), 
-                dataRelays: FfiConverterSequenceTypeConnectRelay.read(from: &buf)
+                dataRelays: FfiConverterSequenceTypeConnectRelay.read(from: &buf), 
+                invites: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1895,6 +1920,7 @@ public struct FfiConverterTypeConnectServerInfo: FfiConverterRustBuffer {
         FfiConverterBool.write(value.registrationOpen, into: &buf)
         FfiConverterSequenceTypeConnectRelay.write(value.signalRelays, into: &buf)
         FfiConverterSequenceTypeConnectRelay.write(value.dataRelays, into: &buf)
+        FfiConverterBool.write(value.invites, into: &buf)
     }
 }
 
@@ -2816,7 +2842,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_shares() != 56082) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_sign_up() != 36537) {
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_sign_up() != 4853) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_unshare() != 5296) {

@@ -138,7 +138,12 @@ async fn administration_views_answer_administrators_only() {
     // Admin API off: the views do not exist, even for an administrator.
     let (_dir, closed) = server(false, false).await;
     let root = session(&closed, "root", true).await;
-    for path in ["/v1/admin/overview", "/v1/admin/nodes", "/v1/admin/audit"] {
+    for path in [
+        "/v1/admin/overview",
+        "/v1/admin/nodes",
+        "/v1/admin/audit",
+        "/v1/admin/channels",
+    ] {
         assert_eq!(
             get(&closed, path, Some(&root)).await.status(),
             404,
@@ -150,7 +155,12 @@ async fn administration_views_answer_administrators_only() {
     let (_dir, server) = server(true, false).await;
     let root = session(&server, "root", true).await;
     let member = session(&server, "member", false).await;
-    for path in ["/v1/admin/overview", "/v1/admin/nodes", "/v1/admin/audit"] {
+    for path in [
+        "/v1/admin/overview",
+        "/v1/admin/nodes",
+        "/v1/admin/audit",
+        "/v1/admin/channels",
+    ] {
         assert_eq!(get(&server, path, None).await.status(), 401, "{path}");
         assert_eq!(
             get(&server, path, Some(&member)).await.status(),
@@ -213,6 +223,7 @@ async fn screenshots_of_the_demo_when_asked() {
             (1440, 1180),
         ),
         ("web-accounts", "#demo/accounts?theme=dark", (1440, 760)),
+        ("web-channels", "#demo/channels?theme=dark", (1440, 860)),
         ("web-edges", "#demo/edges?theme=dark", (1440, 700)),
         ("web-invite", "#demo/edges?theme=dark&token", (1440, 760)),
         ("web-settings", "#demo/settings?theme=dark", (1440, 700)),

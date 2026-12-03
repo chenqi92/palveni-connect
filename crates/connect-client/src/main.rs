@@ -46,6 +46,9 @@ enum Command {
         /// Create the account (when the server allows sign-up).
         #[arg(long)]
         sign_up: bool,
+        /// A registration channel's invite code, for `--sign-up`.
+        #[arg(long, requires = "sign_up")]
+        invite: Option<String>,
     },
     Logout,
     /// Nodes you own or that were shared with you.
@@ -138,7 +141,8 @@ enum AdminCommand {
         data_relay_open_to_all: Option<bool>,
     },
     Users,
-    /// Allow or stop an account's use of the data relay.
+    /// Give an account the data relay (`true` sets it to on) or hand the
+    /// decision back to its registration channel (`false` sets inherit).
     RelayAllow {
         username: String,
         allow: bool,
@@ -230,11 +234,12 @@ async fn main() -> anyhow::Result<()> {
             servers,
             username,
             sign_up,
+            invite,
         } => {
             let (api, info) = ControlApi::fastest(&servers, None).await?;
             let password = read_password()?;
             let session = if sign_up {
-                api.sign_up(&username, &password).await?
+                api.sign_up(&username, &password, invite.as_deref()).await?
             } else {
                 api.login(&username, &password).await?
             };
@@ -488,8 +493,14 @@ async fn admin(api: ControlApi, command: AdminCommand) -> anyhow::Result<()> {
         AdminCommand::Users => {
             for user in api.admin_users().await? {
                 println!(
-                    "{}\t{}\tadmin={}\tdisabled={}\tdata_relay_allowed={}",
-                    user.id, user.username, user.is_admin, user.disabled, user.data_relay_allowed
+                    "{}\t{}\tadmin={}\tdisabled={}\tchannel={}\tdata_relay={}\tdata_relay_allowed={}",
+                    user.id,
+                    user.username,
+                    user.is_admin,
+                    user.disabled,
+                    user.channel.as_deref().unwrap_or("-"),
+                    user.data_relay_mode.as_str(),
+                    user.data_relay_allowed
                 );
             }
         }

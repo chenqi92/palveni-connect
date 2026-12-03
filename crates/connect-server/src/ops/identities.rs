@@ -1,6 +1,6 @@
 //! Signing in with tickets from identity providers, and linking identities.
 
-use palveni_connect_proto::api::{AdminUserPatch, LinkedIdentity, Session};
+use palveni_connect_proto::api::{DataRelayMode, LinkedIdentity, Session};
 use palveni_connect_proto::ticket::TicketClaims;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -9,7 +9,7 @@ use super::open_session;
 use crate::config::IdentityProvider;
 use crate::error::{Error, Result};
 use crate::store::users::{self, User};
-use crate::store::{audit, identities};
+use crate::store::{audit, channels, identities};
 
 /// Accounts created through a provider cannot sign in with a password.
 pub const NO_PASSWORD: &str = "!";
@@ -41,10 +41,27 @@ pub fn exchange(
             .filter(|user| !user.disabled)
             .ok_or(Error::Unauthorized)?,
         None if provider.allow_signup => {
+            let channel_id = match signup_channel(&tx, provider)? {
+                Ok(channel_id) => channel_id,
+                Err(reason) => {
+                    audit(
+                        &tx,
+                        now,
+                        None,
+                        "identity.signup.refused",
+                        &format!("{} {reason}", provider.id),
+                    )?;
+                    // Committing keeps the ticket used.
+                    tx.commit()?;
+                    return Err(Error::forbidden(
+                        "new accounts cannot be created through this identity provider right now",
+                    ));
+                }
+            };
             let mut created = None;
             for attempt in 0..10 {
                 let name = username_for(&provider.id, &claims.sub, attempt);
-                match users::insert(&tx, &name, NO_PASSWORD, false, now) {
+                match users::insert_in(&tx, &name, NO_PASSWORD, false, channel_id.as_deref(), now) {
                     Ok(user) => {
                         created = Some(user);
                         break;
@@ -73,7 +90,27 @@ pub fn exchange(
     Ok(session)
 }
 
-/// Keeps the data-relay allowance in step with what the provider grants.
+/// The channel new accounts from `provider` join: none, or its configured
+/// channel while that accepts sign-ups (exists, enabled, taking sign-ups,
+/// below its account limit). `Err` names why not.
+fn signup_channel(
+    c: &Connection,
+    provider: &IdentityProvider,
+) -> Result<std::result::Result<Option<String>, &'static str>> {
+    let Some(name) = &provider.channel else {
+        return Ok(Ok(None));
+    };
+    match channels::by_name(c, name)? {
+        None => Ok(Err("channel_missing")),
+        Some(channel) if channels::accepts_signups(c, &channel)? => Ok(Ok(Some(channel.id))),
+        Some(_) => Ok(Err("channel_closed")),
+    }
+}
+
+/// With `relay_from_ticket`, the ticket sets the account's data-relay mode:
+/// a relay grant means `on`, anything else `inherit` (the channel decides).
+/// An account an administrator set to `off` stays off: tickets never lift
+/// that block.
 fn apply_relay(
     c: &Connection,
     provider: &IdentityProvider,
@@ -81,24 +118,30 @@ fn apply_relay(
     user: User,
     now: u64,
 ) -> Result<User> {
-    match claims.relay {
-        Some(relay) if provider.relay_from_ticket && relay != user.data_relay_allowed => {
-            let patch = AdminUserPatch {
-                data_relay_allowed: Some(relay),
-                ..AdminUserPatch::default()
-            };
-            let updated = users::patch(c, &user.id, &patch)?;
-            audit(
-                c,
-                now,
-                None,
-                "user.relay.from_ticket",
-                &format!("{} {} {relay}", user.id, provider.id),
-            )?;
-            Ok(updated)
-        }
-        _ => Ok(user),
+    if !provider.relay_from_ticket || user.data_relay_mode == DataRelayMode::Off {
+        return Ok(user);
     }
+    let wanted = if claims.relay == Some(true) {
+        DataRelayMode::On
+    } else {
+        DataRelayMode::Inherit
+    };
+    if user.data_relay_mode == wanted {
+        return Ok(user);
+    }
+    let changes = users::Changes {
+        data_relay_mode: Some(wanted),
+        ..users::Changes::default()
+    };
+    let updated = users::update(c, &user.id, &changes)?;
+    audit(
+        c,
+        now,
+        None,
+        "user.relay.from_ticket",
+        &format!("{} {} {}", user.id, provider.id, wanted.as_str()),
+    )?;
+    Ok(updated)
 }
 
 /// Links a verified identity to the signed-in account.

@@ -105,6 +105,10 @@ pub struct ConnectServerInfo {
     pub signal_relays: Vec<ConnectRelay>,
     /// Empty while the operator has the data relay switched off.
     pub data_relays: Vec<ConnectRelay>,
+    /// Some registration channel takes sign-ups with an invite code: offer
+    /// a field for one in the sign-up form (required while
+    /// `registration_open` is false). False with older servers.
+    pub invites: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -202,6 +206,7 @@ fn server_info(info: &ServerInfo) -> ConnectServerInfo {
         registration_open: info.registration == palveni_connect_proto::api::RegistrationMode::Open,
         signal_relays: info.relays.signal.iter().map(relay).collect(),
         data_relays: info.relays.data.iter().map(relay).collect(),
+        invites: info.invites,
     }
 }
 
@@ -380,12 +385,21 @@ impl ConnectClient {
         })
     }
 
+    /// Creates an account and signs it in. `invite_code` is a registration
+    /// channel's code (`XXXX-XXXX-XXXX`; case, spaces and hyphens do not
+    /// matter): required while registration is closed, optional while it is
+    /// open. Every unusable code is refused with the same `Forbidden` error.
+    #[uniffi::method(default(invite_code = None))]
     pub async fn sign_up(
         &self,
         username: String,
         password: String,
+        invite_code: Option<String>,
     ) -> Result<ConnectSession, ConnectError> {
-        let session = self.api.sign_up(&username, &password).await?;
+        let session = self
+            .api
+            .sign_up(&username, &password, invite_code.as_deref())
+            .await?;
         Ok(ConnectSession {
             token: session.token,
             expires_at: session.expires_at,

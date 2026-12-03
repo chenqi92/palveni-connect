@@ -31,7 +31,7 @@ quic_bind = "0.0.0.0:7842"   # 保持 7842：端点按这个端口做地址探�
 public_url = "https://connect.example.com:3341"
 
 # 数据中转：全速，消耗本机带宽。即使配置了，也要在控制台「设置」里打开，
-# 并给账号开额度（或对所有账号开放）才会被使用。不想提供就删掉这一段。
+# 并给注册渠道或账号开额度（或对所有账号开放）才会被使用。不想提供就删掉这一段。
 [relay.data]
 http_bind = "0.0.0.0:3350"
 https_bind = "0.0.0.0:3351"
@@ -43,4 +43,8 @@ public_url = "https://connect.example.com:3351"
 # id = "primuse-ai"
 # public_key = "<64 个十六进制字符>"
 # allow_signup = true        # 第一次登录时自动建账号
-# relay_from_ticket = true   # 数据中转额度按票据里的授权
+# relay_from_ticket = true   # 票据给了数据中转就设为「开」，没给就设回「跟随渠道」；
+#                            # 管理员设为「关」的账号保持关闭
+# channel = "primuse"        # 自动建的账号归入这个注册渠道（先用
+#                            #   palveni-connect channel add primuse 建好）。渠道不存在、
+#                            # 停用、暂停注册或满员时不再建新账号，已有账号照常登录

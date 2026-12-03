@@ -13,7 +13,9 @@
 //! 5. The data relay admits nothing while the operator has it switched off.
 //!    When on, it admits endpoints of entitled accounts, plus client devices
 //!    that hold a share of an entitled owner's node: relay use counts against
-//!    the allowance of the owner of the node being reached.
+//!    the allowance of the owner of the node being reached. An account is
+//!    entitled by its own mode (`on`), or, set to `inherit`, by its
+//!    registration channel or by "open to every account"; `off` never is.
 //! 6. A node whose owner may use the data relay, while one is available,
 //!    homes there and is kept off the signal relay. Otherwise a client could
 //!    keep reaching it through the signal relay (for example over a path
@@ -22,7 +24,7 @@
 
 use palveni_connect_proto::ServiceScope;
 pub use palveni_connect_proto::api::RelayTier;
-use palveni_connect_proto::api::{DeviceKind, RelayDirectory, Settings};
+use palveni_connect_proto::api::{DataRelayMode, DeviceKind, RelayDirectory, Settings};
 use rusqlite::Connection;
 
 use crate::error::Result;
@@ -102,11 +104,19 @@ pub fn accessible_nodes(c: &Connection, user: &User, now: u64) -> Result<Vec<Nod
     Ok(nodes)
 }
 
-/// Rule 5, for one account.
+/// Rule 5, for one account: the operator switch is on, the account is
+/// enabled, and its data-relay mode allows it. `off` never does, `on` always
+/// does, and `inherit` follows the account's channel (when the channel
+/// exists, is enabled and grants it) or "open to every account".
 pub fn data_relay_entitled(settings: &Settings, user: &User) -> bool {
-    settings.data_relay_enabled
-        && !user.disabled
-        && (settings.data_relay_open_to_all || user.data_relay_allowed)
+    if !settings.data_relay_enabled || user.disabled {
+        return false;
+    }
+    match user.data_relay_mode {
+        DataRelayMode::Off => false,
+        DataRelayMode::On => true,
+        DataRelayMode::Inherit => user.channel_data_relay || settings.data_relay_open_to_all,
+    }
 }
 
 /// Whether tunnels to nodes of `owner` may carry data over a relay.

@@ -55,7 +55,8 @@ pub struct Config {
 /// id = "primuse-ai"
 /// public_key = "<64 hex characters, from the provider's key generator>"
 /// allow_signup = true        # create an account on first sign-in
-/// relay_from_ticket = true   # the ticket decides the data-relay allowance
+/// relay_from_ticket = true   # the ticket decides the data-relay mode
+/// channel = "primuse"        # new accounts join this registration channel
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,9 +73,18 @@ pub struct IdentityProvider {
     /// people sign in another way first and link the identity.
     #[serde(default)]
     pub allow_signup: bool,
-    /// Take each account's data-relay allowance from its latest ticket.
+    /// Take each account's data-relay mode from its latest ticket: a relay
+    /// grant sets it to `on`, a ticket without one to `inherit`, so the
+    /// account's channel decides. Accounts an administrator set to `off`
+    /// stay off.
     #[serde(default)]
     pub relay_from_ticket: bool,
+    /// The registration channel (by name) that accounts created through
+    /// this provider join. They are created only while it accepts sign-ups
+    /// (exists, enabled, sign-up on, below its account limit); existing
+    /// accounts sign in either way.
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 fn default_audience() -> String {
@@ -299,6 +309,16 @@ impl Config {
             if !ids.insert(provider.id.as_str()) {
                 anyhow::bail!("identity_provider `{}` is listed twice", provider.id);
             }
+            if let Some(channel) = &provider.channel
+                && !crate::store::channels::normalize_name(channel)
+                    .is_ok_and(|normalized| &normalized == channel)
+            {
+                anyhow::bail!(
+                    "identity_provider `{}`: channel `{channel}` must be 2-32 lowercase letters, \
+                     digits or '-'",
+                    provider.id
+                );
+            }
         }
         if self.api.web && !self.api.admin {
             anyhow::bail!("api.web needs api.admin: the web console uses the administration API");
@@ -359,5 +379,26 @@ mod tests {
         assert!(!secure_or_loopback("http://connect.example.com"));
         assert!(!secure_or_loopback("http://10.0.0.2:7270"));
         assert!(toml::from_str::<Config>("data_dir = \"/x\"\nunknown = 1").is_err());
+    }
+
+    #[test]
+    fn identity_providers_name_a_valid_channel() {
+        let key = "7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2";
+        let with = |channel: &str| {
+            format!(
+                "data_dir = \"/x\"\n[[identity_provider]]\nid = \"primuse-ai\"\n\
+                 public_key = \"{key}\"\nchannel = \"{channel}\""
+            )
+        };
+        let config: Config = toml::from_str(&with("primuse")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.identity_providers[0].channel.as_deref(),
+            Some("primuse")
+        );
+        for bad in ["Primuse", "x", "has space", "ch_1"] {
+            let config: Config = toml::from_str(&with(bad)).unwrap();
+            assert!(config.validate().is_err(), "{bad}");
+        }
     }
 }

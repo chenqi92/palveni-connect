@@ -12,10 +12,12 @@ use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use palveni_connect_proto::SecretIdentity;
 use palveni_connect_proto::api::{
-    AdminUserPatch, EdgeInvite, EdgePatch, RegistrationMode, SettingsPatch,
+    AdminUserPatch, ChannelCreate, ChannelPatch, DataRelayMode, EdgeInvite, EdgePatch,
+    InviteCreate, RegistrationMode, SettingsPatch,
 };
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_server::config::{Config, EdgeConfig};
+use palveni_connect_server::console::text::date;
 use palveni_connect_server::edge::EdgeServer;
 use palveni_connect_server::store::{Store, settings, users};
 use palveni_connect_server::{ConnectServer, auth, console, ops};
@@ -57,6 +59,9 @@ enum Command {
     /// Show or change operator settings.
     #[command(subcommand)]
     Settings(SettingsCommand),
+    /// Manage registration channels and their invite codes.
+    #[command(subcommand)]
+    Channel(ChannelCommand),
     /// Manage edge relays (relays in other regions).
     #[command(subcommand)]
     Edge(EdgeCommand),
@@ -115,10 +120,86 @@ enum UserCommand {
         disabled: Option<bool>,
         #[arg(long)]
         admin: Option<bool>,
-        /// Allow this account to use the data relay (when it is switched on).
+        /// Data relay for this account (when the operator switch is on):
+        /// on, off, or inherit (its channel decides). `true` means on and
+        /// `false` inherit, as before.
+        #[arg(long, value_name = "on|off|inherit", value_parser = parse_relay_mode)]
+        data_relay: Option<DataRelayMode>,
+        /// Move the account to a registration channel, or `none`.
+        #[arg(long, value_name = "NAME|none")]
+        channel: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChannelCommand {
+    /// Create a registration channel; people sign up with its invite codes.
+    Add {
+        name: String,
+        /// Give its accounts the data relay (those set to inherit).
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        data_relay: bool,
+        /// Stop sign-ups once it has this many accounts.
+        #[arg(long)]
+        max_accounts: Option<u64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Every channel with its account count, limits and usable invite codes.
+    List,
+    /// Change a channel.
+    Set {
+        name: String,
         #[arg(long)]
         data_relay: Option<bool>,
+        /// Whether its invite codes open new accounts.
+        #[arg(long)]
+        signup: Option<bool>,
+        /// A disabled channel takes no sign-ups and grants no data relay;
+        /// its accounts keep working.
+        #[arg(long)]
+        disabled: Option<bool>,
+        #[arg(long, value_name = "N|none", value_parser = parse_limit)]
+        max_accounts: Option<Limit>,
+        /// An empty note removes it.
+        #[arg(long)]
+        note: Option<String>,
     },
+    /// Create an invite code; it is printed once and never stored.
+    Invite {
+        name: String,
+        /// Sign-ups it allows; unlimited when omitted.
+        #[arg(long)]
+        uses: Option<u64>,
+        /// Days it stays valid; until revoked when omitted.
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// A channel's invite codes (without the codes themselves).
+    Invites { name: String },
+    /// Revoke an invite code by its id (`ci_…`).
+    Revoke { invite: String },
+}
+
+/// `N` or `none`.
+#[derive(Clone, Copy)]
+struct Limit(Option<u64>);
+
+fn parse_limit(text: &str) -> Result<Limit, String> {
+    if text.eq_ignore_ascii_case("none") {
+        return Ok(Limit(None));
+    }
+    text.parse()
+        .map(|n| Limit(Some(n)))
+        .map_err(|_| "a number or `none`".to_owned())
+}
+
+fn parse_relay_mode(text: &str) -> Result<DataRelayMode, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Ok(DataRelayMode::On),
+        "false" => Ok(DataRelayMode::Inherit),
+        other => DataRelayMode::parse(other).ok_or_else(|| "on, off or inherit".to_owned()),
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -136,7 +217,8 @@ enum SettingsCommand {
         /// Operator switch for the full-bandwidth relay.
         #[arg(long)]
         data_relay: Option<bool>,
-        /// Offer the data relay to every account instead of allowed ones only.
+        /// Offer the data relay to every account set to inherit, not only to
+        /// those whose channel grants it (accounts set to off stay off).
         #[arg(long)]
         data_relay_open_to_all: Option<bool>,
     },
@@ -164,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::User(command) => user(&config, command).await,
         Command::Settings(command) => settings_command(&config, command),
+        Command::Channel(command) => channel_command(&config, command),
         Command::Edge(command) => edge_command(&config, command),
         Command::Console { lang } => {
             let store = open_store(&config)?;
@@ -229,6 +312,111 @@ fn edge_command(config: &Config, command: EdgeCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn channel_command(config: &Config, command: ChannelCommand) -> anyhow::Result<()> {
+    let store = open_store(config)?;
+    let now = unix_now();
+    let print = |channel: &palveni_connect_proto::api::ChannelView| {
+        println!(
+            "{}\t{}\tdata_relay={}\tsignup={}\tdisabled={}\taccounts={}/{}\tinvites={}\t{}",
+            channel.id,
+            channel.name,
+            on_off(channel.data_relay),
+            on_off(channel.signup_enabled),
+            channel.disabled,
+            channel.accounts,
+            channel
+                .max_accounts
+                .map_or("-".to_owned(), |max| max.to_string()),
+            channel.active_invites,
+            channel.note.as_deref().unwrap_or(""),
+        );
+    };
+    match command {
+        ChannelCommand::Add {
+            name,
+            data_relay,
+            max_accounts,
+            note,
+        } => {
+            let request = ChannelCreate {
+                name,
+                note,
+                data_relay,
+                max_accounts,
+            };
+            print(&store.call_blocking(|c| ops::channels::create(c, None, &request, now))?);
+        }
+        ChannelCommand::List => {
+            for channel in store.call_blocking(|c| ops::channels::list(c, now))? {
+                print(&channel);
+            }
+        }
+        ChannelCommand::Set {
+            name,
+            data_relay,
+            signup,
+            disabled,
+            max_accounts,
+            note,
+        } => {
+            let patch = ChannelPatch {
+                note: note.map(|note| Some(note).filter(|note| !note.trim().is_empty())),
+                data_relay,
+                signup_enabled: signup,
+                disabled,
+                max_accounts: max_accounts.map(|Limit(limit)| limit),
+            };
+            print(&store.call_blocking(|c| ops::channels::patch(c, None, &name, &patch, now))?);
+        }
+        ChannelCommand::Invite { name, uses, days } => {
+            let request = InviteCreate {
+                max_uses: uses,
+                valid_days: days,
+            };
+            let created = store
+                .call_blocking(|c| ops::channels::create_invite(c, None, &name, &request, now))?;
+            println!("{}", created.code);
+            eprintln!(
+                "Invite code for channel `{name}` ({}, {}). It is shown only now; hand it to \
+                 the people who should sign up with it.",
+                uses.map_or("unlimited sign-ups".to_owned(), |n| format!("{n} sign-ups")),
+                created
+                    .invite
+                    .expires_at
+                    .map_or("valid until revoked".to_owned(), |at| format!(
+                        "valid until {} UTC",
+                        date(at)
+                    )),
+            );
+        }
+        ChannelCommand::Invites { name } => {
+            for invite in store.call_blocking(|c| ops::channels::invites(c, &name, now))? {
+                println!(
+                    "{}\t{}\tuses={}/{}\texpires={}\tcreated={}",
+                    invite.id,
+                    invite.state.as_str(),
+                    invite.uses,
+                    invite
+                        .max_uses
+                        .map_or("-".to_owned(), |max| max.to_string()),
+                    invite.expires_at.map_or("never".to_owned(), date),
+                    date(invite.created_at),
+                );
+            }
+        }
+        ChannelCommand::Revoke { invite } => {
+            let revoked =
+                store.call_blocking(|c| ops::channels::revoke_invite(c, None, &invite, now))?;
+            println!("revoked {}", revoked.id);
+        }
+    }
+    Ok(())
+}
+
 fn set_edge_enabled(store: &Store, name: &str, enabled: bool, now: u64) -> anyhow::Result<()> {
     let patch = EdgePatch {
         enabled: Some(enabled),
@@ -281,12 +469,13 @@ async fn user(config: &Config, command: UserCommand) -> anyhow::Result<()> {
             let settings = store.call_blocking(|c| settings::load(c))?;
             for user in store.call_blocking(|c| users::list(c))? {
                 println!(
-                    "{}\t{}\tadmin={}\tdisabled={}\tdata_relay_allowed={}\tdata_relay_now={}",
+                    "{}\t{}\tadmin={}\tdisabled={}\tchannel={}\tdata_relay={}\tdata_relay_now={}",
                     user.id,
                     user.username,
                     user.is_admin,
                     user.disabled,
-                    user.data_relay_allowed,
+                    user.channel_name.as_deref().unwrap_or("-"),
+                    user.data_relay_mode.as_str(),
                     palveni_connect_server::policy::data_relay_entitled(&settings, &user),
                 );
             }
@@ -296,11 +485,14 @@ async fn user(config: &Config, command: UserCommand) -> anyhow::Result<()> {
             disabled,
             admin,
             data_relay,
+            channel,
         } => {
             let patch = AdminUserPatch {
                 disabled,
                 is_admin: admin,
-                data_relay_allowed: data_relay,
+                data_relay_mode: data_relay,
+                channel: channel.map(|name| Some(name).filter(|name| name != "none")),
+                ..AdminUserPatch::default()
             };
             let user = store.call_blocking(|c| {
                 let user = users::by_name(c, &username)?

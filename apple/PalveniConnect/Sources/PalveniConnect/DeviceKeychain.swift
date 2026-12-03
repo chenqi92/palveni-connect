@@ -108,6 +108,27 @@ extension ConnectClient {
         return session
     }
 
+    /// Creates an account, registers this install and saves both in `keychain`.
+    ///
+    /// `inviteCode` is a registration channel's code: required while the
+    /// server's registration is closed (`serverInfo().invites` says whether
+    /// to ask for one), optional while it is open.
+    @discardableResult
+    public func signUp(
+        username: String,
+        password: String,
+        inviteCode: String? = nil,
+        deviceName: String,
+        platform: String?,
+        keychain: DeviceKeychain
+    ) async throws -> ConnectSession {
+        let session = try await signUp(username: username, password: password, inviteCode: inviteCode)
+        try keychain.setSessionToken(session.token)
+        let device = try await registerDevice(name: deviceName, platform: platform)
+        try keychain.setDeviceId(device.id)
+        return session
+    }
+
     /// Signs out and forgets the session (the device secret stays).
     public func signOut(keychain: DeviceKeychain) async {
         try? await logout()

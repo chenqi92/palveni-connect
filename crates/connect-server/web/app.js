@@ -10,7 +10,7 @@
   const $app = document.getElementById('app');
   const $toasts = document.getElementById('toasts');
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const PAGES = ['overview', 'accounts', 'nodes', 'edges', 'settings', 'audit'];
+  const PAGES = ['overview', 'accounts', 'channels', 'nodes', 'edges', 'settings', 'audit'];
 
   // ------------------------------------------------------------------ text
 
@@ -35,12 +35,14 @@
       switchTheme: 'Switch between dark and light',
       overview: 'Overview',
       accounts: 'Accounts',
+      channels: 'Channels',
       nodes: 'Home nodes',
       edges: 'Edge relays',
       settings: 'Settings',
       audit: 'Audit log',
       overviewSub: 'Accounts, home nodes and relays at a glance.',
-      accountsSub: 'Who can sign in, who administers, and who may use the data relay.',
+      accountsSub: 'Who can sign in, who administers, which channel they joined, and who may use the data relay.',
+      channelsSub: 'Sign-up by invite code. Each channel has its own codes, account limit and data-relay policy.',
       nodesSub: 'Home nodes across all accounts and the services they offer.',
       edgesSub: 'Relays in other regions. Apps and nodes measure latency and use the nearest one.',
       settingsSub: 'Server-wide switches. The data relay stays off until you turn it on.',
@@ -83,8 +85,64 @@
       enable: 'Enable',
       makeAdmin: 'Make admin',
       removeAdmin: 'Remove admin',
-      allowRelay: 'Allow relay',
-      revokeRelay: 'Revoke relay',
+      channel: 'Channel',
+      noChannel: 'No channel',
+      modeInherit: 'Inherit',
+      modeOn: 'On',
+      modeOff: 'Off',
+      channelGrants: 'channel: on',
+      channelDenies: 'channel: off',
+      newChannel: 'New channel',
+      newChannelTitle: 'New registration channel',
+      newChannelBody: 'People sign up with its invite codes. Its accounts follow its data-relay policy unless you set one per account.',
+      channelName: 'Name (lowercase letters, digits, -)',
+      noteOptional: 'Note (optional)',
+      maxAccounts: 'Account limit (optional)',
+      create: 'Create',
+      signup: 'Sign-up',
+      codes: 'Codes',
+      note: 'Note',
+      enabled: 'Enabled',
+      relayOnButton: 'Relay on',
+      relayOffButton: 'Relay off',
+      signupOnButton: 'Open sign-up',
+      signupOffButton: 'Close sign-up',
+      newCode: 'New code',
+      noChannels: 'No channels yet. Create one, then hand out its invite codes.',
+      inviteCodes: 'Invite codes · {name}',
+      noCodes: 'No invite codes yet. A new code is shown once.',
+      invite: 'Invite',
+      state: 'State',
+      used: 'Used',
+      expires: 'Expires',
+      untilRevoked: 'until revoked',
+      unlimited: 'unlimited',
+      active_: 'Active',
+      used_up: 'Used up',
+      expired: 'Expired',
+      revoked: 'Revoked',
+      revoke: 'Revoke',
+      revokeCodeTitle: 'Revoke this invite code?',
+      revokeCodeBody: 'Nobody can sign up with it any more. Accounts created with it stay.',
+      newCodeTitle: 'New invite code for {name}',
+      newCodeBody: 'Leave a field empty for no limit. The code is shown once; the server keeps only its hash.',
+      maxUses: 'Sign-ups (optional)',
+      validDays: 'Valid for days (optional)',
+      createCode: 'Create code',
+      wholeNumbers: 'Limits are whole numbers; leave a field empty for none.',
+      codeTitle: 'Invite code for {name}',
+      codeBody: 'Shown once · only its hash is stored · revoke it any time on this page.',
+      codeHint: 'People type it in the app when they sign up. Case, spaces and hyphens do not matter.',
+      channelRelayOnTitle: 'Turn the data relay on for {name}?',
+      channelRelayOnBody: 'Its accounts set to inherit may relay traffic through this server while the operator switch is on.',
+      channelRelayOffTitle: 'Turn the data relay off for {name}?',
+      channelRelayOffBody: 'Its accounts set to inherit lose it within 15 seconds; accounts set to on keep it.',
+      disableChannelTitle: 'Disable channel {name}?',
+      disableChannelBody: 'Its invite codes stop working and it grants no data relay. Its accounts keep working.',
+      enableChannelTitle: 'Enable channel {name}?',
+      enableChannelBody: 'Its invite codes work again while sign-up is on.',
+      channelsNoteClosed: 'Registration is closed: an invite code is the only way to sign up. Accounts set to inherit follow their channel’s data relay; changes reach running relays within 15 seconds.',
+      channelsNoteOpen: 'Registration is open: an invite code is optional and puts the account in its channel. Accounts set to inherit follow their channel’s data relay; changes reach running relays within 15 seconds.',
       node: 'Node',
       owner: 'Owner',
       lastSync: 'Last sync',
@@ -130,11 +188,11 @@
       revokeTitle: 'Remove {name} as administrator?',
       adminBody: 'Administrators manage accounts, relays and settings.',
       registrationSetting: 'Open registration',
-      registrationDesc: 'When off, only administrators create accounts.',
+      registrationDesc: 'When off, accounts come from administrators and channel invite codes only.',
       relaySetting: 'Data relay',
       relayDesc: 'Relays traffic at full speed when two ends cannot connect directly. Uses this server’s bandwidth.',
       openSetting: 'Open to every account',
-      openDesc: 'When off, only accounts given an allowance on the Accounts page.',
+      openDesc: 'When off, only accounts allowed on their own or through their channel get it.',
       relayOnTitle: 'Switch the data relay on?',
       relayOnBody: 'Accounts with an allowance will relay their traffic through this server, using its bandwidth.',
       relayOffTitle: 'Switch the data relay off?',
@@ -172,12 +230,14 @@
       switchTheme: '切换深色/浅色',
       overview: '概览',
       accounts: '账号',
+      channels: '渠道',
       nodes: '家庭节点',
       edges: '边缘中转',
       settings: '设置',
       audit: '审计记录',
       overviewSub: '账号、家庭节点和中转一览。',
-      accountsSub: '谁能登录、谁是管理员、谁能用数据中转。',
+      accountsSub: '谁能登录、谁是管理员、来自哪个渠道、谁能用数据中转。',
+      channelsSub: '凭邀请码注册。每个渠道有自己的邀请码、账号上限和数据中转策略。',
       nodesSub: '所有账号的家庭节点，以及它们提供的服务。',
       edgesSub: '其他地区的中转。App 和节点实测延迟，自动用最近的。',
       settingsSub: '全局开关。数据中转在你打开之前一直关闭。',
@@ -220,8 +280,64 @@
       enable: '启用',
       makeAdmin: '设为管理员',
       removeAdmin: '取消管理员',
-      allowRelay: '开额度',
-      revokeRelay: '收回额度',
+      channel: '渠道',
+      noChannel: '无渠道',
+      modeInherit: '跟随渠道',
+      modeOn: '开',
+      modeOff: '关',
+      channelGrants: '渠道：开',
+      channelDenies: '渠道：关',
+      newChannel: '新建渠道',
+      newChannelTitle: '新建注册渠道',
+      newChannelBody: '大家凭它的邀请码注册。渠道里的账号按渠道的数据中转策略走，也可以逐个账号单独设置。',
+      channelName: '名称（小写字母、数字、-）',
+      noteOptional: '备注（可空）',
+      maxAccounts: '账号上限（可空）',
+      create: '创建',
+      signup: '注册',
+      codes: '邀请码',
+      note: '备注',
+      enabled: '启用',
+      relayOnButton: '开中转',
+      relayOffButton: '关中转',
+      signupOnButton: '开放注册',
+      signupOffButton: '暂停注册',
+      newCode: '新邀请码',
+      noChannels: '还没有渠道。新建一个，再把它的邀请码发出去。',
+      inviteCodes: '邀请码 · {name}',
+      noCodes: '还没有邀请码。新生成的邀请码只显示一次。',
+      invite: '编号',
+      state: '状态',
+      used: '已用',
+      expires: '到期',
+      untilRevoked: '作废前一直有效',
+      unlimited: '不限',
+      active_: '可用',
+      used_up: '已用完',
+      expired: '已过期',
+      revoked: '已作废',
+      revoke: '作废',
+      revokeCodeTitle: '作废这个邀请码？',
+      revokeCodeBody: '之后不能再用它注册，已用它建好的账号不受影响。',
+      newCodeTitle: '为 {name} 生成邀请码',
+      newCodeBody: '留空表示不限。邀请码只显示一次，服务器只保存它的哈希。',
+      maxUses: '可注册次数（可空）',
+      validDays: '有效天数（可空）',
+      createCode: '生成邀请码',
+      wholeNumbers: '上限要填整数，留空表示不限。',
+      codeTitle: '{name} 的邀请码',
+      codeBody: '只显示这一次 · 服务器只保存哈希 · 随时可在本页作废。',
+      codeHint: '注册时在 App 里输入即可，不区分大小写，空格和连字符可有可无。',
+      channelRelayOnTitle: '为渠道 {name} 打开数据中转？',
+      channelRelayOnBody: '总开关打开时，渠道里「跟随渠道」的账号可以经由本服务器转发流量。',
+      channelRelayOffTitle: '为渠道 {name} 关闭数据中转？',
+      channelRelayOffBody: '渠道里「跟随渠道」的账号在 15 秒内失去数据中转；单独设为「开」的账号不受影响。',
+      disableChannelTitle: '停用渠道 {name}？',
+      disableChannelBody: '它的邀请码失效，也不再给数据中转；渠道里的账号照常使用。',
+      enableChannelTitle: '启用渠道 {name}？',
+      enableChannelBody: '注册开关打开时，它的邀请码重新可用。',
+      channelsNoteClosed: '注册已关闭：只能凭邀请码注册。「跟随渠道」的账号按渠道的数据中转设置走，变更在 15 秒内对运行中的中转生效。',
+      channelsNoteOpen: '注册已开放：邀请码可填可不填，填了就进入对应渠道。「跟随渠道」的账号按渠道的数据中转设置走，变更在 15 秒内对运行中的中转生效。',
       node: '节点',
       owner: '主人',
       lastSync: '最近同步',
@@ -267,11 +383,11 @@
       revokeTitle: '取消 {name} 的管理员身份？',
       adminBody: '管理员可以管理账号、中转和设置。',
       registrationSetting: '开放注册',
-      registrationDesc: '关闭时只有管理员能建账号。',
+      registrationDesc: '关闭时只能由管理员建账号，或凭渠道邀请码注册。',
       relaySetting: '数据中转',
       relayDesc: '两端打不通直连时由服务器全速转发，消耗本服务器带宽。',
       openSetting: '对所有账号开放',
-      openDesc: '关闭时只给在「账号」页开了额度的账号。',
+      openDesc: '关闭时只给本身开了额度、或所在渠道开了数据中转的账号。',
       relayOnTitle: '打开数据中转？',
       relayOnBody: '有额度的账号的流量将经由本服务器转发，消耗服务器带宽。',
       relayOffTitle: '关闭数据中转？',
@@ -330,6 +446,7 @@
     nodes: [['rect', { x: 3, y: 4, width: 18, height: 7, rx: 2.2 }], ['rect', { x: 3, y: 13, width: 18, height: 7, rx: 2.2 }], ['path', { d: 'M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6' }]],
     edges: [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M3 12h18' }], ['path', { d: 'M12 3c2.4 2.6 3.7 5.6 3.7 9s-1.3 6.4-3.7 9c-2.4-2.6-3.7-5.6-3.7-9S9.6 5.6 12 3z' }]],
     settings: [['path', { d: 'M4 7h9M17.5 7H20M4 17h3M11.5 17H20' }], ['circle', { cx: 15.2, cy: 7, r: 2.3 }], ['circle', { cx: 9.2, cy: 17, r: 2.3 }]],
+    channels: [['path', { d: 'M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2.3a2.7 2.7 0 0 0 0 5.4V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2.3a2.7 2.7 0 0 0 0-5.4z' }], ['path', { d: 'M14.5 6.5v1.5M14.5 11.2v1.6M14.5 16v1.5' }]],
     audit: [['path', { d: 'M9 6h11M9 12h11M9 18h11' }], ['path', { d: 'M4.5 6h.01M4.5 12h.01M4.5 18h.01' }]],
     logout: [['path', { d: 'M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4' }], ['path', { d: 'M10 16l-4-4 4-4M6 12h10' }]],
     plus: [['path', { d: 'M12 5v14M5 12h14' }]],
@@ -474,12 +591,28 @@
     return {
       me: { id: 'u_demo', username: 'alice', isAdmin: true, dataRelay: true },
       settings: { registration: 'closed', dataRelayEnabled: true, dataRelayOpenToAll: false },
+      channels: [
+        ['early-access', 'First testers', true, true, false, 50, 90],
+        ['friends', 'Friends and family', false, true, false, 20, 70],
+        ['partners', null, false, true, true, null, 30],
+      ].map(([name, note, dataRelay, signupEnabled, disabled, maxAccounts, age], index) => ({
+        id: 'ch_demo' + index, name, note, dataRelay, signupEnabled, disabled, maxAccounts, createdAt: at(age * day),
+      })),
+      invites: [
+        ['ch_demo0', 3, 10, 28 * day, 2 * day, false], ['ch_demo0', 5, 5, null, 40 * day, false],
+        ['ch_demo0', 0, null, -15 * day, 45 * day, false], ['ch_demo0', 1, 20, null, 60 * day, true],
+        ['ch_demo1', 2, null, null, 20 * day, false],
+      ].map(([channelId, uses, maxUses, expiresIn, age, revoked], index) => ({
+        id: 'ci_demo' + ['4c1d9a7e', '82b0f35d', 'e6a41c09', '17fd2b6a', 'b93e0c58'][index], channelId, uses, maxUses, revoked, createdAt: at(age),
+        expiresAt: expiresIn === null ? null : now() + expiresIn,
+      })),
       users: [
-        ['alice', true, false, true, 120], ['bob', false, false, false, 64], ['carol', false, true, false, 40],
-        ['dave', false, false, true, 21], ['erin', false, false, false, 9], ['frank', false, false, false, 2],
-        ['grace', false, false, true, 1],
-      ].map(([username, isAdmin, disabled, dataRelayAllowed, age], index) => ({
-        id: 'u_demo' + index, username, isAdmin, disabled, dataRelayAllowed, createdAt: at(age * day),
+        ['alice', true, false, 'on', null, 120], ['bob', false, false, 'inherit', 'ch_demo1', 64],
+        ['carol', false, true, 'inherit', null, 40], ['dave', false, false, 'inherit', 'ch_demo0', 21],
+        ['erin', false, false, 'inherit', 'ch_demo0', 9], ['frank', false, false, 'off', 'ch_demo1', 2],
+        ['grace', false, false, 'inherit', 'ch_demo0', 1],
+      ].map(([username, isAdmin, disabled, dataRelayMode, channelId, age], index) => ({
+        id: 'u_demo' + index, username, isAdmin, disabled, dataRelayMode, channelId, createdAt: at(age * day),
       })),
       nodes: [
         ['home-nas', 'alice', 20, [['navidrome', 'Navidrome'], ['smb', 'Music share'], ['webdav', 'WebDAV']]],
@@ -490,7 +623,7 @@
         ['grace-pi', 'grace', 70, [['subsonic', 'Subsonic'], ['smb', 'SMB']]],
       ].map(([name, ownerName, seen, services], index) => ({
         id: 'd_demo' + index, name, ownerName, ownerId: 'u_' + ownerName, platform: 'linux-x86_64',
-        online: seen < 90, createdAt: at(30 * day), lastSeenAt: at(seen), relayUrl: 'https://hk1.relay.example.com/',
+        online: seen < 90, createdAt: at(30 * day), lastSeenAt: at(seen), relayUrl: 'https://east1.relay.example.com/',
         services: services.map(([id, label]) => ({ id, name: label, kind: 'http' })),
       })),
       edges: [
@@ -504,8 +637,9 @@
         ],
       })),
       audit: [
-        [40, 'alice', 'edge.invite', 'e_demo2'], [3 * 3600, null, 'settings.update', '{"dataRelayEnabled":true}'],
-        [6 * 3600, 'alice', 'user.patch', 'u_demo3 {"dataRelayAllowed":true}'], [day, 'alice', 'share.upsert', 'home-nas → bob'],
+        [40, 'alice', 'edge.invite', 'e_demo2'], [20 * 60, 'grace', 'user.signup', 'ch_demo0 ci_demo4c1d9a7e'],
+        [3 * 3600, null, 'settings.update', '{"dataRelayEnabled":true}'], [5 * 3600, 'alice', 'channel.patch', 'ch_demo0 {"dataRelay":true}'],
+        [6 * 3600, 'alice', 'user.patch', 'u_demo5 {"dataRelayMode":"off"}'], [day, 'alice', 'share.upsert', 'home-nas → bob'],
         [2 * day, null, 'edge.join', 'e_demo1'], [3 * day, 'alice', 'user.patch', 'u_demo2 {"disabled":true}'],
         [4 * day, null, 'edge.join', 'e_demo0'], [5 * day, 'alice', 'user.create', 'u_demo6'],
       ].map(([secondsAgo, actorName, action, detail]) => ({
@@ -513,6 +647,32 @@
       })),
     };
   })();
+
+  // What the server derives for an account: its channel's name and whether
+  // it has an allowance of its own or through its channel.
+  function demoUser(user) {
+    const channel = DEMO.channels.find((c) => c.id === user.channelId);
+    const viaChannel = Boolean(channel && channel.dataRelay && !channel.disabled);
+    return {
+      ...user, channel: channel ? channel.name : null,
+      dataRelayAllowed: user.dataRelayMode === 'on' || (user.dataRelayMode === 'inherit' && viaChannel),
+    };
+  }
+
+  function demoInviteState(invite) {
+    if (invite.revoked) return 'revoked';
+    if (invite.expiresAt !== null && invite.expiresAt <= now()) return 'expired';
+    if (invite.maxUses !== null && invite.uses >= invite.maxUses) return 'used_up';
+    return 'active';
+  }
+
+  function demoChannel(channel) {
+    const invites = DEMO.invites.filter((i) => i.channelId === channel.id);
+    return {
+      ...channel, accounts: DEMO.users.filter((u) => u.channelId === channel.id).length,
+      activeInvites: invites.filter((i) => demoInviteState(i) === 'active').length,
+    };
+  }
 
   async function demoApi(method, path, body) {
     const data = DEMO;
@@ -524,11 +684,40 @@
       if (method === 'PATCH') Object.assign(data.settings, body);
       return { ...data.settings };
     }
-    if (route === '/v1/admin/users') return data.users.map((user) => ({ ...user }));
+    if (route === '/v1/admin/users') return data.users.map(demoUser);
     if (parts[2] === 'users' && method === 'PATCH') {
       const user = data.users.find((u) => u.id === decodeURIComponent(parts[3]));
-      Object.assign(user, body);
-      return { ...user };
+      const { channel, ...rest } = body;
+      Object.assign(user, rest);
+      if (channel !== undefined) {
+        const found = data.channels.find((c) => c.name === channel || c.id === channel);
+        user.channelId = found ? found.id : null;
+      }
+      return demoUser(user);
+    }
+    if (route === '/v1/admin/channels' && method === 'POST') {
+      const channel = { id: 'ch_demo' + data.channels.length, name: body.name.toLowerCase(), note: body.note || null, dataRelay: false, signupEnabled: true, disabled: false, maxAccounts: body.maxAccounts ?? null, createdAt: now() };
+      data.channels.push(channel);
+      return demoChannel(channel);
+    }
+    if (route === '/v1/admin/channels') return data.channels.map(demoChannel);
+    if (parts[2] === 'channels' && parts[3]) {
+      const channel = data.channels.find((c) => c.id === decodeURIComponent(parts[3]));
+      if (parts[4] === 'invites' && method === 'POST') {
+        const invite = { id: 'ci_demo' + data.invites.length + 'b27e90d4', channelId: channel.id, uses: 0, maxUses: body.maxUses ?? null, revoked: false, createdAt: now(), expiresAt: body.validDays ? now() + body.validDays * 86400 : null };
+        data.invites.unshift(invite);
+        return { code: 'DEMO-7QK2-M9XD', invite: { ...invite, state: demoInviteState(invite) } };
+      }
+      if (parts[4] === 'invites') {
+        return data.invites.filter((i) => i.channelId === channel.id).map((i) => ({ ...i, state: demoInviteState(i) }));
+      }
+      Object.assign(channel, body);
+      return demoChannel(channel);
+    }
+    if (parts[2] === 'invites' && method === 'DELETE') {
+      const invite = data.invites.find((i) => i.id === decodeURIComponent(parts[3]));
+      invite.revoked = true;
+      return null;
     }
     if (route === '/v1/admin/nodes') return data.nodes.map((node) => ({ ...node }));
     if (route === '/v1/admin/edges' && method === 'POST') {
@@ -561,7 +750,7 @@
           data: data.settings.dataRelayEnabled ? [{ url: 'https://connect.example.com:3351/', name: 'main', region: 'central' },
             ...enabled.filter((e) => e.online).map((e) => ({ url: e.relays[1].url, name: e.name, region: e.region }))] : [],
         },
-        accounts: { total: users.length, admins: users.filter((u) => u.isAdmin).length, disabled: users.filter((u) => u.disabled).length, dataRelayAllowed: users.filter((u) => u.dataRelayAllowed).length },
+        accounts: { total: users.length, admins: users.filter((u) => u.isAdmin).length, disabled: users.filter((u) => u.disabled).length, dataRelayAllowed: users.map(demoUser).filter((u) => u.dataRelayAllowed).length },
         nodes: { total: data.nodes.length, online: data.nodes.filter((n) => n.online).length },
         clients: 14, shares: 3,
         edges: { total: data.edges.length, enabled: enabled.length, online: enabled.filter((e) => e.online).length },
@@ -677,7 +866,7 @@
 
   // ------------------------------------------------------------------ shell
 
-  const NAV_ICONS = { overview: 'overview', accounts: 'accounts', nodes: 'nodes', edges: 'edges', settings: 'settings', audit: 'audit' };
+  const NAV_ICONS = { overview: 'overview', accounts: 'accounts', channels: 'channels', nodes: 'nodes', edges: 'edges', settings: 'settings', audit: 'audit' };
 
   function renderShell(page) {
     const nav = h('nav', { class: 'nav' }, PAGES.map((name) => h('a', {
@@ -824,10 +1013,19 @@
     return edge.online ? pill(t('online'), 'good') : pill(t('offline'), '');
   }
 
+  // A <select> whose options are [value, label] pairs; server data only ever
+  // goes in as option text.
+  function select(options, current, label, onChange) {
+    const element = h('select', { class: 'select', 'aria-label': label },
+      options.map(([value, text]) => h('option', { value, selected: value === current }, text)));
+    element.addEventListener('change', () => onChange(element.value));
+    return element;
+  }
+
   async function accountsPage(main) {
     topbar(main, 'accounts');
     const skeleton = loading(main);
-    const users = await api('GET', '/v1/admin/users');
+    const [users, channels] = await Promise.all([api('GET', '/v1/admin/users'), api('GET', '/v1/admin/channels')]);
     skeleton.remove();
     const patch = async (user, change, question) => {
       if (question && !(await confirmDialog(question.title, question.body, question.danger))) return;
@@ -837,15 +1035,22 @@
         accountsPage(main).catch(failed);
       } catch (error) { failed(error); }
     };
+    const channelOptions = [['', t('noChannel')], ...channels.map((channel) => [channel.name, channel.name])];
+    const modeOptions = [['inherit', t('modeInherit')], ['on', t('modeOn')], ['off', t('modeOff')]];
     const rows = users.map((user) => h('tr', null,
       h('td', { class: 'name' }, user.username),
       h('td', null, user.isAdmin ? pill(t('admin'), 'accent plain') : h('span', { class: 'dim' }, t('member'))),
       h('td', null, user.disabled ? pill(t('disabled'), 'bad') : pill(t('active'), 'good')),
-      h('td', null, user.dataRelayAllowed ? pill(t('allowed'), 'info') : h('span', { class: 'dim' }, t('none'))),
+      h('td', null, select(channelOptions, user.channel || '', t('channel'),
+        (value) => patch(user, { channel: value || null }))),
+      h('td', { class: 'nowrap' },
+        select(modeOptions, user.dataRelayMode || (user.dataRelayAllowed ? 'on' : 'inherit'), t('relaySetting'),
+          (value) => patch(user, { dataRelayMode: value })),
+        (user.dataRelayMode || 'inherit') === 'inherit' && user.channel
+          ? h('span', { class: 'inline-hint' + (user.dataRelayAllowed ? ' on' : '') }, user.dataRelayAllowed ? t('channelGrants') : t('channelDenies'))
+          : null),
       h('td', { class: 'dim' }, when(user.createdAt)),
       h('td', { class: 'actions' }, h('div', { class: 'row-actions' },
-        h('button', { class: 'btn small', type: 'button', onclick: () => patch(user, { dataRelayAllowed: !user.dataRelayAllowed }) },
-          user.dataRelayAllowed ? t('revokeRelay') : t('allowRelay')),
         h('button', { class: 'btn small', type: 'button', onclick: () => patch(user, { isAdmin: !user.isAdmin }, {
           title: t(user.isAdmin ? 'revokeTitle' : 'grantTitle', { name: user.username }), body: t('adminBody'), danger: user.isAdmin,
         }) }, user.isAdmin ? t('removeAdmin') : t('makeAdmin')),
@@ -854,7 +1059,141 @@
           body: t(user.disabled ? 'enableBody' : 'disableBody'), danger: !user.disabled,
         }) }, user.disabled ? t('enable') : t('disable'))))));
     main.append(tableCard(t('accounts') + ' · ' + users.length, 'accounts',
-      [t('username'), t('role'), t('status'), t('relaySetting'), t('created'), t('actions')], rows, t('noAccounts')));
+      [t('username'), t('role'), t('status'), t('channel'), t('relaySetting'), t('created'), t('actions')], rows, t('noAccounts')));
+  }
+
+  // The channel whose invite codes the Channels page shows.
+  let shownChannel = null;
+
+  async function channelsPage(main) {
+    const add = h('button', { class: 'btn primary', type: 'button', onclick: () => newChannel(main) }, icon('plus', 16), t('newChannel'));
+    topbar(main, 'channels', add);
+    const skeleton = loading(main);
+    const [channels, settings] = await Promise.all([api('GET', '/v1/admin/channels'), api('GET', '/v1/admin/settings')]);
+    if (!channels.some((channel) => channel.id === shownChannel)) shownChannel = channels.length ? channels[0].id : null;
+    const shown = channels.find((channel) => channel.id === shownChannel);
+    const invites = shown ? await api('GET', '/v1/admin/channels/' + encodeURIComponent(shown.id) + '/invites') : [];
+    skeleton.remove();
+    const change = async (channel, patch, question) => {
+      if (question && !(await confirmDialog(question.title, question.body, question.danger))) return;
+      try {
+        await api('PATCH', '/v1/admin/channels/' + encodeURIComponent(channel.id), patch);
+        toast(t('saved'));
+        channelsPage(main).catch(failed);
+      } catch (error) { failed(error); }
+    };
+    const onOff = (on, kind) => on ? pill(t('on'), kind) : pill(t('off'), '');
+    const rows = channels.map((channel) => h('tr', { class: channel.id === shownChannel ? 'selected' : '' },
+      h('td', { class: 'name' },
+        h('button', { class: 'link', type: 'button', title: t('codes'), onclick: () => { shownChannel = channel.id; channelsPage(main).catch(failed); } }, channel.name),
+        channel.note ? h('div', { class: 'note' }, channel.note) : null),
+      h('td', null, channel.disabled ? pill(t('disabled'), 'bad') : pill(t('enabled'), 'good')),
+      h('td', null, onOff(channel.signupEnabled && !channel.disabled, 'good')),
+      h('td', null, onOff(channel.dataRelay && !channel.disabled, 'accent')),
+      h('td', { class: 'num' }, channel.maxAccounts === null ? String(channel.accounts) : channel.accounts + ' / ' + channel.maxAccounts),
+      h('td', { class: 'num' }, channel.activeInvites ? h('span', { class: 'count-on' }, String(channel.activeInvites)) : h('span', { class: 'dim' }, '0')),
+      h('td', { class: 'actions' }, h('div', { class: 'row-actions' },
+        h('button', { class: 'btn small', type: 'button', onclick: () => change(channel, { dataRelay: !channel.dataRelay }, channel.dataRelay
+          ? { title: t('channelRelayOffTitle', { name: channel.name }), body: t('channelRelayOffBody'), danger: true }
+          : { title: t('channelRelayOnTitle', { name: channel.name }), body: t('channelRelayOnBody'), danger: false }) },
+        icon('relay', 14), channel.dataRelay ? t('relayOffButton') : t('relayOnButton')),
+        h('button', { class: 'btn small', type: 'button', onclick: () => change(channel, { signupEnabled: !channel.signupEnabled }) },
+          channel.signupEnabled ? t('signupOffButton') : t('signupOnButton')),
+        h('button', { class: 'btn small', type: 'button', onclick: () => newCode(main, channel) }, icon('key', 14), t('newCode')),
+        h('button', { class: 'btn small' + (channel.disabled ? '' : ' danger'), type: 'button', onclick: () => change(channel, { disabled: !channel.disabled }, channel.disabled
+          ? { title: t('enableChannelTitle', { name: channel.name }), body: t('enableChannelBody'), danger: false }
+          : { title: t('disableChannelTitle', { name: channel.name }), body: t('disableChannelBody'), danger: true }) },
+        icon('power', 14), channel.disabled ? t('enable') : t('disable'))))));
+    main.append(tableCard(t('channels') + ' · ' + channels.length, 'channels',
+      [t('channel'), t('status'), t('signup'), t('relaySetting'), t('accounts'), t('codes'), t('actions')], rows, t('noChannels')));
+
+    if (shown) {
+      const stateKind = { active: 'good', used_up: '', expired: 'warn', revoked: 'bad' };
+      const stateLabel = { active: t('active_'), used_up: t('used_up'), expired: t('expired'), revoked: t('revoked') };
+      const inviteRows = invites.map((invite) => h('tr', null,
+        h('td', { class: 'mono dim' }, 'ci_…' + invite.id.slice(-8)),
+        h('td', null, pill(stateLabel[invite.state] || invite.state, stateKind[invite.state] || '')),
+        h('td', { class: 'num' }, invite.uses + ' / ' + (invite.maxUses === null ? t('unlimited') : invite.maxUses)),
+        h('td', { class: 'dim' }, invite.expiresAt === null ? t('untilRevoked') : when(invite.expiresAt)),
+        h('td', { class: 'dim' }, when(invite.createdAt)),
+        h('td', { class: 'actions' }, invite.state === 'active' ? h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+          if (!(await confirmDialog(t('revokeCodeTitle'), t('revokeCodeBody'), true))) return;
+          try {
+            await api('DELETE', '/v1/admin/invites/' + encodeURIComponent(invite.id));
+            toast(t('saved'));
+            channelsPage(main).catch(failed);
+          } catch (error) { failed(error); }
+        } }, icon('trash', 14), t('revoke')) : null)));
+      main.append(tableCard(t('inviteCodes', { name: shown.name }), 'key',
+        [t('invite'), t('state'), t('used'), t('expires'), t('created'), t('actions')], inviteRows, t('noCodes'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => newCode(main, shown) }, icon('plus', 14), t('newCode'))));
+    }
+    main.append(h('div', { class: 'callout' }, icon('info', 17),
+      h('div', null, settings.registration === 'open' ? t('channelsNoteOpen') : t('channelsNoteClosed'))));
+  }
+
+  // A small form in a dialog; resolves with what `submit` returned, or null.
+  function formDialog(title, body, iconName, fields, submitLabel, submit) {
+    return modal((box, close) => {
+      const inputs = fields.map(([id, label, extra]) => h('input', { id, maxlength: 64, autocomplete: 'off', spellcheck: 'false', ...(extra || {}) }));
+      const error = h('div', { class: 'form-error' });
+      const form = h('form', { novalidate: true },
+        fields.map(([id, label], index) => h('div', { class: 'field' }, h('label', { for: id }, label), inputs[index])),
+        error,
+        h('div', { class: 'buttons' },
+          h('button', { class: 'btn', type: 'button', onclick: () => close(null) }, t('cancel')),
+          h('button', { class: 'btn primary', type: 'submit' }, icon(iconName, 15), submitLabel)));
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        try { close(await submit(inputs.map((input) => input.value.trim()))); } catch (failure) { error.textContent = failure.message; }
+      });
+      append(box, [h('h3', null, icon(iconName, 20), title), h('p', null, body), form]);
+    });
+  }
+
+  // Empty means none; anything else must be a whole number.
+  function limit(text) {
+    if (text === '') return null;
+    if (!/^[0-9]+$/.test(text)) throw new Error(t('wholeNumbers'));
+    return Number(text);
+  }
+
+  async function newChannel(main) {
+    const created = await formDialog(t('newChannelTitle'), t('newChannelBody'), 'channels', [
+      ['channel-name', t('channelName'), { placeholder: 'early-access', maxlength: 32 }],
+      ['channel-note', t('noteOptional'), { maxlength: 200 }],
+      ['channel-max', t('maxAccounts'), { inputmode: 'numeric', placeholder: '50' }],
+    ], t('create'), ([name, note, max]) => api('POST', '/v1/admin/channels', { name, note: note || null, maxAccounts: limit(max) }));
+    if (!created) return;
+    shownChannel = created.id;
+    toast(t('saved'));
+    channelsPage(main).catch(failed);
+  }
+
+  async function newCode(main, channel) {
+    const created = await formDialog(t('newCodeTitle', { name: channel.name }), t('newCodeBody'), 'key', [
+      ['code-uses', t('maxUses'), { inputmode: 'numeric', placeholder: '10' }],
+      ['code-days', t('validDays'), { inputmode: 'numeric', placeholder: '30' }],
+    ], t('createCode'), ([uses, days]) => api('POST', '/v1/admin/channels/' + encodeURIComponent(channel.id) + '/invites', { maxUses: limit(uses), validDays: limit(days) }));
+    if (!created) return;
+    shownChannel = channel.id;
+    await showCode(channel.name, created.code);
+    channelsPage(main).catch(failed);
+  }
+
+  function showCode(name, code) {
+    return modal((box, close) => {
+      const copy = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+        try { await navigator.clipboard.writeText(code); toast(t('copied')); } catch (error) { failed(error); }
+      } }, icon('copy', 14), t('copy'));
+      append(box, [
+        h('h3', null, icon('key', 20), t('codeTitle', { name })),
+        h('p', null, t('codeBody')),
+        h('div', { class: 'token code' }, h('span', null, code), copy),
+        h('div', { class: 'hint' }, t('codeHint')),
+        h('div', { class: 'buttons' }, h('button', { class: 'btn primary', type: 'button', onclick: () => close(true) }, t('done'))),
+      ]);
+    });
   }
 
   async function nodesPage(main) {
@@ -900,7 +1239,7 @@
       [t('edge'), t('region'), t('status'), t('relays'), t('heartbeat'), t('address'), t('actions')], rows, t('noEdges')));
     // Demo only: show the token dialog straight away (for screenshots).
     if (demo && new URLSearchParams(location.hash.split('?')[1] || '').has('token')) {
-      showToken(main, 'sg-1', 'pcj_DEMO-not-a-real-token-q8sXo4dZbN9uL5eWfGaT');
+      showToken(main, 'south-2', 'pcj_DEMO-not-a-real-token-q8sXo4dZbN9uL5eWfGaT');
     }
   }
 
@@ -987,7 +1326,7 @@
     main.append(tableCard(t('audit'), 'audit', [t('time'), t('actor'), t('action'), t('detail')], rows, t('nothingYet')));
   }
 
-  const PAGE_VIEWS = { overview: overviewPage, accounts: accountsPage, nodes: nodesPage, edges: edgesPage, settings: settingsPage, audit: auditPage };
+  const PAGE_VIEWS = { overview: overviewPage, accounts: accountsPage, channels: channelsPage, nodes: nodesPage, edges: edgesPage, settings: settingsPage, audit: auditPage };
 
   window.addEventListener('hashchange', () => { render().catch(failed); });
   render().catch(failed);

@@ -13,9 +13,11 @@ pub const API_VERSION_PREFIX: &str = "/v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistrationMode {
-    /// Only an administrator creates accounts (the default).
+    /// Only administrators create accounts, and people with a registration
+    /// channel's invite code sign up (the default).
     Closed,
-    /// Anyone who can reach the server can sign up.
+    /// Anyone who can reach the server can sign up; an invite code is
+    /// optional and picks the channel.
     Open,
 }
 
@@ -26,6 +28,11 @@ pub struct ServerInfo {
     pub version: String,
     pub registration: RegistrationMode,
     pub relays: RelayDirectory,
+    /// Some channel accepts sign-ups with an invite code: apps offer a field
+    /// for one (required while registration is closed). Older servers leave
+    /// it out.
+    #[serde(default)]
+    pub invites: bool,
 }
 
 /// The two kinds of relay.
@@ -35,8 +42,9 @@ pub enum RelayTier {
     /// Rate limited; every registered endpoint may use it to set up
     /// connections and punch holes. Not enough bandwidth to stream media.
     Signal,
-    /// Full bandwidth; only for accounts with a data-relay allowance, and
-    /// only while the operator has it switched on.
+    /// Full bandwidth; only for accounts with a data-relay allowance (their
+    /// own or their registration channel's), and only while the operator
+    /// has it switched on.
     Data,
 }
 
@@ -93,6 +101,11 @@ impl RelayDirectory {
 pub struct Credentials {
     pub username: String,
     pub password: String,
+    /// Only for sign-up (`POST /v1/auth/register`): a channel's invite code.
+    /// Required while registration is closed; puts the account in that
+    /// channel. Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
 }
 
 /// Signs in with a ticket from a trusted identity provider
@@ -376,8 +389,9 @@ pub struct Settings {
     pub registration: RegistrationMode,
     /// Operator switch for the full-bandwidth relay. Off by default.
     pub data_relay_enabled: bool,
-    /// When on, every account gets the data relay; otherwise only accounts
-    /// an administrator allowed. Off by default.
+    /// When on, every account set to [`DataRelayMode::Inherit`] gets the
+    /// data relay; otherwise only accounts allowed on their own or by their
+    /// registration channel. Accounts set to `off` never do. Off by default.
     pub data_relay_open_to_all: bool,
 }
 
@@ -396,8 +410,19 @@ pub struct AdminUserView {
     pub username: String,
     pub is_admin: bool,
     pub disabled: bool,
+    /// The account has a data-relay allowance of its own (`on`) or through
+    /// its channel (`inherit` in a channel that grants it). The operator
+    /// switch and "open to every account" are not counted here.
     pub data_relay_allowed: bool,
     pub created_at: u64,
+    /// Older servers leave the fields below out.
+    #[serde(default)]
+    pub data_relay_mode: DataRelayMode,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// The channel's name.
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,7 +439,179 @@ pub struct AdminCreateUser {
 pub struct AdminUserPatch {
     pub disabled: Option<bool>,
     pub is_admin: Option<bool>,
+    /// Kept for older clients: `true` is [`DataRelayMode::On`], `false` is
+    /// [`DataRelayMode::Inherit`]. `data_relay_mode` wins when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_relay_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_relay_mode: Option<DataRelayMode>,
+    /// A channel id or name; `null` takes the account out of its channel.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub channel: Option<Option<String>>,
+}
+
+/// How an account's data-relay access is decided (when the operator has the
+/// data relay switched on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataRelayMode {
+    /// As its channel says, or as "open to every account" says.
+    #[default]
+    Inherit,
+    /// Allowed, whatever the channel says.
+    On,
+    /// Never, whatever the channel or "open to every account" say.
+    Off,
+}
+
+impl DataRelayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "inherit" => Some(Self::Inherit),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Lets a patch tell "leave it" (field absent) from "clear it" (`null`).
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+// --------------------------------------------------------------- channels
+
+/// A registration channel: people sign up with one of its invite codes and
+/// their accounts follow its data-relay policy unless overridden per account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelView {
+    pub id: String,
+    /// Short lowercase slug, e.g. `early-access`.
+    pub name: String,
+    pub note: Option<String>,
+    /// Accounts set to `inherit` may use the data relay.
+    pub data_relay: bool,
+    /// Its invite codes open new accounts.
+    pub signup_enabled: bool,
+    /// No more sign-ups once it has this many accounts; `None` = unlimited.
+    pub max_accounts: Option<u64>,
+    /// A disabled channel takes no sign-ups and grants nothing; its accounts
+    /// keep working.
+    pub disabled: bool,
+    pub created_at: u64,
+    pub accounts: u64,
+    /// Invite codes that could still be used now.
+    pub active_invites: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelCreate {
+    pub name: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub data_relay: bool,
+    #[serde(default)]
+    pub max_accounts: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPatch {
+    /// `null` (or an empty string) clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub note: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_relay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signup_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// `null` removes the limit.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub max_accounts: Option<Option<u64>>,
+}
+
+/// Creates an invite code for a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteCreate {
+    /// Sign-ups it allows; `None` = unlimited (the channel's limits still apply).
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+    /// Days it stays valid; `None` = until revoked.
+    #[serde(default)]
+    pub valid_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteState {
+    Active,
+    UsedUp,
+    Expired,
+    Revoked,
+}
+
+impl InviteState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::UsedUp => "used_up",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// An invite code without the code: it is shown once, when created, and
+/// only its hash is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteView {
+    pub id: String,
+    pub channel_id: String,
+    pub uses: u64,
+    pub max_uses: Option<u64>,
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
+    pub created_at: u64,
+    pub state: InviteState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteCreated {
+    /// `XXXX-XXXX-XXXX`; shown this once.
+    pub code: String,
+    pub invite: InviteView,
 }
 
 // ------------------------------------------------------------------ edges
@@ -528,4 +725,84 @@ pub struct ErrorBody {
     /// Stable machine-readable code, e.g. `not_found`.
     pub error: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Old clients talk to new servers and new clients to old servers.
+    #[test]
+    fn channel_fields_are_additive() {
+        let old_sign_up: Credentials =
+            serde_json::from_str(r#"{"username":"alice","password":"secret pass"}"#).unwrap();
+        assert_eq!(old_sign_up.invite_code, None);
+        let login = serde_json::to_value(&old_sign_up).unwrap();
+        assert!(login.get("inviteCode").is_none());
+        let with_code = Credentials {
+            invite_code: Some("ABCD-EFGH-JK01".into()),
+            ..old_sign_up
+        };
+        assert_eq!(
+            serde_json::to_value(&with_code).unwrap()["inviteCode"],
+            "ABCD-EFGH-JK01"
+        );
+
+        let key = "7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2";
+        let old_info: ServerInfo = serde_json::from_str(&format!(
+            r#"{{"serverKey":"{key}","version":"0.1.0","registration":"closed",
+                "relays":{{"signal":[],"data":[]}}}}"#
+        ))
+        .unwrap();
+        assert!(!old_info.invites);
+
+        let old_user: AdminUserView = serde_json::from_str(
+            r#"{"id":"u_1","username":"bob","isAdmin":false,"disabled":false,
+                "dataRelayAllowed":true,"createdAt":1}"#,
+        )
+        .unwrap();
+        assert_eq!(old_user.data_relay_mode, DataRelayMode::Inherit);
+        assert_eq!(old_user.channel, None);
+    }
+
+    #[test]
+    fn patches_tell_absent_from_null() {
+        let absent: AdminUserPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.channel, None);
+        let cleared: AdminUserPatch = serde_json::from_str(r#"{"channel":null}"#).unwrap();
+        assert_eq!(cleared.channel, Some(None));
+        let moved: AdminUserPatch =
+            serde_json::from_str(r#"{"channel":"early","dataRelayMode":"off"}"#).unwrap();
+        assert_eq!(moved.channel, Some(Some("early".into())));
+        assert_eq!(moved.data_relay_mode, Some(DataRelayMode::Off));
+        assert_eq!(
+            serde_json::to_string(&cleared).unwrap(),
+            r#"{"disabled":null,"isAdmin":null,"channel":null}"#
+        );
+
+        let limit: ChannelPatch = serde_json::from_str(r#"{"maxAccounts":null}"#).unwrap();
+        assert_eq!(limit.max_accounts, Some(None));
+        let untouched: ChannelPatch = serde_json::from_str(r#"{"dataRelay":true}"#).unwrap();
+        assert_eq!(untouched.max_accounts, None);
+        assert_eq!(untouched.note, None);
+    }
+
+    #[test]
+    fn relay_modes_read_and_write_lowercase() {
+        for mode in [
+            DataRelayMode::Inherit,
+            DataRelayMode::On,
+            DataRelayMode::Off,
+        ] {
+            assert_eq!(DataRelayMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(
+                serde_json::to_value(mode).unwrap(),
+                serde_json::Value::from(mode.as_str())
+            );
+        }
+        assert_eq!(DataRelayMode::parse(" ON "), Some(DataRelayMode::On));
+        assert_eq!(DataRelayMode::parse("yes"), None);
+    }
 }

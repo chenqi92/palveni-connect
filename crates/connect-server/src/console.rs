@@ -6,6 +6,7 @@
 //! running server at its next relay check (within 15 seconds) and edges
 //! within one heartbeat.
 
+mod channels;
 mod draw;
 pub mod svg;
 pub mod text;
@@ -14,7 +15,8 @@ mod theme;
 use std::time::{Duration, Instant};
 
 use palveni_connect_proto::api::{
-    AdminUserPatch, EdgeInvite, EdgePatch, EdgeView, RegistrationMode, Settings, SettingsPatch,
+    AdminUserPatch, ChannelView, DataRelayMode, EdgeInvite, EdgePatch, EdgeView, InviteView,
+    RegistrationMode, Settings, SettingsPatch,
 };
 use palveni_connect_proto::time::unix_now;
 use ratatui::DefaultTerminal;
@@ -36,15 +38,17 @@ const AUDIT_ROWS: usize = 200;
 enum Tab {
     Overview,
     Users,
+    Channels,
     Nodes,
     Edges,
     Settings,
     Audit,
 }
 
-const TABS: [Tab; 6] = [
+const TABS: [Tab; 7] = [
     Tab::Overview,
     Tab::Users,
+    Tab::Channels,
     Tab::Nodes,
     Tab::Edges,
     Tab::Settings,
@@ -56,6 +60,7 @@ impl Tab {
         match self {
             Self::Overview => tr(lang, "Overview", "概览"),
             Self::Users => tr(lang, "Accounts", "账号"),
+            Self::Channels => tr(lang, "Channels", "渠道"),
             Self::Nodes => tr(lang, "Nodes", "节点"),
             Self::Edges => tr(lang, "Edge relays", "边缘中转"),
             Self::Settings => tr(lang, "Settings", "设置"),
@@ -73,6 +78,9 @@ struct Snapshot {
     settings: Option<Settings>,
     counts: Counts,
     users: Vec<User>,
+    channels: Vec<ChannelView>,
+    /// The invites of each channel, in the order of `channels`.
+    invites: Vec<Vec<InviteView>>,
     nodes: Vec<NodeRow>,
     edges: Vec<EdgeView>,
     audit: Vec<AuditRow>,
@@ -84,7 +92,12 @@ struct Snapshot {
 enum Action {
     ToggleDisabled(String),
     ToggleAdmin(String),
-    ToggleRelay(String),
+    /// inherit, then on, then off.
+    CycleRelayMode(String),
+    ToggleChannelRelay(String),
+    ToggleChannelSignup(String),
+    ToggleChannelDisabled(String),
+    RevokeInvite(String),
     ToggleEdge(String),
     RemoveEdge(String),
     ToggleRegistration,
@@ -106,6 +119,14 @@ enum Modal {
     },
     /// The one-time join token of a freshly invited edge.
     Token { edge: String, token: String },
+    /// A small form: a new channel or a new invite code.
+    Form(channels::Form),
+    /// A freshly created invite code, shown this once.
+    InviteCode {
+        channel: String,
+        code: String,
+        limits: String,
+    },
 }
 
 struct App {
@@ -113,7 +134,10 @@ struct App {
     server_key: String,
     lang: Lang,
     tab: Tab,
-    tables: [TableState; 6],
+    tables: [TableState; 7],
+    /// The selected channel's invites, and whether the arrows move in them.
+    invite_table: TableState,
+    invite_focus: bool,
     snapshot: Snapshot,
     modal: Option<Modal>,
     status: Option<(String, bool, Instant)>,
@@ -138,10 +162,17 @@ fn load(store: &Store) -> Result<Snapshot> {
     store.call_blocking(|c| {
         let now = unix_now();
         let online_since = now.saturating_sub(ops::ONLINE_WINDOW_SECS);
+        let channels = ops::channels::list(c, now)?;
+        let invites = channels
+            .iter()
+            .map(|channel| ops::channels::invites(c, &channel.id, now))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Snapshot {
             settings: Some(settings::load(c)?),
             counts: views::counts(c, online_since)?,
             users: users::list(c)?,
+            channels,
+            invites,
             nodes: views::nodes(c)?,
             edges: ops::edges::list(c, now)?,
             audit: views::audit(c, AUDIT_ROWS)?,
@@ -158,6 +189,8 @@ impl App {
             lang,
             tab: Tab::Overview,
             tables: Default::default(),
+            invite_table: TableState::default(),
+            invite_focus: false,
             snapshot: Snapshot::default(),
             modal: None,
             status: None,
@@ -198,18 +231,19 @@ impl App {
         let lengths = [
             0,
             self.snapshot.users.len(),
+            self.snapshot.channels.len(),
             self.snapshot.nodes.len(),
             self.snapshot.edges.len(),
             3,
             self.snapshot.audit.len(),
         ];
         for (table, len) in self.tables.iter_mut().zip(lengths) {
-            match (table.selected(), len) {
-                (_, 0) => table.select(None),
-                (None, _) => table.select(Some(0)),
-                (Some(selected), len) if selected >= len => table.select(Some(len - 1)),
-                _ => {}
-            }
+            clamp(table, len);
+        }
+        let invites = self.selected_invites().len();
+        clamp(&mut self.invite_table, invites);
+        if invites == 0 {
+            self.invite_focus = false;
         }
     }
 
@@ -227,6 +261,25 @@ impl App {
 
     fn selected_edge(&self) -> Option<&EdgeView> {
         self.selected().and_then(|i| self.snapshot.edges.get(i))
+    }
+
+    fn selected_channel(&self) -> Option<&ChannelView> {
+        self.tables[Tab::Channels.index()]
+            .selected()
+            .and_then(|i| self.snapshot.channels.get(i))
+    }
+
+    fn selected_invites(&self) -> &[InviteView] {
+        self.tables[Tab::Channels.index()]
+            .selected()
+            .and_then(|i| self.snapshot.invites.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn selected_invite(&self) -> Option<&InviteView> {
+        self.invite_table
+            .selected()
+            .and_then(|i| self.selected_invites().get(i))
     }
 
     // ------------------------------------------------------------ keys
@@ -248,7 +301,7 @@ impl App {
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                 self.tab = TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()];
             }
-            KeyCode::Char(digit @ '1'..='6') => {
+            KeyCode::Char(digit @ '1'..='7') => {
                 let index = usize::from(u8::try_from(digit).unwrap_or(b'1') - b'1');
                 self.tab = TABS[index.min(TABS.len() - 1)];
             }
@@ -258,9 +311,34 @@ impl App {
                     Lang::Zh => Lang::En,
                 };
             }
-            KeyCode::Down | KeyCode::Char('j') => self.tables[self.tab.index()].select_next(),
-            KeyCode::Up | KeyCode::Char('k') => self.tables[self.tab.index()].select_previous(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(true),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(false),
             _ => self.on_tab_key(key.code),
+        }
+    }
+
+    fn move_selection(&mut self, down: bool) {
+        if self.tab == Tab::Channels && self.invite_focus {
+            if down {
+                self.invite_table.select_next();
+            } else {
+                self.invite_table.select_previous();
+            }
+            let invites = self.selected_invites().len();
+            clamp(&mut self.invite_table, invites);
+            return;
+        }
+        let table = &mut self.tables[self.tab.index()];
+        let before = table.selected();
+        if down {
+            table.select_next();
+        } else {
+            table.select_previous();
+        }
+        if self.tab == Tab::Channels && self.tables[self.tab.index()].selected() != before {
+            self.invite_table.select(None);
+            let invites = self.selected_invites().len();
+            clamp(&mut self.invite_table, invites);
         }
     }
 
@@ -315,10 +393,11 @@ impl App {
             }
             (Tab::Users, KeyCode::Char('r')) => {
                 if let Some(user) = self.selected_user() {
-                    let action = Action::ToggleRelay(user.id.clone());
+                    let action = Action::CycleRelayMode(user.id.clone());
                     self.apply(action);
                 }
             }
+            (Tab::Channels, code) => self.on_channels_key(code),
             (Tab::Edges, KeyCode::Char('i')) => {
                 self.modal = Some(Modal::InviteEdge {
                     name: String::new(),
@@ -391,7 +470,8 @@ impl App {
 
     fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) {
         match modal {
-            Modal::Token { .. } => {}
+            Modal::Token { .. } | Modal::InviteCode { .. } => {}
+            Modal::Form(form) => self.on_form_key(form, key),
             Modal::Confirm {
                 title,
                 message,
@@ -480,7 +560,9 @@ impl App {
         let settings = self.snapshot.settings.clone();
         let result = self.store.call_blocking(|c| -> Result<String> {
             match &action {
-                Action::ToggleDisabled(id) | Action::ToggleAdmin(id) | Action::ToggleRelay(id) => {
+                Action::ToggleDisabled(id)
+                | Action::ToggleAdmin(id)
+                | Action::CycleRelayMode(id) => {
                     let user = users::by_id(c, id)?.ok_or(Error::NotFound)?;
                     let patch = match action {
                         Action::ToggleDisabled(_) => AdminUserPatch {
@@ -492,7 +574,11 @@ impl App {
                             ..AdminUserPatch::default()
                         },
                         _ => AdminUserPatch {
-                            data_relay_allowed: Some(!user.data_relay_allowed),
+                            data_relay_mode: Some(match user.data_relay_mode {
+                                DataRelayMode::Inherit => DataRelayMode::On,
+                                DataRelayMode::On => DataRelayMode::Off,
+                                DataRelayMode::Off => DataRelayMode::Inherit,
+                            }),
                             ..AdminUserPatch::default()
                         },
                     };
@@ -507,14 +593,10 @@ impl App {
                             } else {
                                 "member"
                             },
-                            if after.data_relay_allowed {
-                                "allowed"
-                            } else {
-                                "not allowed"
-                            }
+                            channels::mode_label(lang, &after),
                         ),
                         Lang::Zh => format!(
-                            "{}：{}，{}，数据中转额度{}",
+                            "{}：{}，{}，数据中转{}",
                             after.username,
                             if after.disabled {
                                 "已停用"
@@ -526,14 +608,14 @@ impl App {
                             } else {
                                 "普通账号"
                             },
-                            if after.data_relay_allowed {
-                                "已开"
-                            } else {
-                                "未开"
-                            }
+                            channels::mode_label(lang, &after),
                         ),
                     })
                 }
+                Action::ToggleChannelRelay(id)
+                | Action::ToggleChannelSignup(id)
+                | Action::ToggleChannelDisabled(id)
+                | Action::RevokeInvite(id) => channels::apply(c, &action, id, lang, now),
                 Action::ToggleEdge(id) => {
                     let edge = ops::edges::list(c, now)?
                         .into_iter()
@@ -588,6 +670,16 @@ impl App {
             Err(error) => self.say(error.to_string(), false),
         }
         self.refresh();
+    }
+}
+
+/// Keeps a table's selection on a row that exists.
+fn clamp(table: &mut TableState, len: usize) {
+    match (table.selected(), len) {
+        (_, 0) => table.select(None),
+        (None, _) => table.select(Some(0)),
+        (Some(selected), len) if selected >= len => table.select(Some(len - 1)),
+        _ => {}
     }
 }
 

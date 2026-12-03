@@ -9,7 +9,8 @@ use std::time::Duration;
 use common::*;
 use palveni_connect_client::{ClientError, ConnectorOptions, PathKind};
 use palveni_connect_proto::api::{
-    AdminUserPatch, EdgeInvite, EdgePatch, GrantRequest, SettingsPatch, ShareRequest,
+    AdminUserPatch, ChannelCreate, ChannelPatch, DataRelayMode, EdgeInvite, EdgePatch,
+    GrantRequest, InviteCreate, InviteState, SettingsPatch, ShareRequest,
 };
 use palveni_connect_proto::wire::{NodeFrame, RefusalCode};
 use palveni_connect_proto::{SecretIdentity, ServiceScope, verify_grant};
@@ -589,6 +590,7 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
             audience: "palveni-connect".into(),
             allow_signup: true,
             relay_from_ticket: true,
+            channel: None,
         }],
     };
     let server = palveni_connect_server::ConnectServer::start(config)
@@ -653,4 +655,176 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
         Err(ClientError::NotFound)
     ));
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invite_codes_sign_people_up_and_channels_steer_the_data_relay() {
+    let world = World::start(both_relays()).await;
+    let root = world.user("root", true).await;
+    let alice = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+
+    // Registration is closed and no channel takes sign-ups yet.
+    assert!(!alice.info().await.unwrap().invites);
+    assert!(matches!(
+        alice.sign_up("alice", PASSWORD, None).await,
+        Err(ClientError::Forbidden(_))
+    ));
+
+    root.admin_create_channel(&ChannelCreate {
+        name: "early".into(),
+        note: Some("first testers".into()),
+        data_relay: false,
+        max_accounts: Some(10),
+    })
+    .await
+    .unwrap();
+    let created = root
+        .admin_create_invite(
+            "early",
+            &InviteCreate {
+                max_uses: Some(1),
+                valid_days: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(alice.info().await.unwrap().invites);
+
+    // A wrong code, then the right one typed carelessly.
+    let Err(ClientError::Forbidden(wrong)) = alice
+        .sign_up("alice", PASSWORD, Some("0000-0000-0000"))
+        .await
+    else {
+        panic!("a wrong code was accepted");
+    };
+    let typed = created.code.to_lowercase().replace('-', " ");
+    let session = alice
+        .sign_up("alice", PASSWORD, Some(&typed))
+        .await
+        .unwrap();
+    assert!(!session.user.data_relay);
+    // Used up: the same answer as a wrong code.
+    let bob = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    let Err(ClientError::Forbidden(used_up)) =
+        bob.sign_up("bob", PASSWORD, Some(&created.code)).await
+    else {
+        panic!("a used-up code was accepted");
+    };
+    assert_eq!(used_up, wrong);
+    let invites = root.admin_channel_invites("early").await.unwrap();
+    assert_eq!(
+        (invites[0].uses, invites[0].state),
+        (1, InviteState::UsedUp)
+    );
+    let account = root
+        .admin_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.username == "alice")
+        .unwrap();
+    assert_eq!(account.channel.as_deref(), Some("early"));
+    assert_eq!(account.data_relay_mode, DataRelayMode::Inherit);
+
+    // Alice's node and phone.
+    let home = home_node(&world, &alice, vec![echo_service().await]).await;
+    let phone = alice
+        .register_device(&SecretIdentity::generate().unwrap(), "phone", Some("test"))
+        .await
+        .unwrap();
+    let relay_flag = || async {
+        let request = GrantRequest {
+            device_id: phone.id.clone(),
+            services: None,
+        };
+        alice.grant(&home.id, &request).await.unwrap().relay
+    };
+    let data_url = world.server.relays().data[0].url.clone();
+    let signal_url = world.server.relays().signal[0].url.clone();
+
+    // The operator switch is on, but the channel does not grant it.
+    root.admin_update_settings(&SettingsPatch {
+        data_relay_enabled: Some(true),
+        ..SettingsPatch::default()
+    })
+    .await
+    .unwrap();
+    assert!(!relay_flag().await);
+    assert!(!alice.me().await.unwrap().data_relay);
+
+    // The channel grants it: grants carry the flag and the node moves.
+    let channel_relay = |on: bool| ChannelPatch {
+        data_relay: Some(on),
+        ..ChannelPatch::default()
+    };
+    root.admin_update_channel("early", &channel_relay(true))
+        .await
+        .unwrap();
+    assert!(relay_flag().await);
+    assert!(alice.me().await.unwrap().data_relay);
+    home.wait_for("node homes on the data relay", |status| {
+        status.home_relay.as_deref() == Some(data_url.as_str())
+    })
+    .await;
+
+    // The account's own setting wins over its channel.
+    let mode = |mode| AdminUserPatch {
+        data_relay_mode: Some(mode),
+        ..AdminUserPatch::default()
+    };
+    root.admin_update_user(&account.id, &mode(DataRelayMode::Off))
+        .await
+        .unwrap();
+    assert!(!relay_flag().await);
+    home.wait_for("node back on the signal relay", |status| {
+        status.home_relay.as_deref() == Some(signal_url.as_str())
+    })
+    .await;
+    root.admin_update_user(&account.id, &mode(DataRelayMode::Inherit))
+        .await
+        .unwrap();
+    assert!(relay_flag().await);
+
+    // The channel takes it back.
+    root.admin_update_channel("early", &channel_relay(false))
+        .await
+        .unwrap();
+    assert!(!relay_flag().await);
+    home.wait_for("node leaves the data relay", |status| {
+        status.home_relay.as_deref() == Some(signal_url.as_str())
+    })
+    .await;
+
+    // A revoked code stops working; so does every code of a disabled
+    // channel, while its members keep signing in.
+    let spare = root
+        .admin_create_invite("early", &InviteCreate::default())
+        .await
+        .unwrap();
+    let fresh = root
+        .admin_create_invite("early", &InviteCreate::default())
+        .await
+        .unwrap();
+    root.admin_revoke_invite(&spare.invite.id).await.unwrap();
+    assert!(matches!(
+        bob.sign_up("bob", PASSWORD, Some(&spare.code)).await,
+        Err(ClientError::Forbidden(message)) if message == wrong
+    ));
+    root.admin_update_channel(
+        "early",
+        &ChannelPatch {
+            disabled: Some(true),
+            ..ChannelPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!bob.info().await.unwrap().invites);
+    assert!(matches!(
+        bob.sign_up("bob", PASSWORD, Some(&fresh.code)).await,
+        Err(ClientError::Forbidden(message)) if message == wrong
+    ));
+    let again = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    again.login("alice", PASSWORD).await.unwrap();
+    home.node.shutdown().await;
 }

@@ -1,18 +1,23 @@
-//! Read-only administration endpoints for the web console, beyond accounts,
-//! settings and edges. Like every `/v1/admin/*` endpoint they exist only with
+//! Administration endpoints for the web console beyond accounts, settings
+//! and edges: read-only views, and registration channels with their invite
+//! codes. Like every `/v1/admin/*` endpoint they exist only with
 //! `[api] admin` and answer administrators only.
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::routing::get;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, patch};
 use axum::{Json, Router};
 use palveni_connect_proto::EndpointKey;
-use palveni_connect_proto::api::{RelayDirectory, ServiceInfo, Settings};
+use palveni_connect_proto::api::{
+    ChannelCreate, ChannelPatch, ChannelView, InviteCreate, InviteCreated, InviteView,
+    RelayDirectory, ServiceInfo, Settings,
+};
 use palveni_connect_proto::time::unix_now;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{AdminUser, ApiError, AppState};
+use crate::api::{AdminUser, ApiError, ApiJson, AppState};
 use crate::ops;
 use crate::store::{settings, views};
 
@@ -99,6 +104,16 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/admin/overview", get(overview))
         .route("/v1/admin/nodes", get(nodes))
         .route("/v1/admin/audit", get(audit))
+        .route(
+            "/v1/admin/channels",
+            get(list_channels).post(create_channel),
+        )
+        .route("/v1/admin/channels/{id}", patch(patch_channel))
+        .route(
+            "/v1/admin/channels/{id}/invites",
+            get(list_invites).post(create_invite),
+        )
+        .route("/v1/admin/invites/{id}", delete(revoke_invite))
 }
 
 type Shared = State<Arc<AppState>>;
@@ -193,4 +208,89 @@ async fn audit(
         })
         .await?;
     Ok(Json(rows))
+}
+
+// --------------------------------------------------------------- channels
+
+async fn list_channels(
+    State(state): Shared,
+    _: AdminUser,
+) -> Result<Json<Vec<ChannelView>>, ApiError> {
+    Ok(Json(
+        state
+            .store
+            .call(|c| ops::channels::list(c, unix_now()))
+            .await?,
+    ))
+}
+
+async fn create_channel(
+    State(state): Shared,
+    AdminUser(admin): AdminUser,
+    ApiJson(body): ApiJson<ChannelCreate>,
+) -> Result<Json<ChannelView>, ApiError> {
+    let channel = state
+        .store
+        .call(move |c| ops::channels::create(c, Some(&admin.id), &body, unix_now()))
+        .await?;
+    Ok(Json(channel))
+}
+
+/// `id` is a channel id or name.
+async fn patch_channel(
+    State(state): Shared,
+    AdminUser(admin): AdminUser,
+    Path(channel): Path<String>,
+    ApiJson(body): ApiJson<ChannelPatch>,
+) -> Result<Json<ChannelView>, ApiError> {
+    let channel = state
+        .store
+        .call(move |c| ops::channels::patch(c, Some(&admin.id), &channel, &body, unix_now()))
+        .await?;
+    // The channel's relay policy may have changed for all its accounts.
+    state.access_changed.notify_one();
+    Ok(Json(channel))
+}
+
+async fn list_invites(
+    State(state): Shared,
+    _: AdminUser,
+    Path(channel): Path<String>,
+) -> Result<Json<Vec<InviteView>>, ApiError> {
+    Ok(Json(
+        state
+            .store
+            .call(move |c| ops::channels::invites(c, &channel, unix_now()))
+            .await?,
+    ))
+}
+
+/// The reply carries the code; it is not stored and cannot be read again.
+async fn create_invite(
+    State(state): Shared,
+    AdminUser(admin): AdminUser,
+    Path(channel): Path<String>,
+    ApiJson(body): ApiJson<InviteCreate>,
+) -> Result<Json<InviteCreated>, ApiError> {
+    Ok(Json(
+        state
+            .store
+            .call(move |c| {
+                ops::channels::create_invite(c, Some(&admin.id), &channel, &body, unix_now())
+            })
+            .await?,
+    ))
+}
+
+/// Revokes an invite (it stays listed as revoked).
+async fn revoke_invite(
+    State(state): Shared,
+    AdminUser(admin): AdminUser,
+    Path(invite): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .store
+        .call(move |c| ops::channels::revoke_invite(c, Some(&admin.id), &invite, unix_now()))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

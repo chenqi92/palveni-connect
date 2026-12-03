@@ -226,6 +226,26 @@ td.actions { text-align: right; white-space: nowrap; }
   font-family: var(--mono); background: rgba(123, 160, 232, 0.1); color: var(--info);
 }
 .action-tag { font-family: var(--mono); font-size: 12.5px; color: var(--accent); }
+td.num { font-variant-numeric: tabular-nums; }
+td.nowrap { white-space: nowrap; }
+tr.selected td { background: rgba(217, 119, 87, 0.06); }
+tr.selected td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+.note { color: var(--faint); font-size: 12px; font-weight: 400; margin-top: 2px; }
+.count-on { color: var(--info); font-weight: 650; }
+.inline-hint { margin-left: 8px; font-size: 12px; color: var(--faint); }
+.inline-hint.on { color: var(--info); }
+.link {
+  background: none; border: none; padding: 0; font: inherit; font-weight: 650; color: inherit;
+  cursor: pointer; text-align: left;
+}
+.link:hover { color: var(--accent); }
+.select {
+  background-color: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 9px;
+  padding: 5px 8px; font-size: 12.5px; cursor: pointer;
+}
+.select:hover { border-color: var(--border-strong); }
+.select:focus-visible { outline: 2px solid rgba(217, 119, 87, 0.75); outline-offset: 2px; }
+.select option { background: var(--panel); color: var(--text); }
 
 /* ---------------------------------------------------------------- buttons */
 
@@ -298,6 +318,8 @@ td.actions { text-align: right; white-space: nowrap; }
   white-space: pre-wrap; word-break: break-word;
 }
 .hint { color: var(--faint); font-size: 12px; margin-top: 10px; }
+.token.code { font-size: 22px; font-weight: 700; letter-spacing: 0.12em; word-break: normal; padding: 16px 18px; }
+.table-card + .table-card, .table-card + .callout { margin-top: 16px; }
 
 /* ---------------------------------------------------------------- toasts */
 

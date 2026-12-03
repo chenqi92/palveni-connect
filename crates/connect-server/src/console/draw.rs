@@ -17,7 +17,7 @@ use super::{App, Modal, TABS, Tab};
 
 const BRAND: &str = "PALVENI CONNECT";
 
-fn panel(title: &str) -> Block<'static> {
+pub(super) fn panel(title: &str) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(DIM))
@@ -31,13 +31,13 @@ fn panel(title: &str) -> Block<'static> {
         ]))
 }
 
-fn header_row(cells: &[&'static str]) -> Row<'static> {
+pub(super) fn header_row(cells: &[&'static str]) -> Row<'static> {
     Row::new(cells.iter().map(|h| Cell::from(*h)))
         .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD))
         .bottom_margin(1)
 }
 
-fn table<'a>(
+pub(super) fn table<'a>(
     title: String,
     header: Row<'a>,
     rows: Vec<Row<'a>>,
@@ -53,11 +53,11 @@ fn table<'a>(
         ))))
 }
 
-fn spans_cell(spans: Vec<Span<'static>>) -> Cell<'static> {
+pub(super) fn spans_cell(spans: Vec<Span<'static>>) -> Cell<'static> {
     Cell::from(Line::from(spans))
 }
 
-fn muted(text: impl Into<String>) -> Span<'static> {
+pub(super) fn muted(text: impl Into<String>) -> Span<'static> {
     Span::styled(text.into(), Style::default().fg(MUTED))
 }
 
@@ -78,6 +78,7 @@ impl App {
         match self.tab {
             Tab::Overview => self.draw_overview(frame, body),
             Tab::Users => self.draw_users(frame, body),
+            Tab::Channels => self.draw_channels(frame, body),
             Tab::Nodes => self.draw_nodes(frame, body),
             Tab::Edges => self.draw_edges(frame, body),
             Tab::Settings => self.draw_settings(frame, body),
@@ -160,7 +161,19 @@ impl App {
             Tab::Users => &[
                 ("d", "disable", "停用/启用"),
                 ("a", "admin", "管理员"),
-                ("r", "data relay", "数据中转"),
+                ("r", "data relay: inherit/on/off", "数据中转：跟随/开/关"),
+            ],
+            Tab::Channels if self.invite_focus => &[
+                ("x", "revoke code", "作废邀请码"),
+                ("enter", "back to channels", "回到渠道"),
+            ],
+            Tab::Channels => &[
+                ("n", "new", "新建"),
+                ("i", "code", "新邀请码"),
+                ("r", "relay", "中转"),
+                ("s", "sign-up", "注册"),
+                ("d", "disable", "停用"),
+                ("enter", "codes", "邀请码"),
             ],
             Tab::Edges => &[
                 ("i", "invite", "邀请"),
@@ -386,8 +399,8 @@ impl App {
         if lines.is_empty() {
             lines.push(Line::from(muted(tr(
                 lang,
-                "No edge relays yet. Press 4, then i, to invite one in another region.",
-                "还没有边缘中转。按 4 再按 i，在其他地区邀请一个。",
+                "No edge relays yet. Press 5, then i, to invite one in another region.",
+                "还没有边缘中转。按 5 再按 i，在其他地区邀请一个。",
             ))));
         }
         frame.render_widget(
@@ -462,25 +475,42 @@ impl App {
                     } else {
                         spans_cell(pill(tr(lang, "active", "正常"), GOOD))
                     },
-                    if user.data_relay_allowed {
-                        spans_cell(pill(tr(lang, "allowed", "有额度"), INFO))
-                    } else {
-                        Cell::from(Span::styled("○ —", Style::default().fg(DIM)))
+                    match &user.channel_name {
+                        Some(channel) => {
+                            Cell::from(Span::styled(channel.clone(), Style::default().fg(INFO)))
+                        }
+                        None => Cell::from(Span::styled("—", Style::default().fg(DIM))),
                     },
+                    super::channels::mode_cell(lang, user),
                     Cell::from(muted(date(user.created_at))),
                 ])
             })
             .collect();
         let widths = [
-            Constraint::Length(20),
+            Constraint::Length(18),
             Constraint::Length(10),
             Constraint::Length(12),
-            Constraint::Length(12),
+            Constraint::Length(16),
+            Constraint::Length(16),
             Constraint::Min(17),
         ];
         let header = match lang {
-            Lang::En => header_row(&["Username", "Role", "Status", "Data relay", "Created (UTC)"]),
-            Lang::Zh => header_row(&["用户名", "角色", "状态", "数据中转", "创建时间 (UTC)"]),
+            Lang::En => header_row(&[
+                "Username",
+                "Role",
+                "Status",
+                "Channel",
+                "Data relay",
+                "Created (UTC)",
+            ]),
+            Lang::Zh => header_row(&[
+                "用户名",
+                "角色",
+                "状态",
+                "渠道",
+                "数据中转",
+                "创建时间 (UTC)",
+            ]),
         };
         let title = match lang {
             Lang::En => format!("Accounts ({})", self.snapshot.users.len()),
@@ -615,8 +645,8 @@ impl App {
                 state(settings.registration == RegistrationMode::Open),
                 Cell::from(muted(tr(
                     lang,
-                    "Off: only administrators create accounts.",
-                    "关闭时只有管理员能建账号。",
+                    "Off: accounts come from administrators and channel invite codes only.",
+                    "关闭时只能由管理员建账号，或凭渠道邀请码注册。",
                 ))),
             ]),
             Row::new(vec![
@@ -633,8 +663,8 @@ impl App {
                 state(settings.data_relay_open_to_all),
                 Cell::from(muted(tr(
                     lang,
-                    "Off: only accounts given an allowance on the Accounts page.",
-                    "关闭时只给在「账号」页开了额度的账号。",
+                    "Off: only accounts allowed on their own or by their channel.",
+                    "关闭时只给本身开了额度、或所在渠道开了数据中转的账号。",
                 ))),
             ]),
         ];
@@ -812,6 +842,12 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &Modal, lang: Lang) {
                 ACCENT,
             )
         }
+        Modal::Form(form) => super::channels::form_dialog(form, lang),
+        Modal::InviteCode {
+            channel,
+            code,
+            limits,
+        } => super::channels::code_dialog(lang, channel, code, limits),
         Modal::Token { edge, token } => {
             let code = |text: &str| {
                 Line::from(Span::styled(format!("  {text}"), Style::default().fg(INFO)))

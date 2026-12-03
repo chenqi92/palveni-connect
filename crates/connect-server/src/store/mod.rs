@@ -5,6 +5,7 @@
 //! layer can be tested synchronously against an in-memory database.
 
 pub mod challenges;
+pub mod channels;
 pub mod devices;
 pub mod edges;
 pub mod enroll;
@@ -27,22 +28,51 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
-const SCHEMA_VERSION: i64 = 1;
+/// Version 2 added registration channels and the per-account data-relay
+/// mode (see [`TO_VERSION_2`]).
+pub const SCHEMA_VERSION: i64 = 2;
 
+/// The current schema. Every statement is idempotent: it creates what an
+/// existing database lacks once its tables were brought up to date by the
+/// steps below.
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS users (
-    id                 TEXT PRIMARY KEY,
-    username           TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash      TEXT NOT NULL,
-    is_admin           INTEGER NOT NULL DEFAULT 0,
-    disabled           INTEGER NOT NULL DEFAULT 0,
-    data_relay_allowed INTEGER NOT NULL DEFAULT 0,
-    created_at         INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS channels (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    note           TEXT,
+    data_relay     INTEGER NOT NULL DEFAULT 0,
+    signup_enabled INTEGER NOT NULL DEFAULT 1,
+    max_accounts   INTEGER,
+    disabled       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS channel_invites (
+    id         TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL UNIQUE,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    max_uses   INTEGER,
+    expires_at INTEGER,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channel_invites_channel ON channel_invites(channel_id);
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash   TEXT NOT NULL,
+    is_admin        INTEGER NOT NULL DEFAULT 0,
+    disabled        INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    channel_id      TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    data_relay_mode TEXT NOT NULL DEFAULT 'inherit'
+                    CHECK (data_relay_mode IN ('inherit', 'on', 'off'))
+);
+CREATE INDEX IF NOT EXISTS users_channel ON users(channel_id);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -171,18 +201,11 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err(Error::Internal(format!(
-                "database schema {version} is newer than this server ({SCHEMA_VERSION})"
-            )));
-        }
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -211,6 +234,53 @@ impl Store {
         let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut guard)
     }
+}
+
+/// Version 1 to 2: accounts gain a channel and a three-way data-relay mode
+/// that replaces the old yes/no allowance (yes becomes `on`, no becomes
+/// `inherit`). The channel tables themselves come from [`SCHEMA`].
+const TO_VERSION_2: &str = r"
+ALTER TABLE users ADD COLUMN channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN data_relay_mode TEXT NOT NULL DEFAULT 'inherit'
+    CHECK (data_relay_mode IN ('inherit', 'on', 'off'));
+UPDATE users SET data_relay_mode = 'on' WHERE data_relay_allowed = 1;
+ALTER TABLE users DROP COLUMN data_relay_allowed;
+";
+
+/// Brings the schema up to [`SCHEMA_VERSION`] in one transaction, so a
+/// failed step leaves the database as it was. `PRAGMA user_version` says
+/// which steps an existing database still needs; a database that has tables
+/// but no version predates versioning and counts as version 1.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::Internal(format!(
+            "database schema {version} is newer than this server ({SCHEMA_VERSION})"
+        )));
+    }
+    if version == SCHEMA_VERSION {
+        // Tables added without a version bump (none so far) still appear.
+        conn.execute_batch(SCHEMA)?;
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_users: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+        [],
+        |row| row.get(0),
+    )?;
+    let version = if version == 0 && has_users {
+        1
+    } else {
+        version
+    };
+    if version == 1 {
+        tx.execute_batch(TO_VERSION_2)?;
+    }
+    tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Creates the database file readable only by its owner (SQLite gives the
@@ -303,6 +373,9 @@ pub fn new_secret(prefix: &str) -> Result<String> {
     getrandom::fill(&mut bytes).map_err(Error::internal)?;
     Ok(format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Secrets are stored only as SHA-256 hashes.
 pub fn secret_hash(secret: &str) -> String {

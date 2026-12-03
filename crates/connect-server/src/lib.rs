@@ -39,6 +39,26 @@ use crate::store::Store;
 const REVALIDATE_EVERY: Duration = Duration::from_secs(15);
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
 
+/// Identity providers name their channel in the configuration, but channels
+/// live in the database: point out names that match none (sign-ups through
+/// such a provider are refused until the channel is created).
+fn warn_about_missing_channels(config: &Config, store: &Store) {
+    for provider in &config.identity_providers {
+        let Some(name) = &provider.channel else {
+            continue;
+        };
+        let found = store.call_blocking(|c| crate::store::channels::by_name(c, name));
+        if !matches!(found, Ok(Some(_))) {
+            warn!(
+                provider = %provider.id,
+                channel = %name,
+                "identity provider names a channel that does not exist; \
+                 create it with `palveni-connect channel add`"
+            );
+        }
+    }
+}
+
 /// A running server.
 pub struct ConnectServer {
     api_addr: SocketAddr,
@@ -77,6 +97,7 @@ impl ConnectServer {
         key: SecretIdentity,
     ) -> anyhow::Result<Self> {
         let server_key = key.public();
+        warn_about_missing_channels(&config, &store);
         let own = Arc::new(std::sync::RwLock::new(RelayDirectory::default()));
         let decider = Decider::Local {
             store: store.clone(),

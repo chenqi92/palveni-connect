@@ -1,8 +1,9 @@
 //! Operator settings that can change at runtime.
 //!
-//! Defaults are the conservative choice: registration closed, the data relay
-//! switched off, and when it is switched on, only for accounts an
-//! administrator allowed.
+//! Defaults are the conservative choice: registration closed (sign-up only
+//! with a channel's invite code), the data relay switched off, and when it
+//! is switched on, only for accounts allowed on their own or by their
+//! registration channel.
 
 use palveni_connect_proto::api::{RegistrationMode, Settings, SettingsPatch};
 use rusqlite::{Connection, OptionalExtension, params};
