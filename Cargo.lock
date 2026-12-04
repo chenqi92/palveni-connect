@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2908,7 +2908,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-ffi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "palveni-connect-client",
  "palveni-connect-proto",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "palveni-connect-tests"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "iroh",
