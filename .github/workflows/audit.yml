@@ -1,0 +1,25 @@
+# 依赖安全：每天、以及依赖变动时，用 RustSec 漏洞库检查全部 Rust 依赖。App 用的客户端、家庭节点、
+# 控制端和中转都在这个工作区里，一次覆盖。发现有已知漏洞的版本就失败，GitHub 会发通知。
+name: Audit
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, deny.toml, "crates/*/Cargo.toml", .github/workflows/audit.yml]
+  pull_request:
+    paths: [Cargo.lock, Cargo.toml, deny.toml, "crates/*/Cargo.toml", .github/workflows/audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories

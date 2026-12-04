@@ -1,0 +1,20 @@
+# 依赖更新：每周检查 Rust 依赖（含 iroh）、GitHub Actions 和 Docker 基础镜像，有新版就提 PR。
+# 次版本和补丁版本合成一个 PR；主版本单独提。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
