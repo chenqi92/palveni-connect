@@ -263,6 +263,13 @@ impl ControlApi {
             .await
     }
 
+    /// Stops an identity at another service from signing into this account.
+    /// Refused for the only way into an account without a password.
+    pub async fn unlink_identity(&self, provider: &str) -> Result<(), ClientError> {
+        let path = format!("/v1/me/identities/{}", check_id(provider)?);
+        self.call_empty::<()>(Method::DELETE, &path, None).await
+    }
+
     pub async fn logout(&self) -> Result<(), ClientError> {
         self.call_empty::<()>(Method::POST, "/v1/auth/logout", None)
             .await?;

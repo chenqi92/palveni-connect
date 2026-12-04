@@ -780,6 +780,73 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
             .await,
         Err(ClientError::NotFound)
     ));
+
+    // An account made through the provider has no password: its only way in
+    // cannot be unlinked.
+    assert!(matches!(
+        api.unlink_identity("primuse-ai").await,
+        Err(ClientError::Api { status: 400, .. })
+    ));
+
+    // A password account links another person's identity at the provider,
+    // can see it, and unlink it again.
+    let hash = palveni_connect_server::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    server
+        .store()
+        .call_blocking(|c| {
+            palveni_connect_server::store::users::insert(c, "carol", &hash, false, unix_now())
+        })
+        .unwrap();
+    let carol = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    carol.login("carol", PASSWORD).await.unwrap();
+    assert!(carol.identities().await.unwrap().is_empty());
+    let other_person = |jti: &str| {
+        let now = unix_now();
+        TicketClaims {
+            iss: "primuse-ai".into(),
+            aud: "palveni-connect".into(),
+            sub: "7b21d0c4-carol".into(),
+            iat: now,
+            exp: now + 300,
+            jti: jti.into(),
+            app: Some("primuse".into()),
+            plan: None,
+            tier: None,
+            relay: None,
+        }
+        .sign(&provider_key, Some("1"))
+        .unwrap()
+    };
+    carol
+        .link_identity("primuse-ai", &other_person("link"))
+        .await
+        .unwrap();
+    // Linking again is harmless.
+    carol
+        .link_identity("primuse-ai", &other_person("link-again"))
+        .await
+        .unwrap();
+    let linked = carol.identities().await.unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].provider, "primuse-ai");
+    // Signing in with that identity now lands in Carol's account.
+    let carol_elsewhere = palveni_connect_client::ControlApi::new(&server.api_url()).unwrap();
+    let session = carol_elsewhere
+        .exchange("primuse-ai", &other_person("sign-in"))
+        .await
+        .unwrap();
+    assert_eq!(session.user.username, "carol");
+    // The first person's identity already signs into its own account.
+    assert!(matches!(
+        carol
+            .link_identity("primuse-ai", &ticket(&provider_key, "steal"))
+            .await,
+        Err(ClientError::Api { status: 409, .. })
+    ));
+    carol.unlink_identity("primuse-ai").await.unwrap();
+    assert!(carol.identities().await.unwrap().is_empty());
     server.shutdown().await;
 }
 

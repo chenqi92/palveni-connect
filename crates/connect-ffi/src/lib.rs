@@ -119,6 +119,15 @@ pub struct ConnectServerInfo {
     pub invites: bool,
 }
 
+/// An identity at another service that signs into this account; the
+/// person's id at that service stays on the server.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConnectLinkedIdentity {
+    pub provider: String,
+    pub created_at: u64,
+    pub last_seen_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ConnectUser {
     pub id: String,
@@ -561,13 +570,38 @@ impl ConnectClient {
         })
     }
 
-    /// Lets an identity at another service sign into this account too.
+    /// Lets an identity at another service sign into this account too. A
+    /// `Server` error with status 409 means that identity already signs into
+    /// another account.
     pub async fn link_identity(
         &self,
         provider: String,
         ticket: String,
     ) -> Result<(), ConnectError> {
         self.api.link_identity(&provider, &ticket).await?;
+        Ok(())
+    }
+
+    /// The identities at other services that sign into this account.
+    pub async fn identities(&self) -> Result<Vec<ConnectLinkedIdentity>, ConnectError> {
+        Ok(self
+            .api
+            .identities()
+            .await?
+            .into_iter()
+            .map(|identity| ConnectLinkedIdentity {
+                provider: identity.provider,
+                created_at: identity.created_at,
+                last_seen_at: identity.last_seen_at,
+            })
+            .collect())
+    }
+
+    /// Stops an identity at another service from signing into this account.
+    /// Refused (a `Server` error with status 400) when it is the only way into
+    /// an account without a password.
+    pub async fn unlink_identity(&self, provider: String) -> Result<(), ConnectError> {
+        self.api.unlink_identity(&provider).await?;
         Ok(())
     }
 
