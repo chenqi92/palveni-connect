@@ -2942,7 +2942,7 @@ dependencies = [
 name = "palveni-connect-proto"
 version = "0.2.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
@@ -2960,7 +2960,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "getrandom 0.4.3",
  "hex",
