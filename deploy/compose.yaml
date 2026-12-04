@@ -4,7 +4,7 @@
 #   docker compose exec connect palveni-connect user add --admin admin
 services:
   connect:
-    image: ghcr.io/chenqi92/palveni-connect:latest
+    image: palveni/palveni-connect:latest   # 或 ghcr.io/chenqi92/palveni-connect；生产环境写固定版本号
     restart: unless-stopped
     volumes:
       - ./connect.toml:/etc/palveni-connect/connect.toml:ro
@@ -24,7 +24,7 @@ services:
     security_opt: [no-new-privileges:true]
 
   edge:
-    image: ghcr.io/chenqi92/palveni-connect:latest
+    image: palveni/palveni-connect:latest   # 或 ghcr.io/chenqi92/palveni-connect；生产环境写固定版本号
     restart: unless-stopped
     command: ["relay", "--edge-config", "/etc/palveni-connect/edge.toml"]
     environment:
@@ -45,7 +45,7 @@ services:
     profiles: [edge]
 
   node:
-    image: ghcr.io/chenqi92/palveni-node:latest
+    image: palveni/palveni-node:latest   # 或 ghcr.io/chenqi92/palveni-node；生产环境写固定版本号
     restart: unless-stopped
     # 直连打洞要用宿主机网络；转发目标通常也在局域网。
     network_mode: host

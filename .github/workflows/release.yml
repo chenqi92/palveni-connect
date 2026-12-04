@@ -178,6 +178,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'palveni' }}
         run: |
           owner="${OWNER,,}"
           cat > /tmp/notes.md <<EOF
@@ -185,7 +186,14 @@ jobs:
 
               .package(url: "https://github.com/${GITHUB_REPOSITORY}", exact: "$VERSION")
 
-          Container images (linux/amd64, linux/arm64):
+          Container images (linux/amd64, linux/arm64), the same images in both registries.
+
+          Docker Hub:
+
+              docker.io/$DOCKERHUB_USERNAME/palveni-connect:$VERSION
+              docker.io/$DOCKERHUB_USERNAME/palveni-node:$VERSION
+
+          GitHub Container Registry:
 
               ghcr.io/$owner/palveni-connect:$VERSION
               ghcr.io/$owner/palveni-node:$VERSION
