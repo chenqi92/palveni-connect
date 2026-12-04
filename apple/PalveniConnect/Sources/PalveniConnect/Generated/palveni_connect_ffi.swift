@@ -649,7 +649,14 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     func exchange(provider: String, ticket: String) async throws  -> ConnectSession
     
     /**
-     * Lets an identity at another service sign into this account too.
+     * The identities at other services that sign into this account.
+     */
+    func identities() async throws  -> [ConnectLinkedIdentity]
+    
+    /**
+     * Lets an identity at another service sign into this account too. A
+     * `Server` error with status 409 means that identity already signs into
+     * another account.
      */
     func linkIdentity(provider: String, ticket: String) async throws 
     
@@ -744,6 +751,13 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      * open. Every unusable code is refused with the same `Forbidden` error.
      */
     func signUp(username: String, password: String, inviteCode: String?) async throws  -> ConnectSession
+    
+    /**
+     * Stops an identity at another service from signing into this account.
+     * Refused (a `Server` error with status 400) when it is the only way into
+     * an account without a password.
+     */
+    func unlinkIdentity(provider: String) async throws 
     
     func unshare(shareId: String) async throws 
     
@@ -947,7 +961,28 @@ open func exchange(provider: String, ticket: String)async throws  -> ConnectSess
 }
     
     /**
-     * Lets an identity at another service sign into this account too.
+     * The identities at other services that sign into this account.
+     */
+open func identities()async throws  -> [ConnectLinkedIdentity]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_identities(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeConnectLinkedIdentity.lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Lets an identity at another service sign into this account too. A
+     * `Server` error with status 409 means that identity already signs into
+     * another account.
      */
 open func linkIdentity(provider: String, ticket: String)async throws   {
     return
@@ -1292,6 +1327,27 @@ open func signUp(username: String, password: String, inviteCode: String? = nil)a
             completeFunc: ffi_palveni_connect_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_palveni_connect_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeConnectSession_lift,
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
+}
+    
+    /**
+     * Stops an identity at another service from signing into this account.
+     * Refused (a `Server` error with status 400) when it is the only way into
+     * an account without a password.
+     */
+open func unlinkIdentity(provider: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_unlink_identity(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(provider)
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_void,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_void,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeConnectError_lift
         )
 }
@@ -1739,6 +1795,68 @@ public func FfiConverterTypeConnectEnrollKey_lift(_ buf: RustBuffer) throws -> C
 #endif
 @Sendable public func FfiConverterTypeConnectEnrollKey_lower(_ value: ConnectEnrollKey) -> RustBuffer {
     return FfiConverterTypeConnectEnrollKey.lower(value)
+}
+
+
+/**
+ * An identity at another service that signs into this account; the
+ * person's id at that service stays on the server.
+ */
+public struct ConnectLinkedIdentity: Equatable, Hashable {
+    public var provider: String
+    public var createdAt: UInt64
+    public var lastSeenAt: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(provider: String, createdAt: UInt64, lastSeenAt: UInt64?) {
+        self.provider = provider
+        self.createdAt = createdAt
+        self.lastSeenAt = lastSeenAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConnectLinkedIdentity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConnectLinkedIdentity: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConnectLinkedIdentity {
+        return
+            try ConnectLinkedIdentity(
+                provider: FfiConverterString.read(from: &buf), 
+                createdAt: FfiConverterUInt64.read(from: &buf), 
+                lastSeenAt: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConnectLinkedIdentity, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterUInt64.write(value.createdAt, into: &buf)
+        FfiConverterOptionUInt64.write(value.lastSeenAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConnectLinkedIdentity_lift(_ buf: RustBuffer) throws -> ConnectLinkedIdentity {
+    return try FfiConverterTypeConnectLinkedIdentity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConnectLinkedIdentity_lower(_ value: ConnectLinkedIdentity) -> RustBuffer {
+    return FfiConverterTypeConnectLinkedIdentity.lower(value)
 }
 
 
@@ -2888,6 +3006,31 @@ fileprivate struct FfiConverterSequenceTypeConnectDevice: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeConnectLinkedIdentity: FfiConverterRustBuffer {
+    typealias SwiftType = [ConnectLinkedIdentity]
+
+    public static func write(_ value: [ConnectLinkedIdentity], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConnectLinkedIdentity.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConnectLinkedIdentity] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConnectLinkedIdentity]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConnectLinkedIdentity.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeConnectLockKeyInfo: FfiConverterRustBuffer {
     typealias SwiftType = [ConnectLockKeyInfo]
 
@@ -3189,7 +3332,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_exchange() != 4281) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_link_identity() != 56377) {
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_identities() != 20526) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_link_identity() != 28721) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_lock_node() != 30999) {
@@ -3247,6 +3393,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_sign_up() != 4853) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_unlink_identity() != 14404) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_unshare() != 5296) {
