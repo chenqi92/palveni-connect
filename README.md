@@ -453,46 +453,208 @@ The node keeps its lock in `lock.json` in its data directory. `[lock] keys` in `
 
 ## Install with an AI assistant
 
-Copy the prompt below into an AI assistant that can run commands on your server (for example over SSH). It asks for the details it needs before changing anything.
+Pick the prompt that fits and copy it into an AI assistant that can run commands on that machine (for example over SSH). Each prompt has it ask for what it needs before changing anything.
+
+| What you want | Prompt |
+|---|---|
+| Reach the services at home from the app when you are out, using the control server we run, `connect.palveni.com` | A. Home node (connect.palveni.com) |
+| A home node that uses a control server you run yourself | B. Home node (your own control server) |
+| Run your own control server: accounts and the signal relay, optionally the data relay and the web console | C. Control server |
+| Add a relay in another region to an existing control server | D. Edge relay |
+
+Two things to keep apart:
+
+- **A home node only forwards.** It needs no public IP and opens no inbound port (unless you choose to forward one UDP port to it on your router, which makes direct connections succeed more often). It has no data relay and no web console: whether data may travel over a relay is decided by the control server, per account.
+- **The data relay and the web console belong to the control server and edge relays**, and both are off by default. The data relay fits best on an edge relay; the web console is opened only when needed, and only through an SSH tunnel.
+
+To use `connect.palveni.com`, sign in in the app first (for example with "Sign In with Primuse AI"), then install the node.
+
+### A. Home node (connect.palveni.com)
 
 ````text
-You are helping me install Palveni Connect (https://github.com/chenqi92/palveni-connect),
-a self-hosted connectivity service, on this Linux server with Docker. Follow these rules:
-- Ask me first for: the public domain name for the control server, the e-mail for the TLS
-  certificate, whether this server should also run the data relay, and whether I want an
-  edge relay or a home node set up later. Do not guess them.
-- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_/pci_, private keys) into
-  the chat or into files other than the ones the service reads. Never disable TLS verification.
-- Keep the administration API and the web console off ([api] admin = false, web = false) unless
-  I explicitly ask; if I do, bind the API to 127.0.0.1 and use an SSH tunnel. Leave out the
-  [internal] section unless I ask for it; if I do, publish it only on the private network
-  address I name and allow only the addresses I name.
-- Show me each file before writing it and each command before running anything that changes
-  the system, the firewall or DNS.
+Please install the Palveni Connect home node (https://github.com/chenqi92/palveni-connect) on this
+NAS (or Linux machine that stays on at home) with Docker, connected to the control server
+https://connect.palveni.com. Follow these rules:
+- Ask me first, do not guess:
+  1. which services the app should reach, with their addresses and kinds (for example Navidrome at
+     127.0.0.1:4533 is http, SMB at 192.168.1.10:445 is smb, Jellyfin at 127.0.0.1:8096 is http;
+     kinds are http, https, smb, webdav, subsonic, tcp);
+  2. the node's name;
+  3. how it joins: with a one-time join key from the app (Settings > Palveni Connect > Add Node >
+     create a join key; it starts with pck_), or with the code the node shows in its log, which I
+     then enter in the app;
+  4. whether to lock the node from its first start (needs the lock public key the app shows);
+  5. whether my router can forward one UDP port to this machine (direct connections from outside
+     then succeed more often).
+- Never print the join key or any other secret into the chat; pass the join key only as an
+  environment variable on the first start.
+- The node forwards only the services I list. Open no inbound port except the UDP port forward I
+  agreed to.
+- Show me every file before writing it; tell me before running commands that change the system or
+  the firewall.
 
 Steps:
-1. Check Docker and Docker Compose are installed and that ports 80, 443, 3340, 3341, 3350,
-   3351 (TCP) and 7842 (UDP) are free.
-2. Clone the repository (or download deploy/), and create a working directory with
-   connect.toml, compose.yaml and a certs/ directory based on the files in deploy/.
-3. Obtain a TLS certificate for the domain (for example with certbot) and place fullchain.pem
-   and privkey.pem in certs/ readable by UID 1000. Set up renewal and a container restart
-   after renewal.
-4. Fill connect.toml: data_dir = "/data", [api] bind = "0.0.0.0:7270" (published only on
-   127.0.0.1), [relay.tls] paths, [relay.signal] public_url = "https://<domain>:3341";
-   keep [relay.data] only if I want the data relay (it still stays off until switched on).
-5. Put a TLS reverse proxy (Caddy or nginx) in front of 127.0.0.1:7270 at https://<domain>,
-   then start the stack: docker compose up -d connect.
+1. Check that Docker works. Look up the latest version at
+   https://github.com/chenqi92/palveni-connect/releases and use the image
+   palveni/palveni-node:<version>, not latest.
+2. Open https://connect.palveni.com/v1/info and check that serverKey is
+   80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e; if it differs, stop and ask me.
+3. In a working directory, write node.toml (see deploy/node.toml in the repository):
+   control_url = "https://connect.palveni.com", data_dir = "/data", server_key = the value above,
+   name = the node's name; one [[service]] section per service (id, name, kind, target);
+   with the UDP port forward, add port = <that port>.
+4. Start the container: host network (--network host), read-only root filesystem, all capabilities
+   dropped, no-new-privileges, restart on boot; node.toml mounted read-only at
+   /etc/palveni-node/node.toml and a volume at /data. With a join key, pass
+   PALVENI_NODE_ENROLL_KEY; to lock it, pass PALVENI_NODE_LOCK_KEYS=<lock public key>.
+5. Read the log: with a join key it should say it joined and is online; with a code, tell me the
+   code, I enter it under Add Node in the app, then check the node is online. A node that joined
+   with a code can be locked from the app within 30 minutes.
+6. Once joined, remove the join key from the start configuration (it works once), recreate the
+   container and check the node is still online.
+Finally, report what you changed, what you verified and what you could not finish.
+````
+
+### B. Home node (your own control server)
+
+````text
+Please install the Palveni Connect home node (https://github.com/chenqi92/palveni-connect) on this
+NAS (or Linux machine that stays on at home) with Docker, connected to a control server I run.
+Follow these rules:
+- Ask me first, do not guess:
+  1. the control server's address (https://…) and its signing public key (64 hex characters,
+     printed by palveni-connect key on the control server);
+  2. which services the app should reach, with addresses and kinds (http, https, smb, webdav,
+     subsonic, tcp);
+  3. the node's name;
+  4. how it joins: a one-time join key from the app (starts with pck_; point the app's server
+     address at my control server first), a key from palveni-connect-cli enroll-key, or the code
+     the node shows in its log, which I enter in the app;
+  5. whether to lock the node from its first start (needs a lock public key);
+  6. whether my router can forward one UDP port to this machine.
+- Never print the join key or any other secret into the chat; pass the join key only as an
+  environment variable on the first start.
+- The node forwards only the services I list. Open no inbound port except the UDP port forward I
+  agreed to.
+- Show me every file before writing it; tell me before running commands that change the system or
+  the firewall.
+
+Steps:
+1. Check that Docker works. Use the image palveni/palveni-node with the control server's version,
+   not latest.
+2. Open <control server>/v1/info and check that serverKey equals the signing key I gave you; if it
+   differs, stop and ask me.
+3. Write node.toml (see deploy/node.toml): control_url, data_dir = "/data", server_key, name, one
+   [[service]] per service; with the UDP port forward, add port.
+4. Start the container: host network, read-only root filesystem, all capabilities dropped,
+   no-new-privileges, restart on boot; node.toml read-only at /etc/palveni-node/node.toml, a volume
+   at /data; pass PALVENI_NODE_ENROLL_KEY and PALVENI_NODE_LOCK_KEYS as needed.
+5. Check the log says it joined and is online (with a code, tell me the code and I enter it in the
+   app).
+6. Once joined, remove the join key from the start configuration, recreate the container and check
+   it is still online.
+Finally, report what you changed, what you verified and what you could not finish.
+````
+
+### C. Control server
+
+````text
+Please install the Palveni Connect control server (https://github.com/chenqi92/palveni-connect),
+a self-hosted connectivity service, on this Linux server with Docker. Follow these rules:
+- Ask me first, do not guess:
+  1. the control server's public domain name and the e-mail for its TLS certificate;
+  2. registration: keep it closed (the default; only administrators create accounts), sign-up with
+     invite codes only, or open sign-up;
+  3. whether this server also runs the data relay (off by default; it fits better on an edge
+     relay), and if so the per-connection limit (50 Mbit/s by default);
+  4. whether I want the web console: off by default, opened on the server for 1 or 4 hours when
+     needed, reached only through an SSH tunnel;
+  5. whether my own website needs the internal API ([internal], on a private address only, open
+     only to the sources I name);
+  6. whether I want an edge relay or a home node set up later.
+- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_/pci_, private keys) into
+  the chat or into files other than the ones the service reads. Never disable TLS verification.
+- Unless I explicitly ask, keep the remote administration API and the web interface off
+  ([api] admin = false, web = false); if I ask for them, keep the API on 127.0.0.1 and reach it
+  through an SSH tunnel. Unless I ask, do not add an [internal] section; if I do, publish it only on
+  the private address I give and allow only the sources I give.
+- Show me every file before writing it; tell me before running commands that change the system,
+  the firewall or DNS.
+
+Steps:
+1. Check that Docker and Docker Compose are installed and that TCP ports 80 (certificates and
+   captive-portal checks), 443, 3340, 3341 and UDP port 7842 are free; with the data relay also
+   TCP 3350 and 3351. Use the image palveni/palveni-connect:<version> (latest release at
+   https://github.com/chenqi92/palveni-connect/releases), not latest.
+2. Set up a working directory from the files in deploy/: connect.toml, compose.yaml and certs/.
+3. Get a TLS certificate for the domain (for example with certbot), put fullchain.pem and
+   privkey.pem in certs/ readable by UID 1000, and set up renewal that restarts the container.
+4. Fill in connect.toml: data_dir = "/data"; [api] bind = "0.0.0.0:7270" (published on the host's
+   127.0.0.1 only); the [relay.tls] certificate paths; [relay.signal] public_url =
+   "https://<domain>:3341"; add [relay.data] only if I want the data relay (public_url on 3351,
+   bytes_per_second as I answered).
+5. Put a TLS reverse proxy (Caddy or nginx) in front of 127.0.0.1:7270, serving https://<domain>.
+   If that proxy also holds port 80, send the single path /generate_204 to 127.0.0.1:3340, or the
+   app reports a captive portal. Then start it: docker compose up -d connect.
 6. Create the first administrator with
-   docker compose exec connect palveni-connect user add --admin <name>
-   and let me type the password at the prompt.
-7. Verify: curl https://<domain>/v1/info returns the server key and the signal relay URL;
-   docker compose logs connect shows no errors. Print the signing key with
-   docker compose exec connect palveni-connect key and tell me to keep it for node.toml.
-8. Tell me how to open the terminal console (docker compose exec connect palveni-connect
-   console), how to switch on the data relay later, how to invite an edge relay, and how to
-   enroll a home node with an enrollment key and lock it with PALVENI_NODE_LOCK_KEYS.
-Report what you changed, what you verified and anything you could not do.
+   docker compose exec connect palveni-connect user add --admin <name>, letting me type the
+   password. Install deploy/palc on the host (sudo install -m 755 deploy/palc /usr/local/bin/palc)
+   so that typing palc opens the terminal console.
+7. Apply my answers to questions 2 to 4:
+   - registration: palveni-connect settings set --registration open|closed; for invite codes,
+     create a channel (palveni-connect channel add <name>) and issue codes
+     (palveni-connect channel invite <name> --uses 10 --days 30).
+   - data relay: palveni-connect settings set --data-relay true turns on the master switch; then
+     allow it per account or channel (palveni-connect user set <name> --data-relay on, or
+     channel set <name> --data-relay true).
+   - web console: when needed, palveni-connect settings set --web-console 1h opens it for an hour;
+     run ssh -L 7270:127.0.0.1:7270 <server> on my computer and open http://127.0.0.1:7270/admin.
+8. Verify: curl https://<domain>/v1/info returns the serverKey and the signal relay;
+   docker compose logs connect shows no errors. Print the signing public key with
+   docker compose exec connect palveni-connect key and remind me to keep it: home nodes and edge
+   relays need it.
+9. Remind me to back up the connect-data volume regularly (it holds the accounts and the signing
+   key).
+Finally, report what you changed, what you verified and what you could not finish, and tell me how
+to invite an edge relay (prompt D) and connect a home node (prompt B).
+````
+
+### D. Edge relay
+
+````text
+Please deploy a Palveni Connect edge relay (https://github.com/chenqi92/palveni-connect) on this
+Linux server with Docker, joined to a control server I already run. Follow these rules:
+- Ask me first, do not guess:
+  1. the control server's address (https://…);
+  2. this edge relay's name and region (for example east-1, east), its public domain name and the
+     e-mail for its TLS certificate;
+  3. whether it carries the data relay (edge relays are the best place for it), and if so the
+     per-connection limit (50 Mbit/s by default);
+  4. the one-time join token (starts with pcj_): ask me to create it on the control server with
+     palveni-connect edge invite <name> --region <region> (or press i on the Edge relays page in
+     palc).
+- Never print the join token or any other secret into the chat; pass the join token only as an
+  environment variable on the first start.
+- Show me every file before writing it; tell me before running commands that change the system or
+  the firewall.
+
+Steps:
+1. Check that TCP 80 (certificates), 3340, 3341 and UDP 7842 are free and open to the internet
+   (7842 is the clients' default; keep it); with the data relay also TCP 3350 and 3351. Use the
+   image palveni/palveni-connect:<version>, the control server's version.
+2. Get a TLS certificate for the domain into certs/, readable by UID 1000, with renewal that
+   restarts the container.
+3. Write edge.toml from deploy/edge.toml: control_url, [relay.tls], [relay.signal] public_url =
+   "https://<domain>:3341"; with the data relay add [relay.data] (public_url on 3351,
+   bytes_per_second as I answered), otherwise remove that section.
+4. Start it like the edge service in deploy/compose.yaml (command
+   relay --edge-config /etc/palveni-connect/edge.toml), passing PALVENI_EDGE_JOIN_TOKEN on the
+   first start. If a reverse proxy holds port 80 here, send /generate_204 to 127.0.0.1:3340.
+5. Once joined, remove the join token from the start configuration and recreate the container.
+6. Verify: the Edge relays page in palc on the control server shows it online with heartbeats;
+   curl <control server>/v1/info lists its address among the relays. Remind me that the data relay
+   is used only after the master switch is on and accounts are allowed on the control server.
+Finally, report what you changed, what you verified and what you could not finish.
 ````
 
 ## Development

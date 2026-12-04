@@ -484,40 +484,170 @@ palveni-node lock reset          # 锁密钥丢了：解锁，30 分钟内主人
 
 ## 用 AI 助手安装
 
-把下面的提示词复制给一个能在你服务器上执行命令的 AI 助手（例如通过 SSH 连接到服务器的助手）。它会先问清楚需要的信息，再动手。
+按你的情况选一套提示词，复制给一个能在那台机器上执行命令的 AI 助手（例如通过 SSH 连上去的助手）。每套提示词都让它先问清楚需要的信息，再动手。
+
+| 你的情况 | 用哪一套 |
+|---|---|
+| 只想让 App 在外面也能连到家里的服务，使用我们运营的控制端 `connect.palveni.com` | A. 家庭节点（使用 connect.palveni.com） |
+| 家庭节点连到你自己部署的控制端 | B. 家庭节点（使用自建控制端） |
+| 自己部署控制端：账号、信令中转，可选数据中转和网页控制台 | C. 控制端 |
+| 给已有的控制端加一个地区的中转 | D. 边缘中转 |
+
+先分清两件事：
+
+- **家庭节点只做转发**。它不需要公网 IP，也不开放入站端口（除非你愿意在路由器上给它做一个 UDP 端口转发，让直连更容易成功）。节点上没有数据中转和网页控制台：能不能经中转传数据，由控制端按账号决定。
+- **数据中转和网页控制台属于控制端和边缘中转**，默认都是关的。数据中转最适合放在边缘中转上；网页控制台只在需要时临时开放，并且只经 SSH 隧道访问。
+
+使用 `connect.palveni.com` 时，先在 App 里登录（例如「用 Primuse AI 登录」），再装节点。
+
+### A. 家庭节点（使用 connect.palveni.com）
 
 ````text
-请帮我在这台装有 Docker 的 Linux 服务器上安装 Palveni Connect
+请帮我在这台装有 Docker 的 NAS（或家里一直开着的 Linux 机器）上安装 Palveni Connect 的家庭节点
+（https://github.com/chenqi92/palveni-connect），连接到控制端 https://connect.palveni.com。请遵守：
+- 先问我，不要自己猜：
+  1. 要让 App 访问哪些服务、各自的地址和类型（例如 Navidrome 在 127.0.0.1:4533 是 http，
+     SMB 在 192.168.1.10:445 是 smb，Jellyfin 在 127.0.0.1:8096 是 http；类型可选 http、https、
+     smb、webdav、subsonic、tcp）；
+  2. 节点叫什么名字；
+  3. 用哪种方式加入：App 里「设置 › Palveni Connect › 添加节点 › 生成加入密钥」得到的一次性密钥
+     （pck_ 开头），还是启动后在 App 里输入节点日志显示的代码；
+  4. 要不要从第一次启动就上节点锁（需要 App 给出的锁公钥）；
+  5. 路由器能不能给这台机器做一个 UDP 端口转发（能的话，在外面直连更容易成功）。
+- 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
+- 节点只转发我列出的服务。除了我同意的那个 UDP 端口转发，不要开放任何入站端口。
+- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+
+步骤：
+1. 确认 Docker 可用。在 https://github.com/chenqi92/palveni-connect/releases 查最新版本号，
+   镜像用 palveni/palveni-node:<版本号>，不要用 latest。
+2. 打开 https://connect.palveni.com/v1/info，核对 serverKey 等于
+   80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e；不一致就停下来问我。
+3. 建一个工作目录，写 node.toml（参照仓库 deploy/node.toml）：
+   control_url = "https://connect.palveni.com"、data_dir = "/data"、server_key = 上面的值、
+   name = 节点名；每个服务一段 [[service]]（id、name、kind、target）；
+   做了 UDP 端口转发时加 port = <那个端口>。
+4. 启动容器：宿主机网络（--network host）、只读根文件系统、去掉全部 capability、
+   no-new-privileges、开机自动重启；node.toml 只读挂载到 /etc/palveni-node/node.toml，
+   数据卷挂到 /data。用加入密钥时传 PALVENI_NODE_ENROLL_KEY；要上锁时传
+   PALVENI_NODE_LOCK_KEYS=<锁公钥>。
+5. 看容器日志：用加入密钥的，应显示已加入、在线；用代码加入的，把日志里的代码告诉我，
+   我在 App「添加节点」里输入，然后你确认节点已在线。用代码加入的节点，30 分钟内可以在 App 里上锁。
+6. 加入成功后，把加入密钥从启动配置里去掉（它只能用一次），重建容器，确认节点仍然在线。
+最后汇报你改了什么、验证了什么，以及哪些没能完成。
+````
+
+### B. 家庭节点（使用自建控制端）
+
+````text
+请帮我在这台装有 Docker 的 NAS（或家里一直开着的 Linux 机器）上安装 Palveni Connect 的家庭节点
+（https://github.com/chenqi92/palveni-connect），连接到我自己部署的控制端。请遵守：
+- 先问我，不要自己猜：
+  1. 控制端地址（https://…），以及控制端的签名公钥（在控制端上运行
+     palveni-connect key 得到，64 个十六进制字符）；
+  2. 要让 App 访问哪些服务、各自的地址和类型（http、https、smb、webdav、subsonic、tcp）；
+  3. 节点叫什么名字；
+  4. 用哪种方式加入：App 里生成的一次性加入密钥（pck_ 开头；App 的服务器地址要先改成我的控制端），
+     palveni-connect-cli enroll-key 生成的密钥，还是启动后在 App 里输入节点日志显示的代码；
+  5. 要不要从第一次启动就上节点锁（需要锁公钥）；
+  6. 路由器能不能给这台机器做一个 UDP 端口转发。
+- 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
+- 节点只转发我列出的服务。除了我同意的 UDP 端口转发，不要开放任何入站端口。
+- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+
+步骤：
+1. 确认 Docker 可用。镜像用 palveni/palveni-node，版本号和控制端一致，不要用 latest。
+2. 打开 <控制端地址>/v1/info，核对 serverKey 等于我给的签名公钥；不一致就停下来问我。
+3. 写 node.toml（参照仓库 deploy/node.toml）：control_url、data_dir = "/data"、server_key、name、
+   每个服务一段 [[service]]；做了 UDP 端口转发时加 port。
+4. 启动容器：宿主机网络、只读根文件系统、去掉全部 capability、no-new-privileges、开机自动重启；
+   node.toml 只读挂载到 /etc/palveni-node/node.toml，数据卷挂到 /data；按需要传
+   PALVENI_NODE_ENROLL_KEY 和 PALVENI_NODE_LOCK_KEYS。
+5. 看日志确认已加入、在线（用代码加入的，把代码告诉我，我在 App 里输入）。
+6. 加入成功后把加入密钥从启动配置里去掉，重建容器，确认仍然在线。
+最后汇报你改了什么、验证了什么，以及哪些没能完成。
+````
+
+### C. 控制端
+
+````text
+请帮我在这台装有 Docker 的 Linux 服务器上安装 Palveni Connect 的控制端
 （https://github.com/chenqi92/palveni-connect），这是一个自部署的连接服务。请遵守：
-- 先问我：控制端使用的公网域名、申请 TLS 证书用的邮箱、这台服务器是否同时提供数据中转、
-  之后是否还要部署边缘中转或家庭节点。不要自己猜。
+- 先问我，不要自己猜：
+  1. 控制端的公网域名、申请 TLS 证书用的邮箱；
+  2. 注册方式：保持关闭（默认，只有管理员能建账号）、只能用邀请码注册、还是开放注册；
+  3. 这台服务器是否同时提供数据中转（默认不提供；数据中转更适合放在边缘中转上）；
+     提供的话，每条连接限速多少（默认 50 Mbit/s）；
+  4. 要不要网页控制台：默认关闭，需要时在服务器上临时开放 1 或 4 小时，只经 SSH 隧道访问；
+  5. 要不要给我自己的网站开内部接口（[internal]，只监听内网地址、只允许我给出的来源）；
+  6. 之后还要不要部署边缘中转或家庭节点。
 - 不要把任何密钥信息（密码、pcs_/pcn_/pce_/pcj_/pck_/pci_ 开头的令牌、私钥）打印到对话里，
   也不要写进服务读取之外的文件；不要关闭 TLS 校验。
 - 除非我明确要求，保持远程管理接口和网页界面关闭（[api] admin = false、web = false）；
-  如果我要求打开，接口只监听 127.0.0.1，并通过 SSH 隧道访问。除非我要求，不要写
-  [internal] 段；如果我要求，只映射到我给出的内网地址，只允许我给出的来源地址。
+  如果我要求打开，接口只监听 127.0.0.1，并通过 SSH 隧道访问。除非我要求，不要写 [internal] 段；
+  如果我要求，只映射到我给出的内网地址，只允许我给出的来源地址。
 - 写入每个文件前先给我看内容；执行会改动系统、防火墙或 DNS 的命令前先告诉我。
 
 步骤：
-1. 确认已安装 Docker 和 Docker Compose，并且 TCP 端口 80、443、3340、3341、3350、3351
-   和 UDP 端口 7842 没有被占用。
-2. 克隆仓库（或只下载 deploy/），参照 deploy/ 里的文件建立工作目录，包含 connect.toml、
-   compose.yaml 和 certs/ 目录。
+1. 确认已安装 Docker 和 Docker Compose，并且 TCP 端口 80（申请证书、网络门户检测）、443、3340、3341
+   和 UDP 端口 7842 没有被占用；提供数据中转时还要 TCP 3350、3351。镜像用 palveni/palveni-connect:<版本号>
+   （在 https://github.com/chenqi92/palveni-connect/releases 查最新版本），不要用 latest。
+2. 参照仓库 deploy/ 里的文件建工作目录：connect.toml、compose.yaml、certs/。
 3. 为域名申请 TLS 证书（例如用 certbot），把 fullchain.pem 和 privkey.pem 放进 certs/，
-   确保 UID 1000 可读；配置自动续期，并在续期后重启容器。
-4. 填写 connect.toml：data_dir = "/data"；[api] bind = "0.0.0.0:7270"（只映射到宿主机的
-   127.0.0.1）；[relay.tls] 证书路径；[relay.signal] public_url = "https://<域名>:3341"；
-   只有我需要数据中转时才保留 [relay.data]（即使保留，也要之后手动打开才会生效）。
-5. 在 127.0.0.1:7270 前面配置 TLS 反向代理（Caddy 或 nginx），对外地址为 https://<域名>，
-   然后启动：docker compose up -d connect。
-6. 用 docker compose exec connect palveni-connect user add --admin <用户名>
-   创建第一个管理员，让我在提示时自己输入密码。
-7. 验证：curl https://<域名>/v1/info 能返回服务端密钥和信令中转地址；
+   确保 UID 1000 可读；配置自动续期，续期后重启容器。
+4. 填 connect.toml：data_dir = "/data"；[api] bind = "0.0.0.0:7270"（只映射到宿主机的 127.0.0.1）；
+   [relay.tls] 证书路径；[relay.signal] public_url = "https://<域名>:3341"；
+   只有我要数据中转时才写 [relay.data]（public_url 用 3351，按我的回答设 bytes_per_second）。
+5. 在 127.0.0.1:7270 前面配 TLS 反向代理（Caddy 或 nginx），对外地址 https://<域名>。
+   如果 80 端口也由这个反向代理占用，把 /generate_204 这一个路径转给 127.0.0.1:3340，
+   否则 App 会误报网络门户。然后启动：docker compose up -d connect。
+6. 用 docker compose exec connect palveni-connect user add --admin <用户名> 建第一个管理员，
+   让我在提示时自己输入密码。在主机上安装仓库里的 deploy/palc
+   （sudo install -m 755 deploy/palc /usr/local/bin/palc），以后输入 palc 就能打开终端管理界面。
+7. 按我对第 2 至 4 题的回答设置：
+   - 注册：palveni-connect settings set --registration open|closed；用邀请码时先建渠道
+     （palveni-connect channel add <名字>），再发码（palveni-connect channel invite <名字> --uses 10 --days 30）。
+   - 数据中转：palveni-connect settings set --data-relay true 打开总开关，再按账号或渠道放开
+     （palveni-connect user set <用户名> --data-relay on，或 channel set <名字> --data-relay true）。
+   - 网页控制台：需要时用 palveni-connect settings set --web-console 1h 临时开放，
+     本机执行 ssh -L 7270:127.0.0.1:7270 <服务器> 后打开 http://127.0.0.1:7270/admin。
+8. 验证：curl https://<域名>/v1/info 能返回 serverKey 和信令中转地址；
    docker compose logs connect 没有错误。用 docker compose exec connect palveni-connect key
-   打印签名公钥，提醒我保存，供 node.toml 使用。
-8. 告诉我如何打开终端管理界面（docker compose exec connect palveni-connect console）、
-   以后如何打开数据中转、如何邀请边缘中转、如何用加入密钥接入家庭节点并用
-   PALVENI_NODE_LOCK_KEYS 给它上锁。
+   打印签名公钥，提醒我保存，家庭节点和边缘中转都要用。
+9. 提醒我定期备份 connect-data 数据卷（里面有账号和签名密钥）。
+最后汇报你改了什么、验证了什么，以及哪些没能完成；并告诉我如何邀请边缘中转（提示词 D）、
+如何接入家庭节点（提示词 B）。
+````
+
+### D. 边缘中转
+
+````text
+请帮我在这台装有 Docker 的 Linux 服务器上部署 Palveni Connect 的边缘中转
+（https://github.com/chenqi92/palveni-connect），接到我已有的控制端。请遵守：
+- 先问我，不要自己猜：
+  1. 控制端地址（https://…）；
+  2. 这台边缘中转的名字和地区（例如 east-1、east），以及它的公网域名、申请 TLS 证书用的邮箱；
+  3. 是否在这台上提供数据中转（边缘中转最适合放数据中转），提供的话每条连接限速多少
+     （默认 50 Mbit/s）；
+  4. 一次性加入令牌（pcj_ 开头）：请我在控制端运行
+     palveni-connect edge invite <名字> --region <地区>（或在 palc 的「边缘中转」页按 i）生成。
+- 不要把加入令牌或任何密钥打印到对话里；加入令牌只在第一次启动时作为环境变量传入。
+- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+
+步骤：
+1. 确认 TCP 80（申请证书）、3340、3341 和 UDP 7842 没有被占用并且对外放行（7842 是客户端默认的，不要改）；
+   提供数据中转时还要 TCP 3350、3351。镜像用 palveni/palveni-connect:<版本号>，
+   版本号和控制端一致。
+2. 为域名申请 TLS 证书，放进 certs/，确保 UID 1000 可读；配置自动续期，续期后重启容器。
+3. 参照仓库 deploy/edge.toml 写 edge.toml：control_url、[relay.tls]、
+   [relay.signal] public_url = "https://<域名>:3341"；提供数据中转时写 [relay.data]
+   （public_url 用 3351，按我的回答设 bytes_per_second），否则删掉这一段。
+4. 参照 deploy/compose.yaml 里的 edge 服务启动（命令 relay --edge-config /etc/palveni-connect/edge.toml），
+   第一次启动传 PALVENI_EDGE_JOIN_TOKEN。如果这台的 80 端口由反向代理占用，把 /generate_204
+   转给 127.0.0.1:3340。
+5. 加入成功后，把加入令牌从启动配置里去掉，重建容器。
+6. 验证：控制端的 palc「边缘中转」页显示这台在线、有心跳；curl <控制端地址>/v1/info 的中转列表里
+   出现这台的地址。提醒我：数据中转还要在控制端打开总开关并按账号放开才会被使用。
 最后汇报你改了什么、验证了什么，以及哪些没能完成。
 ````
 
