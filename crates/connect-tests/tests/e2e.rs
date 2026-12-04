@@ -392,6 +392,7 @@ async fn the_administration_api_is_off_unless_configured() {
             admin: false,
             web: false,
             client_ip_header: None,
+            trusted_proxies: Vec::new(),
         },
         relay: RelaysConfig::default(),
         identity_providers: Vec::new(),
@@ -691,6 +692,29 @@ async fn idle_tunnels_and_the_endpoint_close_and_come_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_address_fails_over_to_another_entry() {
+    let world = World::start(both_relays()).await;
+    world.user("alice", false).await;
+    // An address nothing listens on, as when the main entry is blocked.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+
+    let api = palveni_connect_client::ControlApi::with_alternates(&dead, &[world.url()]).unwrap();
+    assert_eq!(api.current_url(), dead);
+    // A write (sign-in) moves on because no connection was made, then a read.
+    api.login("alice", PASSWORD).await.unwrap();
+    assert_eq!(api.current_url(), world.url().trim_end_matches('/'));
+    assert_eq!(api.me().await.unwrap().username, "alice");
+    // The address that answered stays first.
+    assert_eq!(api.current_url(), world.url().trim_end_matches('/'));
+
+    // With no alternate, the error is reported as before.
+    let alone = palveni_connect_client::ControlApi::new(&dead).unwrap();
+    assert!(matches!(alone.info().await, Err(ClientError::Transport(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primuse_ai_tickets_sign_people_in_over_http() {
     use palveni_connect_proto::ticket::TicketClaims;
     use palveni_connect_proto::time::unix_now;
@@ -706,6 +730,7 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
             admin: false,
             web: false,
             client_ip_header: None,
+            trusted_proxies: Vec::new(),
         },
         relay: RelaysConfig::default(),
         identity_providers: vec![IdentityProvider {

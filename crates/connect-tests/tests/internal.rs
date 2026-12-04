@@ -62,6 +62,7 @@ async fn start(
             admin: false,
             web: false,
             client_ip_header: None,
+            trusted_proxies: Vec::new(),
         },
         relay,
         identity_providers: providers,

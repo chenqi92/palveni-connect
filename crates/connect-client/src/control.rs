@@ -1,5 +1,6 @@
 //! The control server's account API, as the apps use it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -23,6 +24,11 @@ use crate::error::ClientError;
 pub struct ControlApi {
     http: reqwest::Client,
     base: Arc<str>,
+    /// Every address of this control server: `base` first, then alternates
+    /// (for example an entry reachable from another network). Requests go to
+    /// the one that answered last and move on only when it cannot be reached.
+    addresses: Arc<[Arc<str>]>,
+    active: Arc<AtomicUsize>,
     session: Arc<RwLock<Option<String>>>,
 }
 
@@ -63,13 +69,33 @@ pub fn secure_or_loopback(url: &str) -> bool {
 
 impl ControlApi {
     pub fn new(base_url: &str) -> Result<Self, ClientError> {
-        if !secure_or_loopback(base_url) {
-            return Err(ClientError::Invalid(
-                "the control server must be reached over https://".into(),
-            ));
+        Self::with_alternates(base_url, &[])
+    }
+
+    /// One control server reached at `base_url` or, when that cannot be
+    /// reached, at one of `alternates` (other entries to the same server,
+    /// such as one reachable from a network where the main address is not).
+    /// Only list addresses of the same server: the session goes to them too.
+    /// A request moves to the next address only when no connection could be
+    /// made (or, for reads, on a timeout), so nothing is sent twice; the
+    /// address that worked is used first from then on.
+    pub fn with_alternates(base_url: &str, alternates: &[String]) -> Result<Self, ClientError> {
+        let mut addresses: Vec<Arc<str>> = Vec::with_capacity(1 + alternates.len());
+        for url in std::iter::once(base_url).chain(alternates.iter().map(String::as_str)) {
+            if !secure_or_loopback(url) {
+                return Err(ClientError::Invalid(
+                    "the control server must be reached over https://".into(),
+                ));
+            }
+            let url: Arc<str> = url.trim_end_matches('/').into();
+            if !addresses.contains(&url) {
+                addresses.push(url);
+            }
         }
+        // With somewhere else to go, give up on an unreachable address sooner.
+        let connect_timeout = if addresses.len() > 1 { 5 } else { 10 };
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(connect_timeout))
             .timeout(Duration::from_secs(30))
             .user_agent(concat!(
                 "palveni-connect-client/",
@@ -79,9 +105,16 @@ impl ControlApi {
             .map_err(ClientError::transport)?;
         Ok(Self {
             http,
-            base: base_url.trim_end_matches('/').into(),
+            base: addresses[0].clone(),
+            addresses: addresses.into(),
+            active: Arc::new(AtomicUsize::new(0)),
             session: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// The address requests go to right now (it changes after a failover).
+    pub fn current_url(&self) -> &str {
+        &self.addresses[self.active.load(Ordering::Relaxed) % self.addresses.len()]
     }
 
     /// Several addresses of the same control server (for example on different
@@ -162,14 +195,36 @@ impl ControlApi {
         path: &str,
         body: Option<&B>,
     ) -> Result<reqwest::Response, ClientError> {
-        let mut request = self.http.request(method, format!("{}{path}", self.base));
-        if let Some(token) = self.session_token() {
-            request = request.bearer_auth(token);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request.send().await.map_err(ClientError::transport)?;
+        let start = self.active.load(Ordering::Relaxed);
+        let count = self.addresses.len();
+        let mut attempt = 0;
+        let response = loop {
+            let index = (start + attempt) % count;
+            let mut request = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.addresses[index]));
+            if let Some(token) = self.session_token() {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            match request.send().await {
+                Ok(response) => {
+                    self.active.store(index, Ordering::Relaxed);
+                    break response;
+                }
+                // Not reached at all (or a read that timed out): the next address.
+                Err(error)
+                    if attempt + 1 < count
+                        && (error.is_connect()
+                            || (error.is_timeout() && method == Method::GET)) =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(ClientError::transport(error)),
+            }
+        };
         let status = response.status();
         if status.is_success() {
             return Ok(response);

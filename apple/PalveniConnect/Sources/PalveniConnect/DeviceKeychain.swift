@@ -121,8 +121,19 @@ public struct DeviceKeychain: Sendable {
 
 extension ConnectClient {
     /// A client for `controlURL` using the identity and session kept in `keychain`.
-    public static func restore(controlURL: String, keychain: DeviceKeychain) throws -> ConnectClient {
-        let client = try ConnectClient(controlUrl: controlURL, deviceSecret: try keychain.deviceSecret())
+    /// `alternateURLs` are other entries to the same control server, used when
+    /// `controlURL` cannot be reached (for example from a network where it is blocked).
+    public static func restore(
+        controlURL: String,
+        alternateURLs: [String] = [],
+        keychain: DeviceKeychain
+    ) throws -> ConnectClient {
+        let secret = try keychain.deviceSecret()
+        let client = alternateURLs.isEmpty
+            ? try ConnectClient(controlUrl: controlURL, deviceSecret: secret)
+            : try ConnectClient.withAlternates(
+                controlUrl: controlURL, alternateUrls: alternateURLs, deviceSecret: secret
+            )
         client.setSession(token: try keychain.sessionToken())
         client.setDeviceId(deviceId: try keychain.deviceId())
         return client

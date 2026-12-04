@@ -233,6 +233,14 @@ Clients check for captive portals with `http://<relay host>/generate_204` on por
 
 The relay ports can be changed in the configuration (the relay URL carries the HTTPS port), except 7842/UDP, which clients assume.
 
+### Several entries
+
+One control server can have more than one address: when some networks cannot reach the main one, put a reverse proxy elsewhere that forwards to it. Behind every entry is the same server with the same signing key, and nodes and apps check that key, so the entry used does not matter.
+
+- **Apps**: pass the other entries with `ConnectClient.withAlternates` (in Swift, `ConnectClient.restore(controlURL:alternateURLs:keychain:)`). When the main address cannot be reached the client moves to the next one and uses the one that answered first from then on. It moves only when no connection was made, so nothing is sent twice; the session goes along, so list only entries of the same server.
+- **Home nodes**: `control_url` may be any entry; `server_key` stays the same.
+- **Proxies in a chain**: each hop passes `X-Forwarded-For` along, and the outermost one overwrites it with the real client address (never keeping what the client sent). List those proxies in `trusted_proxies` under `[api]` on the control server, so sign-in and other limits count the real client.
+
 ## Administration
 
 ### Terminal console

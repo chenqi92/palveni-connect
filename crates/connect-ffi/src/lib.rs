@@ -469,6 +469,30 @@ impl ConnectClient {
         }))
     }
 
+    /// Like `new`, with other addresses of the same control server to use
+    /// when `control_url` cannot be reached (for example an entry reachable
+    /// from a network where the main address is not). Requests move to the
+    /// next address only when no connection could be made.
+    #[uniffi::constructor]
+    pub fn with_alternates(
+        control_url: String,
+        alternate_urls: Vec<String>,
+        device_secret: Vec<u8>,
+    ) -> Result<Arc<Self>, ConnectError> {
+        Ok(Arc::new(Self {
+            api: ControlApi::with_alternates(&control_url, &alternate_urls)?,
+            identity: identity(&device_secret)?,
+            device_id: Mutex::new(None),
+            certificates: Arc::new(RwLock::new(Vec::new())),
+            connector: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    /// The control server address requests go to right now.
+    pub fn current_control_url(&self) -> String {
+        self.api.current_url().to_owned()
+    }
+
     pub fn device_public_key(&self) -> String {
         self.identity.public().to_string()
     }

@@ -187,6 +187,13 @@ pub struct ApiConfig {
     /// example `X-Forwarded-For`), used for rate limits. Unset, the peer
     /// address is used. Set it only when the proxy overwrites or appends it.
     pub client_ip_header: Option<String>,
+    /// Further proxies you run in front of that one (for example a relay
+    /// host that forwards requests from another region). Their addresses
+    /// are skipped from the end of `client_ip_header`, so rate limits count
+    /// the client rather than the proxy. List only proxies you run: the
+    /// first address from the end that is not one of them is the client.
+    #[serde(default)]
+    pub trusted_proxies: Vec<Cidr>,
 }
 
 impl Default for ApiConfig {
@@ -196,6 +203,7 @@ impl Default for ApiConfig {
             admin: false,
             web: false,
             client_ip_header: None,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -499,6 +507,9 @@ impl Config {
         if let Some(header) = &self.api.client_ip_header {
             axum::http::HeaderName::try_from(header.as_str())
                 .map_err(|_| anyhow::anyhow!("api.client_ip_header is not a header name"))?;
+        }
+        if !self.api.trusted_proxies.is_empty() && self.api.client_ip_header.is_none() {
+            anyhow::bail!("api.trusted_proxies needs api.client_ip_header");
         }
         if let Some(internal) = &self.internal {
             internal.validate()?;

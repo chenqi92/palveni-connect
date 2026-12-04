@@ -66,6 +66,8 @@ pub struct AppState {
     pub device_limiter: AttemptLimiter,
     /// Header naming the client address when behind a reverse proxy.
     pub client_ip_header: Option<axum::http::HeaderName>,
+    /// Proxies skipped from the end of that header (see `ApiConfig`).
+    pub trusted_proxies: Arc<Vec<crate::cidr::Cidr>>,
     /// Services whose sign-in tickets are accepted.
     pub identity_providers: Arc<Vec<crate::config::IdentityProvider>>,
     /// Wakes the relay revalidation task after access changed.
@@ -85,6 +87,7 @@ pub struct ApiSettings {
     pub admin_api: bool,
     pub web_console: bool,
     pub client_ip_header: Option<axum::http::HeaderName>,
+    pub trusted_proxies: Vec<crate::cidr::Cidr>,
     pub identity_providers: Vec<crate::config::IdentityProvider>,
 }
 
@@ -100,6 +103,7 @@ impl AppState {
             admin_api,
             web_console,
             client_ip_header,
+            trusted_proxies,
             identity_providers,
         } = settings;
         Self {
@@ -114,6 +118,7 @@ impl AppState {
             global_code_limiter: AttemptLimiter::new(200, Duration::from_secs(600)),
             device_limiter: AttemptLimiter::new(20, Duration::from_secs(3600)),
             client_ip_header,
+            trusted_proxies: Arc::new(trusted_proxies),
             identity_providers: Arc::new(identity_providers),
             access_changed,
         }
@@ -304,18 +309,31 @@ pub(crate) fn bearer<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str
 }
 
 /// The client's address: the peer, or with `client_ip_header` set (behind a
-/// reverse proxy) the last address in that header, which the proxy appended.
+/// reverse proxy) the last address in that header, which the proxy appended,
+/// skipping addresses of the further proxies in `trusted_proxies`.
 fn client_address(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> String {
     let forwarded = state.client_ip_header.as_ref().and_then(|name| {
-        headers
+        let chain: Vec<IpAddr> = headers
             .get_all(name)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
             .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-            .next_back()
+            .collect();
+        forwarded_client(&chain, &state.trusted_proxies)
     });
     forwarded.unwrap_or_else(|| peer.ip()).to_string()
+}
+
+/// The last address of a forwarding chain that is not one of our own
+/// proxies; when every address is one of them, the first.
+fn forwarded_client(chain: &[IpAddr], trusted: &[crate::cidr::Cidr]) -> Option<IpAddr> {
+    chain
+        .iter()
+        .rev()
+        .find(|address| !trusted.iter().any(|range| range.contains(**address)))
+        .or_else(|| chain.first())
+        .copied()
 }
 
 /// The key under which code approvals of every account are counted.
@@ -1003,4 +1021,52 @@ async fn admin_patch_user(
         .await?;
     state.access_changed.notify_one();
     Ok(Json(user.admin_view()))
+}
+
+#[cfg(test)]
+mod forwarded_tests {
+    use super::forwarded_client;
+    use crate::cidr::Cidr;
+    use std::net::IpAddr;
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_client_is_the_last_address_that_is_not_our_proxy() {
+        let trusted: Vec<Cidr> = vec![
+            "124.222.95.160/32".parse().unwrap(),
+            "52.195.230.152/32".parse().unwrap(),
+        ];
+        // client, the regional proxy, the relay host; the outer proxy appended the last.
+        let chain = ips(&["198.51.100.7", "124.222.95.160", "52.195.230.152"]);
+        assert_eq!(
+            forwarded_client(&chain, &trusted),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        // Without trusted proxies the last address counts, as before.
+        assert_eq!(
+            forwarded_client(&chain, &[]),
+            Some("52.195.230.152".parse().unwrap())
+        );
+        // A client cannot hide behind addresses it writes itself: the proxy's
+        // own entry comes after them.
+        let spoofed = ips(&[
+            "203.0.113.9",
+            "198.51.100.7",
+            "124.222.95.160",
+            "52.195.230.152",
+        ]);
+        assert_eq!(
+            forwarded_client(&spoofed, &trusted),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        // Only our proxies: the first address.
+        assert_eq!(
+            forwarded_client(&ips(&["124.222.95.160", "52.195.230.152"]), &trusted),
+            Some("124.222.95.160".parse().unwrap())
+        );
+        assert_eq!(forwarded_client(&[], &trusted), None);
+    }
 }

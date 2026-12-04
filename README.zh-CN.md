@@ -252,6 +252,14 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 
 中转的端口都可以在配置里改（中转地址里带着 HTTPS 端口），只有 7842/UDP 是客户端默认的，不要改。
 
+### 多个入口
+
+同一个控制端可以有不止一个入口地址：例如某些网络里连不上主地址，就在另一处放一个反向代理转给它。入口背后是同一个控制端、同一把签名密钥，节点和 App 认的是这把密钥，所以换入口不影响身份。
+
+- **App**：用 `ConnectClient.withAlternates`（Swift 里是 `ConnectClient.restore(controlURL:alternateURLs:keychain:)`）给出备用入口。主地址连不上时自动换下一个，之后先用能用的那个。只有连接都没建立时才换，所以请求不会重复发送；会话也会带到备用入口，所以只列同一个控制端的地址。
+- **家庭节点**：`control_url` 写哪个入口都可以，`server_key` 不变。
+- **多层代理**：每一层都要传递 `X-Forwarded-For`，最外面一层用真实客户端地址覆盖它（不要沿用客户端自己带来的值）；再在控制端 `[api]` 里把这些代理的地址列进 `trusted_proxies`，登录等限速才按真实客户端计算。
+
 ## 管理
 
 ### 终端管理界面

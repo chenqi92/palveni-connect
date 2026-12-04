@@ -149,6 +149,7 @@ impl ConnectServer {
                     .client_ip_header
                     .as_deref()
                     .and_then(|name| axum::http::HeaderName::try_from(name).ok()),
+                trusted_proxies: config.api.trusted_proxies.clone(),
                 identity_providers: config.identity_providers.clone(),
             },
         ));

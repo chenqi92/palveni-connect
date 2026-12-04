@@ -75,6 +75,7 @@ impl World {
                 admin: true,
                 web: false,
                 client_ip_header: None,
+                trusted_proxies: Vec::new(),
             },
             relay: relays,
             identity_providers: Vec::new(),

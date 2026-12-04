@@ -19,6 +19,7 @@ fn config(dir: &tempfile::TempDir, admin: bool, web: bool) -> Config {
             admin,
             web,
             client_ip_header: None,
+            trusted_proxies: Vec::new(),
         },
         relay: RelaysConfig::default(),
         identity_providers: Vec::new(),
