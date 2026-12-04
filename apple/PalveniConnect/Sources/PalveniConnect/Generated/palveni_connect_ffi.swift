@@ -637,6 +637,11 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      */
     func createEnrollKey() async throws  -> ConnectEnrollKey
     
+    /**
+     * The control server address requests go to right now.
+     */
+    func currentControlUrl()  -> String
+    
     func devicePublicKey()  -> String
     
     func devices() async throws  -> [ConnectDevice]
@@ -830,6 +835,23 @@ public convenience init(controlUrl: String, deviceSecret: Data)throws  {
     }
 
     
+    /**
+     * Like `new`, with other addresses of the same control server to use
+     * when `control_url` cannot be reached (for example an entry reachable
+     * from a network where the main address is not). Requests move to the
+     * next address only when no connection could be made.
+     */
+public static func withAlternates(controlUrl: String, alternateUrls: [String], deviceSecret: Data)throws  -> ConnectClient  {
+    return try  FfiConverterTypeConnectClient_lift(try rustCallWithError(FfiConverterTypeConnectError_lift) {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_constructor_connectclient_with_alternates(
+        FfiConverterString.lower(controlUrl),
+        FfiConverterSequenceString.lower(alternateUrls),
+        FfiConverterData.lower(deviceSecret),uniffiCallStatus
+    )
+})
+}
+    
 
     
     /**
@@ -912,6 +934,18 @@ open func createEnrollKey()async throws  -> ConnectEnrollKey  {
             liftFunc: FfiConverterTypeConnectEnrollKey_lift,
             errorHandler: FfiConverterTypeConnectError_lift
         )
+}
+    
+    /**
+     * The control server address requests go to right now.
+     */
+open func currentControlUrl() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_method_connectclient_current_control_url(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
 open func devicePublicKey() -> String  {
@@ -3323,6 +3357,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_create_enroll_key() != 37502) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_current_control_url() != 13029) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_device_public_key() != 35251) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3429,6 +3466,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_constructor_connectclient_new() != 44147) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_constructor_connectclient_with_alternates() != 18083) {
         return InitializationResult.apiChecksumMismatch
     }
 
