@@ -112,6 +112,38 @@ pub fn secure_or_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// The checks the control server makes too (one bad service fails the
+/// whole sync), plus distinct ids and a usable target.
+pub fn validate_services(services: &[ServiceConfig]) -> anyhow::Result<()> {
+    if services.len() > MAX_SERVICES {
+        anyhow::bail!("at most {MAX_SERVICES} services");
+    }
+    let mut ids = HashSet::new();
+    for service in services {
+        if !is_valid_service_id(&service.id) {
+            anyhow::bail!(
+                "service id `{}` must be 1-32 lowercase letters, digits, '-' or '_'",
+                service.id
+            );
+        }
+        if !ids.insert(service.id.as_str()) {
+            anyhow::bail!("service id `{}` is listed twice", service.id);
+        }
+        if service
+            .name
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > 64)
+            || service.kind.chars().count() > 32
+        {
+            anyhow::bail!("service `{}`: name or kind too long", service.id);
+        }
+        if crate::services::target_port(&service.target).is_none() {
+            anyhow::bail!("service `{}`: target must be host:port", service.id);
+        }
+    }
+    Ok(())
+}
+
 fn default_kind() -> String {
     "tcp".to_owned()
 }
@@ -148,38 +180,7 @@ impl NodeConfig {
         {
             anyhow::bail!("name must be 1 to 64 characters");
         }
-        if self.services.len() > MAX_SERVICES {
-            anyhow::bail!("at most {MAX_SERVICES} services");
-        }
-        let mut ids = HashSet::new();
-        for service in &self.services {
-            if !is_valid_service_id(&service.id) {
-                anyhow::bail!(
-                    "service id `{}` must be 1-32 lowercase letters, digits, '-' or '_'",
-                    service.id
-                );
-            }
-            if !ids.insert(service.id.as_str()) {
-                anyhow::bail!("service id `{}` is listed twice", service.id);
-            }
-            if service
-                .name
-                .as_ref()
-                .is_some_and(|n| n.chars().count() > 64)
-                || service.kind.chars().count() > 32
-            {
-                anyhow::bail!("service `{}`: name or kind too long", service.id);
-            }
-            let port = service
-                .target
-                .rsplit_once(':')
-                .and_then(|(host, port)| (!host.is_empty()).then_some(port))
-                .and_then(|port| port.parse::<u16>().ok());
-            if port.is_none_or(|port| port == 0) {
-                anyhow::bail!("service `{}`: target must be host:port", service.id);
-            }
-        }
-        Ok(())
+        validate_services(&self.services)
     }
 
     pub fn key_path(&self) -> PathBuf {

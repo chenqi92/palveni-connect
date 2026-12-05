@@ -8,6 +8,9 @@ use palveni_connect_node::config::NodeConfig;
 use palveni_connect_node::control::ControlClient;
 use palveni_connect_node::enroll::{self, EnrollMethod, SavedNode};
 use palveni_connect_node::lock::LockState;
+use palveni_connect_node::services::{
+    self, ListedService, NewService, ServicePatch, ServiceSource, Source,
+};
 use palveni_connect_node::{Node, NodeOptions};
 use palveni_connect_proto::api::EnrollStarted;
 use palveni_connect_proto::enroll_code::EnrollCode;
@@ -48,10 +51,61 @@ enum Command {
     },
     /// Show this node's identity, account, services and lock.
     Status,
+    /// The services this node offers. Those added here are kept in the data
+    /// directory (services.json); node.toml's `[[service]]` entries are
+    /// changed only by editing node.toml. A running node applies a change
+    /// within a few seconds, without a restart.
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// The node lock, changed on the node itself (recovery when the owner's
     /// lock keys are lost). A running node applies it within one sync.
     #[command(subcommand)]
     Lock(LockCommand),
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Every service, with where it comes from.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offer a service under a name of your choice (any language); its id
+    /// is made from the name, or from its kind.
+    Add {
+        name: String,
+        /// host:port this node forwards to.
+        #[arg(long)]
+        target: String,
+        /// Hint for apps: http, https, smb, webdav, subsonic, tcp…
+        /// (guessed from well-known ports when left out).
+        #[arg(long)]
+        kind: Option<String>,
+        /// A chosen id instead of a generated one.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Give a service another name; its id, and so its shares, stay.
+    Rename {
+        /// Its id or current name.
+        service: String,
+        name: String,
+    },
+    /// Point a service elsewhere, or change its kind.
+    Set {
+        /// Its id or name.
+        service: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Stop offering a service. Its id is not given to a new service on its
+    /// own, so shares that named it do not cover something else later.
+    Remove {
+        /// Its id or name.
+        service: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -114,9 +168,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => Vec::new(),
             };
-            run(config, identity, lock_keys).await
+            run(cli.config, config, identity, lock_keys).await
         }
         Command::Lock(command) => lock(&config, command),
+        Command::Service(command) => service(&cli.config, &config, command),
         Command::Status => {
             println!("node key:    {}", identity.public());
             match SavedNode::load(&config.credentials_path())? {
@@ -128,11 +183,9 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => println!("account:     not enrolled"),
             }
-            for service in &config.services {
-                println!(
-                    "service:     {} -> {} ({})",
-                    service.id, service.target, service.kind
-                );
+            let source = ServiceSource::new(Some(cli.config.clone()), &config.data_dir);
+            for listed in source.load(&config.services)?.list() {
+                println!("service:     {}", describe(&listed));
             }
             print_lock(&config)
         }
@@ -286,7 +339,165 @@ fn show_code(started: &EnrollStarted) {
     println!("  The code is valid for {minutes} minutes. Waiting for approval…");
 }
 
+fn describe(listed: &ListedService) -> String {
+    let source = match (listed.source, listed.shadowed) {
+        (Source::Config, _) => "node.toml",
+        (Source::Managed, false) => "added",
+        (Source::Managed, true) => "added, not applied: node.toml has this id or name",
+    };
+    format!(
+        "{} [{}] -> {} ({}; {source})",
+        listed.name, listed.id, listed.target, listed.kind
+    )
+}
+
+/// `palveni-node service …`: changes services.json under its lock.
+fn service(
+    config_path: &std::path::Path,
+    config: &NodeConfig,
+    command: ServiceCommand,
+) -> anyhow::Result<()> {
+    let source = ServiceSource::new(Some(config_path.to_owned()), &config.data_dir);
+    let applies = "A running node applies this within a few seconds.";
+    let changed = match command {
+        ServiceCommand::List { json } => {
+            let list = source.load(&config.services)?.list();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                println!(
+                    "No services yet. Add one with `palveni-node service add <name> --target host:port`."
+                );
+            } else {
+                for listed in &list {
+                    println!("{}", describe(listed));
+                }
+            }
+            return Ok(());
+        }
+        ServiceCommand::Add {
+            name,
+            target,
+            kind,
+            id,
+        } => services::modify(&config.data_dir, &config.services, |registry| {
+            registry.add(
+                NewService {
+                    name,
+                    target,
+                    kind,
+                    id,
+                },
+                unix_now(),
+            )
+        })?
+        .map(|(added, _)| {
+            format!(
+                "Added {} [{}] -> {} ({}).",
+                added.name, added.id, added.target, added.kind
+            )
+        }),
+        ServiceCommand::Rename { service, name } => {
+            services::modify(&config.data_dir, &config.services, |registry| {
+                registry.update(
+                    &service,
+                    ServicePatch {
+                        name: Some(name),
+                        ..ServicePatch::default()
+                    },
+                )
+            })?
+            .map(|(renamed, _)| {
+                format!(
+                    "Renamed [{}] to {}; its id stays.",
+                    renamed.id, renamed.name
+                )
+            })
+        }
+        ServiceCommand::Set {
+            service,
+            target,
+            kind,
+        } => {
+            if target.is_none() && kind.is_none() {
+                anyhow::bail!("give --target, --kind or both");
+            }
+            let retargeted = target.is_some();
+            services::modify(&config.data_dir, &config.services, |registry| {
+                registry.update(
+                    &service,
+                    ServicePatch {
+                        target,
+                        kind,
+                        ..ServicePatch::default()
+                    },
+                )
+            })?
+            .map(|(changed, _)| {
+                format!(
+                    "{} [{}] -> {} ({}).{}",
+                    changed.name,
+                    changed.id,
+                    changed.target,
+                    changed.kind,
+                    if retargeted {
+                        " Streams to its old target end."
+                    } else {
+                        ""
+                    }
+                )
+            })
+        }
+        ServiceCommand::Remove { service } => {
+            services::modify(&config.data_dir, &config.services, |registry| {
+                registry.remove(&service)
+            })?
+            .map(|(removed, _)| {
+                format!(
+                    "Removed {} [{}]; streams to it end. Its id is not reused on its own.",
+                    removed.name, removed.id
+                )
+            })
+        }
+    };
+    let message = changed.map_err(anyhow::Error::from)?;
+    println!("{message} {applies}");
+    Ok(())
+}
+
+/// How often a running node looks for changed services.
+const SERVICE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Applies changes to node.toml's services and services.json while the
+/// node runs.
+async fn watch_services(
+    node: &Node,
+    source: ServiceSource,
+    mut applied: services::Stamp,
+    fallback: Vec<palveni_connect_node::ServiceConfig>,
+) {
+    let mut ticks = tokio::time::interval(SERVICE_CHECK_EVERY);
+    loop {
+        ticks.tick().await;
+        let stamp = source.stamp();
+        if stamp == applied {
+            continue;
+        }
+        applied = stamp;
+        match source
+            .load(&fallback)
+            .and_then(|registry| node.set_services(registry.effective()))
+        {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::error!(%error, "the services changed but cannot be applied; keeping the current ones")
+            }
+        }
+    }
+}
+
 async fn run(
+    config_path: std::path::PathBuf,
     config: NodeConfig,
     identity: SecretIdentity,
     lock_keys: Vec<EndpointKey>,
@@ -327,14 +538,23 @@ async fn run(
         first_lock_until: saved.first_lock_until(),
         ..NodeOptions::default()
     };
+    let source = ServiceSource::new(Some(config_path), &config.data_dir);
+    let stamp = source.stamp();
+    let registry = source.load(&config.services)?;
+    for listed in registry.list().iter().filter(|listed| listed.shadowed) {
+        tracing::warn!(service = %listed.id, "an added service is not applied: node.toml has its id or name");
+    }
     let node = Node::start(
         identity,
         &config.control_url,
         saved.credentials,
-        config.services,
+        registry.effective(),
         options,
     )?;
-    tokio::signal::ctrl_c().await?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        () = watch_services(&node, source, stamp, config.services.clone()) => {}
+    }
     node.shutdown().await;
     Ok(())
 }

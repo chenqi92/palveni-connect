@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt, presets};
@@ -36,7 +36,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{LockConfig, ServiceConfig};
+use crate::config::{LockConfig, ServiceConfig, validate_services};
 use crate::control::{ControlClient, ControlError};
 use crate::lock::{LockState, Reconciled};
 
@@ -176,11 +176,37 @@ impl Tunnel {
     }
 }
 
+/// The services offered now. Replaced as a whole when they change; every
+/// service has a token that cuts its streams when it is removed or pointed
+/// elsewhere.
+#[derive(Default)]
+struct ServiceTable {
+    services: HashMap<String, (ServiceConfig, CancellationToken)>,
+    infos: Vec<ServiceInfo>,
+}
+
+impl ServiceTable {
+    /// The new table, keeping the tokens of services whose target stays.
+    fn next(&self, services: Vec<ServiceConfig>) -> Self {
+        let infos = services.iter().map(ServiceConfig::info).collect();
+        let services = services
+            .into_iter()
+            .map(|service| {
+                let token = match self.services.get(&service.id) {
+                    Some((old, token)) if old.target == service.target => token.clone(),
+                    _ => CancellationToken::new(),
+                };
+                (service.id.clone(), (service, token))
+            })
+            .collect();
+        Self { services, infos }
+    }
+}
+
 struct Shared {
     key: EndpointKey,
     credentials: NodeCredentials,
-    services: HashMap<String, ServiceConfig>,
-    service_infos: Vec<ServiceInfo>,
+    services: RwLock<Arc<ServiceTable>>,
     options: NodeOptions,
     revoked: Mutex<HashMap<EndpointKey, u64>>,
     cursor: AtomicU64,
@@ -285,7 +311,7 @@ impl Shared {
         claims: &GrantClaims,
         certified: Option<&Certified>,
         service: &str,
-    ) -> Result<&ServiceConfig, Refusal> {
+    ) -> Result<(String, CancellationToken), Refusal> {
         claims
             .check_time(self.now())
             .map_err(|error| (RefusalCode::Expired, error.to_string()))?;
@@ -313,12 +339,50 @@ impl Shared {
                 "this service is not shared with you".to_owned(),
             ));
         }
-        self.services.get(service).ok_or_else(|| {
-            (
-                RefusalCode::UnknownService,
-                "this node offers no such service".to_owned(),
-            )
-        })
+        self.service_table()
+            .services
+            .get(service)
+            .map(|(config, token)| (config.target.clone(), token.clone()))
+            .ok_or_else(|| {
+                (
+                    RefusalCode::UnknownService,
+                    "this node offers no such service".to_owned(),
+                )
+            })
+    }
+
+    fn service_table(&self) -> Arc<ServiceTable> {
+        self.services
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the services. Streams to a removed service, or to one that
+    /// now points elsewhere, end; the control server hears at once.
+    fn set_services(&self, services: Vec<ServiceConfig>) -> anyhow::Result<()> {
+        validate_services(&services)?;
+        let old = {
+            let mut current = self
+                .services
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let next = Arc::new(current.next(services));
+            std::mem::replace(&mut *current, next)
+        };
+        let current = self.service_table();
+        for (id, (config, token)) in &old.services {
+            let kept = current
+                .services
+                .get(id)
+                .is_some_and(|(new, _)| new.target == config.target);
+            if !kept {
+                token.cancel();
+            }
+        }
+        info!(services = current.infos.len(), "services changed");
+        self.sync_requested.notify_one();
+        Ok(())
     }
 
     /// Whether the tunnel's grant still holds (time and revocations).
@@ -588,7 +652,7 @@ impl Shared {
     ) -> Result<NodeSyncReply, ControlError> {
         let request = NodeSync {
             addr,
-            services: self.service_infos.clone(),
+            services: self.service_table().infos.clone(),
             revocation_cursor: self.cursor.load(Ordering::SeqCst),
         };
         let reply = control.sync(&self.credentials.token, &request).await?;
@@ -666,11 +730,7 @@ impl Node {
         let lock_file = options.lock_file.clone();
         let shared = Arc::new(Shared {
             key: identity.public(),
-            service_infos: services.iter().map(ServiceConfig::info).collect(),
-            services: services
-                .into_iter()
-                .map(|service| (service.id.clone(), service))
-                .collect(),
+            services: RwLock::new(Arc::new(ServiceTable::default().next(services))),
             credentials,
             options,
             revoked: Mutex::new(HashMap::new()),
@@ -709,6 +769,13 @@ impl Node {
             Ok(current) => current.clone(),
             Err(_) => self.status(),
         }
+    }
+
+    /// Replaces the services this node offers, without a restart: new
+    /// streams see the change at once, streams to a removed (or retargeted)
+    /// service end, and the control server hears about it right away.
+    pub fn set_services(&self, services: Vec<ServiceConfig>) -> anyhow::Result<()> {
+        self.shared.set_services(services)
     }
 
     /// Asks for a sync with the control server now.
@@ -1355,13 +1422,14 @@ async fn handle_stream(
         }
     };
     let claims = tunnel.claims();
-    let target = match shared.check_open(&claims, tunnel.certified().as_ref(), &service) {
-        Ok(service) => service.target.clone(),
-        Err((code, message)) => {
-            refuse_stream(&mut send, code, message).await;
-            return;
-        }
-    };
+    let (target, service_cut) =
+        match shared.check_open(&claims, tunnel.certified().as_ref(), &service) {
+            Ok(open) => open,
+            Err((code, message)) => {
+                refuse_stream(&mut send, code, message).await;
+                return;
+            }
+        };
     if !claims.relay && !wait_for_direct(&tunnel.connection, shared.options.direct_grace).await {
         refuse_stream(
             &mut send,
@@ -1417,6 +1485,11 @@ async fn handle_stream(
         () = data.cancelled() => {
             let _ = quic.writer_mut().reset(VarInt::from_u32(close::INVALID_GRANT));
             let _ = quic.reader_mut().stop(VarInt::from_u32(close::INVALID_GRANT));
+        }
+        () = service_cut.cancelled() => {
+            debug!(%service, "the service was removed or changed, ending the stream");
+            let _ = quic.writer_mut().reset(VarInt::from_u32(close::NORMAL));
+            let _ = quic.reader_mut().stop(VarInt::from_u32(close::NORMAL));
         }
         copied = tokio::io::copy_bidirectional(&mut quic, &mut tcp) => {
             if let Ok((up, down)) = copied {

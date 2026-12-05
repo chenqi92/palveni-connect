@@ -10,6 +10,7 @@ pub mod control;
 pub mod enroll;
 pub mod lock;
 pub mod node;
+pub mod services;
 
 pub use config::{NodeConfig, ServiceConfig};
 pub use node::{Node, NodeOptions, NodeStatus};
