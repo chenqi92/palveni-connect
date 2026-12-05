@@ -1,0 +1,45 @@
+# Palveni Connect home node as a systemd service.
+#
+#   sudo useradd --system --home /var/lib/palveni-node --shell /usr/sbin/nologin palveni-node
+#   sudo install -m 755 palveni-node /usr/local/bin/ && sudo ln -sf palveni-node /usr/local/bin/paln
+#   sudo install -d -m 755 /etc/palveni-node && sudo install -m 644 node.toml /etc/palveni-node/
+#   sudo install -m 644 palveni-node.service /etc/systemd/system/
+#   sudo systemctl enable --now palveni-node
+#   sudo paln          # terminal console: status, join an account, services, log
+#
+# node.toml: data_dir = "/var/lib/palveni-node". Until the node joins an
+# account it waits; `sudo paln` shows the code to enter in the app.
+[Unit]
+Description=Palveni Connect home node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=palveni-node
+Group=palveni-node
+Environment=PALVENI_NODE_CONFIG=/etc/palveni-node/node.toml
+ExecStart=/usr/local/bin/palveni-node run
+Restart=on-failure
+RestartSec=5
+StateDirectory=palveni-node
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# netlink: the node watches the network interfaces for changes.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

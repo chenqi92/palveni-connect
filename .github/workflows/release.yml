@@ -6,16 +6,26 @@
 #   2. apple   在 macOS 上构建 XCFramework 压缩包，算出 Package.swift 用的校验和。
 #   3. images  connect、node 两个镜像，amd64、arm64 各在原生运行器上编译，先按摘要推到 GHCR
 #              （没有标签，发布前谁也拉不到）。
-#   4. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
-#              打标签 v<版本>，建 GitHub Release 并附上压缩包。main 在构建期间有新提交时停下。
-#   5. tags    给镜像打上版本号（和 latest）：GHCR，以及配置了 DOCKERHUB_TOKEN 时的 Docker Hub。
+#   4. node    家庭节点的安装包：Linux 静态二进制（x86_64、aarch64，各在原生运行器上编译），
+#              macOS 通用二进制（arm64 + x86_64，ad-hoc 签名，未经开发者签名和公证）。
+#   5. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
+#              打标签 v<版本>，建 GitHub Release 并附上压缩包、节点安装包、SHA256SUMS，
+#              给每个文件生成构建来源证明（gh attestation verify 可查）。main 在构建期间有新提交时停下。
+#   6. tags    给镜像打上版本号（和 latest）：GHCR，以及配置了 DOCKERHUB_TOKEN 时的 Docker Hub。
 #              这一步失败可以单独「Re-run failed jobs」（构建好的摘要保留 3 天）。
 #
 # Docker Hub：仓库 Secret DOCKERHUB_TOKEN（Docker Hub 的访问令牌，要有推送权限）；用户名默认
 # palveni，可以用仓库变量 DOCKERHUB_USERNAME 改。镜像名是 <用户名>/palveni-connect 和
 # <用户名>/palveni-node。没配 Secret 时只推 GHCR。
 #
-# 勾选「只构建不发布」时只跑 1–3，并且不推送任何东西。
+# 勾选「只构建不发布」时只跑 1–4，并且不推送任何东西（节点安装包作为构建产物留 3 天，可下载试装）。
+#
+# macOS 节点暂不做开发者签名和公证。要做时（需要主人每次授权）：仓库 Secret
+# MACOS_CERT_P12_BASE64、MACOS_CERT_PASSWORD、MACOS_SIGN_IDENTITY（Developer ID Application），
+# 以及 App Store Connect API 密钥 ASC_KEY_ID、ASC_ISSUER_ID、ASC_KEY_P8；在 node-macos 里
+# 建临时钥匙串导入证书，codesign --options runtime --timestamp 签通用二进制，
+# ditto 打 zip 后 xcrun notarytool submit --wait。裸二进制不能 staple，要离线也能通过就
+# 改出 pkgbuild/productsign 的 .pkg（还要 Developer ID Installer 证书）。
 name: Release
 
 on:
@@ -145,12 +155,83 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  node-linux:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/set-version.sh "$VERSION"
+      - name: musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$TARGET"
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: node-${{ matrix.arch }}
+      - name: 编译（静态链接，不依赖系统的 glibc）
+        run: |
+          cargo build --release --locked -p palveni-connect-node --target "$TARGET"
+          binary="target/$TARGET/release/palveni-node"
+          "$binary" --version
+          if ldd "$binary" 2>/dev/null | grep -q '=>'; then echo "::error::不是静态链接"; exit 1; fi
+      - name: 打包
+        run: |
+          scripts/package/tarball.sh "linux-${{ matrix.arch }}" "target/$TARGET/release/palveni-node" "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  node-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/set-version.sh "$VERSION"
+      - name: 通用二进制
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p palveni-connect-node --target "$triple"
+          done
+          mkdir -p target/universal
+          lipo -create target/aarch64-apple-darwin/release/palveni-node \
+            target/x86_64-apple-darwin/release/palveni-node -output target/universal/palveni-node
+          # Ad-hoc only: Apple Silicon runs nothing unsigned. Not a Developer ID signature.
+          codesign --force --sign - target/universal/palveni-node
+          codesign --verify --verbose target/universal/palveni-node
+          lipo -info target/universal/palveni-node
+          target/universal/palveni-node --version
+          scripts/package/tarball.sh macos-universal target/universal/palveni-node "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
   release:
     if: ${{ !inputs.dry_run }}
-    needs: [check, apple, images]
+    needs: [check, apple, images, node-linux, node-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,6 +240,16 @@ jobs:
         with:
           name: apple
           path: /tmp/apple
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: node-*
+          path: /tmp/node
+          merge-multiple: true
+      - name: 校验和
+        run: |
+          mkdir -p /tmp/assets
+          cp /tmp/apple/target/release-apple/"$VERSION"/PalveniConnectFFI.xcframework.zip /tmp/node/* /tmp/assets/
+          (cd /tmp/assets && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - name: 提交版本并打标签
         run: |
           if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
@@ -197,10 +288,26 @@ jobs:
 
               ghcr.io/$owner/palveni-connect:$VERSION
               ghcr.io/$owner/palveni-node:$VERSION
+
+          Home node (palveni-node, with the paln console and the web page):
+
+          | Where | File |
+          |---|---|
+          | Linux x86_64 / aarch64 (static, any distribution) | palveni-node-$VERSION-linux-x86_64.tar.gz, palveni-node-$VERSION-linux-aarch64.tar.gz |
+          | macOS 13+ (Apple silicon and Intel, not notarized: clear the quarantine first) | palveni-node-$VERSION-macos-universal.tar.gz |
+          | Docker | palveni/palveni-node:$VERSION |
+
+          A node that has not joined an account now waits (and shows its code in paln) instead of exiting.
+
+          Check a download: sha256sum -c SHA256SUMS --ignore-missing, or
+          gh attestation verify <file> --repo ${GITHUB_REPOSITORY}
           EOF
-          gh release create "v$VERSION" \
-            "/tmp/apple/target/release-apple/$VERSION/PalveniConnectFFI.xcframework.zip" \
+          gh release create "v$VERSION" /tmp/assets/* \
             --title "v$VERSION" --notes-file /tmp/notes.md --verify-tag
+      # After the release exists: nothing about this version is public before then.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: /tmp/assets/*
 
   tags:
     if: ${{ !inputs.dry_run }}

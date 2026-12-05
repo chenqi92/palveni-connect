@@ -93,6 +93,35 @@ enum Command {
     /// for a while. Only on this machine and the home network.
     #[command(subcommand)]
     Web(WebCommand),
+    /// macOS: start the node at boot, as you, before anyone signs in (a
+    /// launchd daemon). Needs sudo.
+    #[command(subcommand)]
+    Autostart(AutostartCommand),
+}
+
+#[derive(Subcommand)]
+enum AutostartCommand {
+    /// Install and start the daemon. Without a node.toml, writes one in
+    /// ~/Library/Application Support/Palveni Node with the web page on
+    /// (this Mac only, http://127.0.0.1:7272).
+    Enable {
+        /// The control server, for a new node.toml.
+        #[arg(long, default_value = palveni_connect_node::autostart::DEFAULT_CONTROL_URL)]
+        control_url: String,
+        /// Its signing key, for a new node.toml (known for the default).
+        #[arg(long)]
+        server_key: Option<String>,
+        /// Whose node it is (default: the user who ran sudo).
+        #[arg(long)]
+        user: Option<String>,
+        /// Show what would be installed, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stop the daemon and remove it.
+    Disable,
+    /// Whether it is installed and running.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -263,6 +292,10 @@ fn resolve_config(named: Option<PathBuf>) -> anyhow::Result<(Option<PathBuf>, No
 }
 
 async fn run_command(cli: Cli) -> anyhow::Result<()> {
+    if let Command::Autostart(command) = cli.command {
+        logs::init_plain();
+        return autostart(cli.config, command);
+    }
     let (config_path, config) = resolve_config(cli.config)?;
     if !matches!(cli.command, Command::Run { .. }) {
         logs::init_plain();
@@ -322,7 +355,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         Command::Web(command) => web_command(&config, command),
         Command::Service(command) => service(config_path, &config, command).await,
         Command::Status => status(config_path, &config, &identity).await,
-        Command::Console { .. } => Ok(()),
+        Command::Console { .. } | Command::Autostart(_) => Ok(()),
     }
 }
 
@@ -755,6 +788,193 @@ fn web_command(config: &NodeConfig, command: WebCommand) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a command prints, if it succeeds.
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn run_checked(program: &str, args: &[&str]) -> anyhow::Result<()> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .with_context(|| format!("cannot run {program}"))?;
+    if !status.success() {
+        anyhow::bail!("{program} {} failed ({status})", args.join(" "));
+    }
+    Ok(())
+}
+
+/// Hands `path` (and what is under it) to `uid`:`gid`.
+fn chown_tree(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))
+        .with_context(|| format!("cannot hand {} to the user", path.display()))?;
+    if path.is_dir() && !path.is_symlink() {
+        for entry in std::fs::read_dir(path)? {
+            chown_tree(&entry?.path(), uid, gid)?;
+        }
+    }
+    Ok(())
+}
+
+/// `palveni-node autostart …` (macOS).
+fn autostart(config: Option<PathBuf>, command: AutostartCommand) -> anyhow::Result<()> {
+    use palveni_connect_node::autostart as daemon;
+    if !cfg!(target_os = "macos") {
+        anyhow::bail!(
+            "autostart is for macOS. On Linux, use the systemd unit that comes with the release \
+             (palveni-node.service); see the README."
+        );
+    }
+    match command {
+        AutostartCommand::Status => {
+            if !Path::new(daemon::PLIST).exists() {
+                println!("Not installed. Install with: sudo palveni-node autostart enable");
+                return Ok(());
+            }
+            let printed = output_of(
+                "launchctl",
+                &["print", &format!("system/{}", daemon::LABEL)],
+            )
+            .unwrap_or_default();
+            let state = printed
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("state = "))
+                .unwrap_or("not loaded");
+            println!("Installed ({}); state: {state}", daemon::PLIST);
+            Ok(())
+        }
+        AutostartCommand::Disable => {
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &format!("system/{}", daemon::LABEL)])
+                .status();
+            match std::fs::remove_file(daemon::PLIST) {
+                Ok(()) => println!("Stopped and removed. The node's files stay in place."),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("Not installed.");
+                }
+                Err(error) => anyhow::bail!(
+                    "cannot remove {} ({error}); run it with sudo",
+                    daemon::PLIST
+                ),
+            }
+            Ok(())
+        }
+        AutostartCommand::Enable {
+            control_url,
+            server_key,
+            user,
+            dry_run,
+        } => {
+            let user = user
+                .or_else(|| std::env::var("SUDO_USER").ok())
+                .or_else(|| std::env::var("USER").ok())
+                .filter(|user| !user.is_empty() && user != "root")
+                .context("say whose node it is with --user")?;
+            let home = output_of(
+                "dscl",
+                &[".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"],
+            )
+            .and_then(|line| line.split_once(':').map(|(_, home)| home.trim().to_owned()))
+            .map_or_else(|| PathBuf::from("/Users").join(&user), PathBuf::from);
+            let binary = std::env::current_exe()?.canonicalize()?;
+            if output_of(
+                "xattr",
+                &["-p", "com.apple.quarantine", &binary.display().to_string()],
+            )
+            .is_some()
+            {
+                anyhow::bail!(
+                    "{} still carries the download quarantine, and launchd would refuse to start \
+                     it. Clear it first:\n    xattr -d com.apple.quarantine {}",
+                    binary.display(),
+                    binary.display()
+                );
+            }
+            let dir = daemon::support_dir(&home);
+            let config_path = config.unwrap_or_else(|| dir.join("node.toml"));
+            let log = dir.join("palveni-node.log");
+            let plist = daemon::plist(&binary, &config_path, &log, &user);
+            let new_config = (!config_path.exists()).then(|| {
+                let key = server_key.clone().or_else(|| {
+                    (control_url.trim_end_matches('/') == daemon::DEFAULT_CONTROL_URL)
+                        .then(|| daemon::DEFAULT_SERVER_KEY.to_owned())
+                });
+                daemon::default_config(&control_url, key.as_deref(), &dir.join("data"))
+            });
+            if dry_run {
+                println!("user:    {user}");
+                println!("binary:  {}", binary.display());
+                println!(
+                    "config:  {}{}",
+                    config_path.display(),
+                    if new_config.is_some() {
+                        " (would be written)"
+                    } else {
+                        ""
+                    }
+                );
+                println!("log:     {}", log.display());
+                println!("plist:   {}\n", daemon::PLIST);
+                print!("{plist}");
+                if let Some(text) = new_config {
+                    println!("\n# {}\n{text}", config_path.display());
+                }
+                return Ok(());
+            }
+            let uid: u32 = output_of("id", &["-u", &user])
+                .context("unknown user")?
+                .parse()?;
+            let gid: u32 = output_of("id", &["-g", &user])
+                .context("unknown user")?
+                .parse()?;
+            std::fs::create_dir_all(&dir)?;
+            if let Some(text) = new_config {
+                std::fs::write(&config_path, text)?;
+                println!("Wrote {}", config_path.display());
+            }
+            let node = NodeConfig::load(&config_path)?;
+            std::fs::create_dir_all(&node.data_dir)?;
+            let mut code = None;
+            if node.web.enabled
+                && palveni_connect_node::web::AuthFile::load(&node.data_dir)?
+                    .password_hash
+                    .is_none()
+            {
+                code = Some(palveni_connect_node::web::issue_setup_code(&node.data_dir)?.0);
+            }
+            chown_tree(&dir, uid, gid)?;
+            if !node.data_dir.starts_with(&dir) {
+                chown_tree(&node.data_dir, uid, gid)?;
+            }
+            std::fs::write(daemon::PLIST, &plist)
+                .with_context(|| format!("cannot write {}; run it with sudo", daemon::PLIST))?;
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &format!("system/{}", daemon::LABEL)])
+                .status();
+            run_checked("launchctl", &["bootstrap", "system", daemon::PLIST])?;
+            println!("The node starts at boot now, as {user}, and is running.");
+            println!(
+                "Terminal console: paln   (or: palveni-node --config \"{}\" console)",
+                config_path.display()
+            );
+            if node.web.enabled {
+                println!("Web page on this Mac: http://127.0.0.1:7272");
+            }
+            if let Some(code) = code {
+                println!("Set its password with the setup code {code} (valid 24 hours).");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Stops on Ctrl-C or SIGTERM.

@@ -16,6 +16,8 @@ pub mod services;
 #[cfg(feature = "cli")]
 pub mod api;
 #[cfg(feature = "cli")]
+pub mod autostart;
+#[cfg(feature = "cli")]
 pub mod console;
 #[cfg(feature = "cli")]
 pub mod host;
