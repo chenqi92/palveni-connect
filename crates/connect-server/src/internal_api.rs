@@ -1,8 +1,8 @@
 //! The internal API (`/internal/v1/*`) for the operator's own systems on the
 //! private network, such as its website: look up and change the accounts of
 //! the site's users (found by identity provider and subject), provision them
-//! ahead of their first sign-in, read the live relay figures, and flip the
-//! data-relay switch.
+//! ahead of their first sign-in, remove them when the person is gone at the
+//! site, read the live relay figures, and flip the data-relay switch.
 //!
 //! It exists only with an `[internal]` section in the configuration, on a
 //! listener of its own, never on the public API. Before any handler runs:
@@ -46,7 +46,8 @@ use crate::config::{IdentityProvider, InternalConfig};
 use crate::error::Error;
 use crate::ops::identities;
 use crate::ops::internal::{
-    self, IdentityAccount, IdentityPatch, InternalStats, RelaySwitch, RelaySwitchPatch,
+    self, IdentityAccount, IdentityPatch, IdentityRemoval, InternalStats, RelaySwitch,
+    RelaySwitchPatch, Removed,
 };
 use crate::store::internal_tokens::{self, InternalToken};
 use crate::store::{AuditActor, Store};
@@ -163,7 +164,10 @@ pub fn router(state: Arc<InternalState>) -> Router {
     Router::new()
         .route(
             "/internal/v1/identities/{provider}/{subject}",
-            get(lookup).put(provision).patch(patch_identity),
+            get(lookup)
+                .put(provision)
+                .patch(patch_identity)
+                .delete(remove_identity),
         )
         .route("/internal/v1/stats", get(stats))
         .route(
@@ -383,6 +387,36 @@ async fn patch_identity(
     // the consoles; nodes and new grants follow at their next sync.
     state.access_changed.notify_one();
     Ok(Json(account))
+}
+
+/// Deletes the account when the identity is its only way in, and otherwise
+/// only unlinks the identity (see [`internal::remove_identity`]); `200 OK`
+/// says which. An identity without an account is `404`.
+async fn remove_identity(
+    State(state): Shared,
+    caller: ServiceCaller,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> AppResult<Json<IdentityRemoval>> {
+    let (provider, subject) = identity_path(&state, path)?;
+    let actor = caller.audit_label();
+    let removal = state
+        .store
+        .call(move |c| {
+            internal::remove_identity(
+                c,
+                AuditActor::Service(&actor),
+                &provider.id,
+                &subject,
+                unix_now(),
+            )
+        })
+        .await?;
+    if removal.removed == Removed::Account {
+        // Relays drop the account's devices and nodes now, as after a
+        // deletion in the app.
+        state.access_changed.notify_one();
+    }
+    Ok(Json(removal))
 }
 
 async fn stats(State(state): Shared, _caller: ServiceCaller) -> AppResult<Json<InternalStats>> {

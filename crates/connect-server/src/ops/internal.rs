@@ -18,7 +18,7 @@ use crate::policy;
 use crate::store::devices::{self, Device};
 use crate::store::internal_tokens::{self, InternalToken};
 use crate::store::relay_status::{self, RelayStatus};
-use crate::store::{AuditActor, audit, identities, settings, users, views};
+use crate::store::{AuditActor, audit, audit_by, identities, settings, users, views};
 
 /// The most characters kept of `X-Palveni-Actor`.
 pub const MAX_SITE_ACTOR_CHARS: usize = 64;
@@ -82,6 +82,28 @@ pub struct IdentityPatch {
     pub data_relay_mode: Option<DataRelayMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+}
+
+/// The answer to `DELETE /internal/v1/identities/{provider}/{subject}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityRemoval {
+    pub provider: String,
+    pub subject: String,
+    /// The account the identity signed into.
+    pub user_id: String,
+    pub removed: Removed,
+}
+
+/// What removing an identity took away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removed {
+    /// The whole account: the identity was its only way in.
+    Account,
+    /// Only the identity's link: the account keeps its password or its
+    /// other linked identities.
+    Link,
 }
 
 /// `GET /internal/v1/settings`.
@@ -307,6 +329,53 @@ pub fn patch_identity(
         super::patch_user_by(c, actor, &user.id, &changes, now)?;
     }
     identity_account(c, provider, subject, now)
+}
+
+/// Removes an identity, for when the person is gone at the identity
+/// provider. When the identity is the only way into its account (the account
+/// has no password and no other linked identity), the account is deleted
+/// with everything in it, as [`super::delete_account`] deletes it, and its
+/// devices and nodes lose access at once; a disabled account is deleted too.
+/// Otherwise only the link goes, and the account keeps its other ways in.
+/// Administrator accounts are changed on the server only.
+pub fn remove_identity(
+    c: &mut Connection,
+    actor: AuditActor<'_>,
+    provider: &str,
+    subject: &str,
+    now: u64,
+) -> Result<IdentityRemoval> {
+    let tx = c.transaction()?;
+    let link = identities::get(&tx, provider, subject)?.ok_or(Error::NotFound)?;
+    let user = users::by_id(&tx, &link.user_id)?.ok_or(Error::NotFound)?;
+    if user.is_admin {
+        return Err(Error::forbidden(
+            "administrator accounts are changed on the server itself only",
+        ));
+    }
+    let only_way_in = user.password_hash == super::identities::NO_PASSWORD
+        && identities::list_for_user(&tx, &user.id)?.len() <= 1;
+    let removed = if only_way_in {
+        super::delete_account_by(&tx, actor, &user, now)?;
+        Removed::Account
+    } else {
+        identities::unlink_subject(&tx, provider, subject)?;
+        audit_by(
+            &tx,
+            now,
+            actor,
+            "identity.unlink",
+            &format!("{} {provider}", user.id),
+        )?;
+        Removed::Link
+    };
+    tx.commit()?;
+    Ok(IdentityRemoval {
+        provider: provider.to_owned(),
+        subject: subject.to_owned(),
+        user_id: user.id,
+        removed,
+    })
 }
 
 pub fn relay_switch(c: &Connection) -> Result<RelaySwitch> {

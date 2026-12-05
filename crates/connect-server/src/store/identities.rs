@@ -112,6 +112,18 @@ pub fn unlink(c: &Connection, user_id: &str, provider: &str) -> Result<()> {
     Ok(())
 }
 
+/// Unlinks one identity, whichever account it signs into.
+pub fn unlink_subject(c: &Connection, provider: &str, subject: &str) -> Result<()> {
+    let removed = c.execute(
+        "DELETE FROM external_identities WHERE provider = ?1 AND subject = ?2",
+        params![provider, subject],
+    )?;
+    if removed == 0 {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
 /// Records a ticket as used; false if it was used before.
 pub fn consume_ticket(c: &Connection, provider: &str, jti: &str, expires_at: u64) -> Result<bool> {
     let inserted = c.execute(

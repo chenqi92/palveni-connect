@@ -8,7 +8,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use palveni_connect_client::ConnectorOptions;
+use palveni_connect_client::{ClientError, ConnectorOptions};
 use palveni_connect_proto::SecretIdentity;
 use palveni_connect_proto::api::{
     AdminUserPatch, ChannelCreate, EdgeInvite, RelayTier, SettingsPatch,
@@ -535,6 +535,99 @@ async fn the_site_provisions_looks_up_and_changes_accounts() {
     // Every change is in the audit log under the token and the site's user.
     let audit = store.call_blocking(|c| recent_audit(c, 100)).unwrap();
     for action in ["identity.provision", "user.patch", "settings.update"] {
+        let entry = audit.iter().find(|entry| entry.action == action).unwrap();
+        assert_eq!(
+            entry.actor.as_deref(),
+            Some("internal:palveni-site/admin-42"),
+            "{action}"
+        );
+    }
+    home.node.shutdown().await;
+    world.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_site_removes_the_accounts_of_people_it_deleted() {
+    let provider_key = SecretIdentity::generate().unwrap();
+    let world = start(
+        Some(internal(&["127.0.0.0/8", "::1"])),
+        vec![site_provider(&provider_key)],
+        both_relays(),
+    )
+    .await;
+    let store = world.server.store().clone();
+    store
+        .call_blocking(|c| {
+            let request = ChannelCreate {
+                name: "site".into(),
+                note: None,
+                data_relay: false,
+                max_accounts: None,
+            };
+            ops::channels::create(c, None, &request, unix_now())
+        })
+        .unwrap();
+    let site = Site::new(&world.server, &token(&world.server, "palveni-site"));
+
+    // Someone who signed up through the site, with a home node.
+    let app = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    let session = app
+        .exchange(PROVIDER, &ticket(&provider_key, "42", "t1", None))
+        .await
+        .unwrap();
+    let home = home_node(&world, &app, vec![echo_service().await]).await;
+    // Someone registered here with a password, who linked the site later.
+    let alice = world.user("alice", false).await;
+    alice
+        .link_identity(PROVIDER, &ticket(&provider_key, "43", "t2", None))
+        .await
+        .unwrap();
+
+    // The site was the only way into the first account: it goes, and its
+    // node stops serving.
+    let (status, body) = site.call(Method::DELETE, &identity("42"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "provider": PROVIDER,
+            "subject": "42",
+            "userId": session.user.id,
+            "removed": "account",
+        })
+    );
+    assert!(matches!(app.me().await, Err(ClientError::Unauthorized)));
+    home.wait_for("the deleted account's node stops serving", |status| {
+        status.suspended && status.tunnels == 0
+    })
+    .await;
+    let (status, _) = site.call(Method::GET, &identity("42"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Asked again, as after an answer that got lost: nothing is left.
+    let (status, body) = site.call(Method::DELETE, &identity("42"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "not_found");
+
+    // Alice keeps her account and her password; only the link goes.
+    let (status, body) = site.call(Method::DELETE, &identity("43"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], "link");
+    assert_eq!(alice.me().await.unwrap().username, "alice");
+    assert!(alice.identities().await.unwrap().is_empty());
+
+    // Administrator accounts are changed on the server only.
+    let root = world.user("root", true).await;
+    root.link_identity(PROVIDER, &ticket(&provider_key, "44", "t3", None))
+        .await
+        .unwrap();
+    let (status, body) = site.call(Method::DELETE, &identity("44"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "forbidden");
+    assert_eq!(root.identities().await.unwrap().len(), 1);
+
+    // Both changes are in the audit log under the token and the site's user.
+    let audit = store.call_blocking(|c| recent_audit(c, 100)).unwrap();
+    for action in ["user.delete", "identity.unlink"] {
         let entry = audit.iter().find(|entry| entry.action == action).unwrap();
         assert_eq!(
             entry.actor.as_deref(),

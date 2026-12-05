@@ -1,5 +1,6 @@
 //! The internal API's operations: provisioning ahead of the first sign-in,
-//! relay modes that tickets leave alone, and the figures it reports.
+//! relay modes that tickets leave alone, removing identities, and the
+//! figures it reports.
 
 use palveni_connect_proto::api::{
     ChannelCreate, ChannelPatch, DataRelayMode, EdgeInvite, RelayTier,
@@ -7,7 +8,7 @@ use palveni_connect_proto::api::{
 use sha2::{Digest, Sha256};
 
 use super::internal::{
-    self, IdentityPatch, RelayKind, RelaySwitchPatch, actor_label, sanitize_site_actor,
+    self, IdentityPatch, RelayKind, RelaySwitchPatch, Removed, actor_label, sanitize_site_actor,
 };
 use super::tests::{NOW, World, provider, ticket_claims};
 use super::*;
@@ -15,7 +16,7 @@ use crate::config::IdentityProvider;
 use crate::ops::identities;
 use crate::store::internal_tokens;
 use crate::store::relay_status::{self, RelayStatus};
-use crate::store::{AuditActor, identities as identity_store, recent_audit, users};
+use crate::store::{AuditActor, identities as identity_store, recent_audit, sessions, users};
 
 const SITE: AuditActor<'static> = AuditActor::Service("internal:palveni-site/admin-7");
 
@@ -64,6 +65,16 @@ fn patch(
     world.store.call_blocking(|c| {
         internal::patch_identity(c, SITE, &provider.id, subject, &patch, NOW + 5)
     })
+}
+
+fn remove(
+    world: &World,
+    provider: &IdentityProvider,
+    subject: &str,
+) -> Result<internal::IdentityRemoval> {
+    world
+        .store
+        .call_blocking(|c| internal::remove_identity(c, SITE, &provider.id, subject, NOW + 30))
 }
 
 fn account(world: &World, provider: &IdentityProvider, subject: &str) -> internal::IdentityAccount {
@@ -312,6 +323,159 @@ fn site_changes_reach_accounts_but_not_administrators() {
         Err(Error::Forbidden(_))
     ));
     assert!(!world.reload(&admin).disabled);
+}
+
+#[test]
+fn removing_the_only_way_in_deletes_the_account() {
+    let world = World::new();
+    let provider = site_provider(false, None);
+    let (user, _) = provision(&world, &provider, "11").unwrap();
+    let session = exchange(&world, &provider, "11", "t1", None).unwrap();
+    let (phone_key, _) = world.client(&user, 51);
+    let (node_key, node) = world.node(&user, 52);
+    // Another person from the same site is left alone.
+    let (other, _) = provision(&world, &provider, "12").unwrap();
+    let (other_phone_key, _) = world.client(&other, 53);
+
+    let removal = remove(&world, &provider, "11").unwrap();
+    assert_eq!(removal.removed, Removed::Account);
+    assert_eq!(removal.user_id, user.id);
+    assert_eq!(removal.provider, provider.id);
+    assert_eq!(removal.subject, "11");
+    world.with(|c| {
+        assert!(users::by_id(c, &user.id).unwrap().is_none());
+        assert!(
+            identity_store::get(c, &provider.id, "11")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sessions::user_for(c, &session.token, NOW + 31)
+                .unwrap()
+                .is_none()
+        );
+        assert!(node_for_token(c, &node.token).unwrap().is_none());
+        // Recorded as the site's deletion, naming the account by id only.
+        let entry = recent_audit(c, 1).unwrap().remove(0);
+        assert_eq!(entry.action, "user.delete");
+        assert_eq!(
+            entry.actor.as_deref(),
+            Some("internal:palveni-site/admin-7")
+        );
+        assert_eq!(entry.user_id, None);
+        assert_eq!(entry.detail.as_deref(), Some(user.id.as_str()));
+    });
+    // Its phone and node lose the relays at once; the other person keeps them.
+    assert!(!world.admit(RelayTier::Signal, &phone_key));
+    assert!(!world.admit(RelayTier::Signal, &node_key));
+    assert!(world.admit(RelayTier::Signal, &other_phone_key));
+    assert_eq!(account(&world, &provider, "12").user_id, other.id);
+
+    // Nothing is left to remove, and the identity's next sign-in starts a
+    // new, empty account.
+    assert!(matches!(
+        remove(&world, &provider, "11"),
+        Err(Error::NotFound)
+    ));
+    let fresh = exchange(&world, &provider, "11", "t2", None).unwrap();
+    assert_ne!(fresh.user.id, user.id);
+
+    // A disabled account goes too.
+    let (disabled, _) = provision(&world, &provider, "13").unwrap();
+    patch(
+        &world,
+        &provider,
+        "13",
+        IdentityPatch {
+            disabled: Some(true),
+            ..IdentityPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        remove(&world, &provider, "13").unwrap().removed,
+        Removed::Account
+    );
+    assert!(
+        world
+            .with(|c| users::by_id(c, &disabled.id).unwrap())
+            .is_none()
+    );
+}
+
+#[test]
+fn removing_an_identity_leaves_accounts_with_other_ways_in() {
+    let world = World::new();
+    let provider = site_provider(false, None);
+    let mut elsewhere = site_provider(false, None);
+    elsewhere.id = "elsewhere".into();
+
+    // Registered here with a password, and linked to the site later.
+    let alice = world.user("alice");
+    world.with(|c| identity_store::link(c, &provider.id, "21", &alice.id, NOW).unwrap());
+    let (alice_phone_key, _) = world.client(&alice, 61);
+    let (alice_session, _) = world.with(|c| sessions::create(c, &alice.id, NOW).unwrap());
+    let removal = remove(&world, &provider, "21").unwrap();
+    assert_eq!(removal.removed, Removed::Link);
+    assert_eq!(removal.user_id, alice.id);
+    // Only the link went: the account, its devices and sessions stay.
+    world.with(|c| {
+        assert!(users::by_id(c, &alice.id).unwrap().is_some());
+        assert!(
+            identity_store::list_for_user(c, &alice.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            sessions::user_for(c, &alice_session, NOW + 31)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(list_devices(c, &alice).unwrap().len(), 1);
+        let entry = recent_audit(c, 1).unwrap().remove(0);
+        assert_eq!(entry.action, "identity.unlink");
+        assert_eq!(
+            entry.actor.as_deref(),
+            Some("internal:palveni-site/admin-7")
+        );
+        assert_eq!(entry.detail, Some(format!("{} {}", alice.id, provider.id)));
+    });
+    assert!(world.admit(RelayTier::Signal, &alice_phone_key));
+
+    // Made through the site, then linked to another provider: it keeps that.
+    let (bob, _) = provision(&world, &provider, "22").unwrap();
+    world.with(|c| identity_store::link(c, &elsewhere.id, "b-1", &bob.id, NOW).unwrap());
+    assert_eq!(
+        remove(&world, &provider, "22").unwrap().removed,
+        Removed::Link
+    );
+    assert_eq!(account(&world, &elsewhere, "b-1").user_id, bob.id);
+    assert!(matches!(
+        remove(&world, &provider, "22"),
+        Err(Error::NotFound)
+    ));
+    // Now that one is its only way in.
+    assert_eq!(
+        remove(&world, &elsewhere, "b-1").unwrap().removed,
+        Removed::Account
+    );
+
+    // Administrators are not removed from here.
+    let admin =
+        world.with(|c| users::insert(c, "root", identities::NO_PASSWORD, true, NOW).unwrap());
+    world.with(|c| identity_store::link(c, &provider.id, "root-at-site", &admin.id, NOW).unwrap());
+    assert!(matches!(
+        remove(&world, &provider, "root-at-site"),
+        Err(Error::Forbidden(_))
+    ));
+    world.with(|c| {
+        assert!(users::by_id(c, &admin.id).unwrap().is_some());
+        assert!(
+            identity_store::get(c, &provider.id, "root-at-site")
+                .unwrap()
+                .is_some()
+        );
+    });
 }
 
 #[test]

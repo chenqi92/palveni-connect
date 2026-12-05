@@ -634,7 +634,22 @@ pub fn delete_account(c: &mut Connection, user: &User, now: u64) -> Result<()> {
     let user = users::by_id(&tx, &user.id)?
         .filter(|user| !user.disabled)
         .ok_or(Error::Unauthorized)?;
-    if user.is_admin && users::count_admins(&tx)? <= 1 {
+    delete_account_by(&tx, AuditActor::Account(Some(&user.id)), &user, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`delete_account`] for any kind of actor, inside the caller's
+/// transaction, which read `user` in it and decided that this actor may
+/// delete it (the internal API, for example, also deletes disabled
+/// accounts). The last enabled administrator is refused here too.
+pub fn delete_account_by(
+    tx: &rusqlite::Transaction<'_>,
+    actor: AuditActor<'_>,
+    user: &User,
+    now: u64,
+) -> Result<()> {
+    if user.is_admin && !user.disabled && users::count_admins(tx)? <= 1 {
         return Err(Error::Conflict(
             "this is the last administrator account: make another account an administrator \
              before deleting this one"
@@ -643,11 +658,10 @@ pub fn delete_account(c: &mut Connection, user: &User, now: u64) -> Result<()> {
     }
     // Revocations are found through the devices and shares, so they come
     // before the rows go.
-    cut_off(&tx, &user.id, now)?;
-    challenges::delete_for_user(&tx, &user.id)?;
-    users::delete(&tx, &user.id)?;
-    audit(&tx, now, Some(&user.id), "user.delete", &user.id)?;
-    tx.commit()?;
+    cut_off(tx, &user.id, now)?;
+    challenges::delete_for_user(tx, &user.id)?;
+    users::delete(tx, &user.id)?;
+    audit_by(tx, now, actor, "user.delete", &user.id)?;
     Ok(())
 }
 
