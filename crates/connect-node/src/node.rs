@@ -116,6 +116,54 @@ pub struct NodeStatus {
     pub locked: bool,
     /// The lock's generation (goes up with every change).
     pub lock_generation: u64,
+    /// When the control server last answered a sync (Unix seconds).
+    pub last_sync_at: Option<u64>,
+}
+
+/// What the node measured about its network: the round trip to each relay
+/// and whether direct connections look easy. Shown on this machine only;
+/// none of it goes to the control server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSummary {
+    pub relays: Vec<RelayLatency>,
+    /// UDP over IPv4 / IPv6 reached a relay.
+    pub udp_v4: bool,
+    pub udp_v6: bool,
+    /// The public address seen differs per destination (a NAT that makes
+    /// direct connections hard); `None` when not measured.
+    pub mapping_varies: Option<bool>,
+    pub measured_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayLatency {
+    pub url: String,
+    pub rtt_ms: u32,
+}
+
+impl NetworkSummary {
+    fn from_report(report: &iroh::unstable_net_report::NetReport, now: u64) -> Self {
+        let mut best: std::collections::BTreeMap<String, Duration> = Default::default();
+        for (_, url, latency) in report.relay_latency.iter() {
+            let entry = best.entry(url.to_string()).or_insert(latency);
+            *entry = (*entry).min(latency);
+        }
+        Self {
+            relays: best
+                .into_iter()
+                .map(|(url, latency)| RelayLatency {
+                    url,
+                    rtt_ms: u32::try_from(latency.as_millis()).unwrap_or(u32::MAX),
+                })
+                .collect(),
+            udp_v4: report.udp_v4,
+            udp_v6: report.udp_v6,
+            mapping_varies: report.mapping_varies_by_dest(),
+            measured_at: Some(now),
+        }
+    }
 }
 
 type Refusal = (RefusalCode, String);
@@ -220,6 +268,12 @@ struct Shared {
     lock_file: Option<PathBuf>,
     /// Tells tunnels the lock changed (its generation).
     lock_changed: watch::Sender<u64>,
+    network: Mutex<NetworkSummary>,
+    /// Ports of this node's own management page: a service may not point
+    /// there, so the page is never reachable through a tunnel.
+    guarded_ports: RwLock<Vec<u16>>,
+    /// This machine's addresses, and when they were looked up.
+    own_ips: Mutex<(Vec<std::net::IpAddr>, Option<Instant>)>,
 }
 
 impl Shared {
@@ -349,6 +403,39 @@ impl Shared {
                     "this node offers no such service".to_owned(),
                 )
             })
+    }
+
+    /// Whether `target` resolves to this node's own management page.
+    async fn targets_management(&self, target: &str) -> bool {
+        let ports = self
+            .guarded_ports
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if ports.is_empty() {
+            return false;
+        }
+        let Ok(Ok(addrs)) = timeout(
+            self.options.connect_timeout,
+            tokio::net::lookup_host(target.to_owned()),
+        )
+        .await
+        else {
+            return false;
+        };
+        let own = {
+            let mut cached = self.own_ips.lock().unwrap_or_else(PoisonError::into_inner);
+            if cached
+                .1
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+            {
+                *cached = (crate::netinfo::primary_ips(), Some(Instant::now()));
+            }
+            cached.0.clone()
+        };
+        addrs.into_iter().any(|addr| {
+            ports.contains(&addr.port()) && crate::netinfo::is_this_machine(addr.ip(), &own)
+        })
     }
 
     fn service_table(&self) -> Arc<ServiceTable> {
@@ -743,6 +830,9 @@ impl Node {
             lock: Mutex::new(lock),
             lock_file,
             lock_changed,
+            network: Mutex::new(NetworkSummary::default()),
+            guarded_ports: RwLock::new(Vec::new()),
+            own_ips: Mutex::new((Vec::new(), None)),
         });
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(shared.clone(), control, identity, cancel.clone()));
@@ -776,6 +866,25 @@ impl Node {
     /// service end, and the control server hears about it right away.
     pub fn set_services(&self, services: Vec<ServiceConfig>) -> anyhow::Result<()> {
         self.shared.set_services(services)
+    }
+
+    /// The round trips to the relays and what they say about direct paths.
+    pub fn network(&self) -> NetworkSummary {
+        self.shared
+            .network
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The ports of this node's management page on this machine; services
+    /// pointing there are refused, so the page never answers a tunnel.
+    pub fn guard_ports(&self, ports: Vec<u16>) {
+        *self
+            .shared
+            .guarded_ports
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = ports;
     }
 
     /// Asks for a sync with the control server now.
@@ -925,6 +1034,7 @@ async fn serve(
     ));
     let _stop_acceptor = accepting.clone().drop_guard();
     let mut addr_watch = endpoint.watch_addr();
+    let mut reports = endpoint.net_report();
     // Until the home relay is known the node has nothing an app could dial,
     // so the first sync waits for it (briefly): a node reported online
     // without a relay would only fail the apps that try it right away.
@@ -952,10 +1062,12 @@ async fn serve(
                         apply_relays(endpoint, &relays, &reply.relays).await;
                         relays = reply.relays;
                         let current = relays.clone();
+                        let synced_at = unix_now();
                         shared.update_status(|status| {
                             status.synced = true;
                             status.relays = current;
                             status.home_relay = home_relay;
+                            status.last_sync_at = Some(synced_at);
                         });
                         next_sync = if reply.more {
                             Instant::now()
@@ -990,6 +1102,16 @@ async fn serve(
                 }
             }
             () = shared.sync_requested.notified() => next_sync = Instant::now(),
+            changed = reports.updated() => {
+                match changed {
+                    Ok(Some(report)) => {
+                        *shared.network.lock().unwrap_or_else(PoisonError::into_inner) =
+                            NetworkSummary::from_report(&report, unix_now());
+                    }
+                    Ok(None) => {}
+                    Err(_) => break Outcome::Shutdown,
+                }
+            }
         }
     };
     accepting.cancel();
@@ -1435,6 +1557,16 @@ async fn handle_stream(
             &mut send,
             RefusalCode::DirectPathRequired,
             "no direct connection yet, and this node's owner has no relay allowance".into(),
+        )
+        .await;
+        return;
+    }
+    if shared.targets_management(&target).await {
+        warn!(%service, "a service points at this node's own management page; refusing");
+        refuse_stream(
+            &mut send,
+            RefusalCode::TargetUnreachable,
+            "this service points at the node's own management page".into(),
         )
         .await;
         return;

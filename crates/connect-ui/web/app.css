@@ -1,4 +1,4 @@
-/* Palveni Connect web console. No external resources; see web.rs for the CSP. */
+/* Palveni Connect web interfaces (control server and home node). No external resources; see each web.rs for the CSP. */
 
 :root {
   --bg: #0c0c10;

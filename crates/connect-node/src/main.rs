@@ -1,17 +1,23 @@
-//! `palveni-node`: the home node.
+//! `palveni-node`: the home node. Started as `paln`, it opens the terminal
+//! console (`palveni-node console`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use palveni_connect_node::config::NodeConfig;
-use palveni_connect_node::control::ControlClient;
+use hyper::Method;
+use palveni_connect_node::NodeOptions;
+use palveni_connect_node::api::{self, Access, ApiState};
+use palveni_connect_node::config::{NodeConfig, default_config_paths};
+use palveni_connect_node::console::{self, ConsoleSetup};
 use palveni_connect_node::enroll::{self, EnrollMethod, SavedNode};
+use palveni_connect_node::host::{HostConfig, HostStatus, NodeHost};
+use palveni_connect_node::local::{self, LocalClient, LocalError};
 use palveni_connect_node::lock::LockState;
+use palveni_connect_node::logs;
 use palveni_connect_node::services::{
-    self, ListedService, NewService, ServicePatch, ServiceSource, Source,
+    self, ListedService, ManagedService, NewService, ServicePatch, ServiceSource, Source,
 };
-use palveni_connect_node::{Node, NodeOptions};
 use palveni_connect_proto::api::EnrollStarted;
 use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::lock::{
@@ -19,12 +25,16 @@ use palveni_connect_proto::lock::{
 };
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
 #[command(name = "palveni-node", version, about = "Palveni Connect home node")]
 struct Cli {
-    #[arg(long, short, env = "PALVENI_NODE_CONFIG", default_value = "node.toml")]
-    config: PathBuf,
+    /// node.toml. Without one: ./node.toml, then /etc/palveni-node/node.toml
+    /// (Linux) or ~/Library/Application Support/Palveni Node/node.toml
+    /// (macOS), then the environment (PALVENI_NODE_CONTROL_URL…).
+    #[arg(long, short, env = "PALVENI_NODE_CONFIG", global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -37,10 +47,10 @@ enum Command {
         #[arg(long, env = "PALVENI_NODE_ENROLL_KEY", hide_env_values = true)]
         key: Option<String>,
     },
-    /// Serve tunnels. Enrolls first with PALVENI_NODE_ENROLL_KEY when the
-    /// node has not joined an account yet; locks itself at its first start
-    /// with PALVENI_NODE_LOCK_KEYS (lock public keys from the owner's app,
-    /// separated by commas).
+    /// Serve tunnels. A node that has not joined an account joins with
+    /// PALVENI_NODE_ENROLL_KEY, or waits to be added with the code `paln`
+    /// shows. Locks itself at its first start with PALVENI_NODE_LOCK_KEYS
+    /// (lock public keys from the owner's app, separated by commas).
     Run {
         #[arg(
             long = "lock-keys",
@@ -48,13 +58,23 @@ enum Command {
             value_name = "KEYS"
         )]
         lock_keys: Option<String>,
+        /// Also log to this file (kept to 1 MiB, one older file).
+        #[arg(long, value_name = "PATH")]
+        log_file: Option<PathBuf>,
     },
     /// Show this node's identity, account, services and lock.
     Status,
+    /// The terminal console (`paln`): status, joining an account, services,
+    /// logs.
+    Console {
+        /// en or zh; follows LANG by default.
+        #[arg(long)]
+        lang: Option<String>,
+    },
     /// The services this node offers. Those added here are kept in the data
     /// directory (services.json); node.toml's `[[service]]` entries are
-    /// changed only by editing node.toml. A running node applies a change
-    /// within a few seconds, without a restart.
+    /// changed only by editing node.toml. A running node applies a change at
+    /// once, without a restart.
     #[command(subcommand)]
     Service(ServiceCommand),
     /// The node lock, changed on the node itself (recovery when the owner's
@@ -106,6 +126,8 @@ enum ServiceCommand {
         /// Its id or name.
         service: String,
     },
+    /// Look for common services on this machine (only this machine).
+    Probe,
 }
 
 #[derive(Subcommand)]
@@ -122,21 +144,98 @@ enum LockCommand {
     Reset,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,iroh=warn,noq=warn,portmapper=warn".into()),
-        )
-        .init();
+/// `paln [--lang zh] [-c node.toml]`.
+#[derive(Parser)]
+#[command(
+    name = "paln",
+    version,
+    about = "Palveni Connect home node: terminal console"
+)]
+struct PalnCli {
+    #[arg(long, short, env = "PALVENI_NODE_CONFIG")]
+    config: Option<PathBuf>,
+    /// en or zh; follows LANG by default.
+    #[arg(long)]
+    lang: Option<String>,
+}
+
+fn invoked_as_paln() -> bool {
+    std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .is_some_and(|name| name == "paln" || name.starts_with("paln."))
+}
+
+fn main() -> anyhow::Result<()> {
+    if invoked_as_paln() {
+        let cli = PalnCli::parse();
+        return open_console(cli.config, cli.lang.as_deref());
+    }
     let cli = Cli::parse();
-    let config = NodeConfig::load(&cli.config)?;
+    if let Command::Console { lang } = &cli.command {
+        return open_console(cli.config, lang.as_deref());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_command(cli))
+}
+
+fn open_console(config: Option<PathBuf>, lang: Option<&str>) -> anyhow::Result<()> {
+    let (config_path, config) = resolve_config(config)?;
+    console::run(ConsoleSetup {
+        config_path,
+        config,
+        lang: lang.and_then(palveni_connect_ui::text::Lang::parse),
+    })
+}
+
+/// node.toml as named, or found in the usual places, or the environment.
+fn resolve_config(named: Option<PathBuf>) -> anyhow::Result<(Option<PathBuf>, NodeConfig)> {
+    if let Some(path) = named {
+        // A container without node.toml mounted, set up with environment
+        // variables instead.
+        if !path.exists()
+            && let Some(config) = NodeConfig::from_env()?
+        {
+            return Ok((None, config));
+        }
+        let config = NodeConfig::load(&path)?;
+        return Ok((Some(path), config));
+    }
+    for path in default_config_paths() {
+        if path.exists() {
+            let config = NodeConfig::load(&path)?;
+            return Ok((Some(path), config));
+        }
+    }
+    if let Some(config) = NodeConfig::from_env()? {
+        return Ok((None, config));
+    }
+    let looked: Vec<String> = default_config_paths()
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    anyhow::bail!(
+        "no node.toml (looked for {}); name one with --config, or set PALVENI_NODE_CONTROL_URL",
+        looked.join(", ")
+    )
+}
+
+async fn run_command(cli: Cli) -> anyhow::Result<()> {
+    let (config_path, config) = resolve_config(cli.config)?;
+    if !matches!(cli.command, Command::Run { .. }) {
+        logs::init_plain();
+    }
     let identity = SecretIdentity::load_or_create(&config.key_path())
         .with_context(|| format!("cannot load the node key {}", config.key_path().display()))?;
     match cli.command {
         Command::Enroll { key } => {
-            let saved = enroll(&config, &identity, key.as_deref()).await?;
+            let saved = enroll::join(&config, &identity, key.as_deref(), show_code).await?;
             println!(
                 "Enrolled into the account of {}. Start the node with `palveni-node run`.",
                 saved.credentials.owner_name
@@ -158,7 +257,10 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Command::Run { lock_keys } => {
+        Command::Run {
+            lock_keys,
+            log_file,
+        } => {
             // A list that does not parse must not leave the node unlocked.
             let lock_keys = match lock_keys.as_deref().map(str::trim) {
                 Some(text) if !text.is_empty() => {
@@ -168,28 +270,56 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => Vec::new(),
             };
-            run(cli.config, config, identity, lock_keys).await
+            run(config_path, config, identity, lock_keys, log_file).await
         }
         Command::Lock(command) => lock(&config, command),
-        Command::Service(command) => service(&cli.config, &config, command),
-        Command::Status => {
-            println!("node key:    {}", identity.public());
-            match SavedNode::load(&config.credentials_path())? {
-                Some(saved) => {
-                    println!("account:     {}", saved.credentials.owner_name);
-                    println!("control:     {}", saved.control_url);
-                    println!("device id:   {}", saved.credentials.device_id);
-                    println!("server key:  {}", saved.credentials.server_key);
-                }
-                None => println!("account:     not enrolled"),
-            }
-            let source = ServiceSource::new(Some(cli.config.clone()), &config.data_dir);
-            for listed in source.load(&config.services)?.list() {
-                println!("service:     {}", describe(&listed));
-            }
-            print_lock(&config)
-        }
+        Command::Service(command) => service(config_path, &config, command).await,
+        Command::Status => status(config_path, &config, &identity).await,
+        Command::Console { .. } => Ok(()),
     }
+}
+
+async fn status(
+    config_path: Option<PathBuf>,
+    config: &NodeConfig,
+    identity: &SecretIdentity,
+) -> anyhow::Result<()> {
+    let client = LocalClient::new(&config.data_dir);
+    let running: Option<HostStatus> = client.get("/v1/status").await.ok();
+    println!("node key:    {}", identity.public());
+    match SavedNode::load(&config.credentials_path())? {
+        Some(saved) => {
+            println!("account:     {}", saved.credentials.owner_name);
+            println!("control:     {}", saved.control_url);
+            println!("device id:   {}", saved.credentials.device_id);
+            println!("server key:  {}", saved.credentials.server_key);
+        }
+        None => println!("account:     not enrolled"),
+    }
+    match &running {
+        Some(status) => {
+            let state = if status.online {
+                "online"
+            } else if status.suspended {
+                "refused by the control server"
+            } else if status.running {
+                "connecting"
+            } else {
+                "waiting to join an account"
+            };
+            println!("running:     yes, {state}");
+            if let Some(home) = &status.home_relay {
+                println!("home relay:  {home}");
+            }
+            println!("tunnels:     {}", status.tunnels);
+        }
+        None => println!("running:     no"),
+    }
+    let source = ServiceSource::new(config_path, &config.data_dir);
+    for listed in source.load(&config.services)?.list() {
+        println!("service:     {}", describe(&listed));
+    }
+    print_lock(config)
 }
 
 fn print_lock(config: &NodeConfig) -> anyhow::Result<()> {
@@ -259,56 +389,6 @@ fn lock(config: &NodeConfig, command: LockCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn enroll(
-    config: &NodeConfig,
-    identity: &SecretIdentity,
-    key: Option<&str>,
-) -> anyhow::Result<SavedNode> {
-    let path = config.credentials_path();
-    if let Some(saved) = SavedNode::load(&path)? {
-        anyhow::bail!(
-            "this node already belongs to {}; delete {} to enroll it again",
-            saved.credentials.owner_name,
-            path.display()
-        );
-    }
-    let control = ControlClient::new(&config.control_url)?;
-    let name = config.display_name();
-    let method = if key.is_some() {
-        EnrollMethod::Key
-    } else {
-        EnrollMethod::Code
-    };
-    let credentials = match key {
-        Some(key) => enroll::with_key(&control, identity, &name, key).await?,
-        None => enroll::with_code(&control, identity, &name, show_code).await?,
-    };
-    if let Some(expected) = config.server_key
-        && credentials.server_key != expected
-    {
-        anyhow::bail!(
-            "the control server presented the signing key {}, but node.toml pins {expected}; \
-             not enrolling",
-            credentials.server_key
-        );
-    }
-    let saved = SavedNode {
-        control_url: config.control_url.clone(),
-        credentials,
-        enrolled_at: Some(unix_now()),
-        enrolled_with: Some(method),
-    };
-    saved.save(&path)?;
-    // Also in the log of a node that enrolled at its first start, so its
-    // owner can check whose account it joined.
-    tracing::info!(
-        account = %saved.credentials.owner_name,
-        node = %identity.public(),
-        "joined an account"
-    );
-    Ok(saved)
-}
-
 /// Shows the code to type into the app. A full code (16 symbols) comes with
 /// its first 8, which are enough on this node's own network; an older
 /// control server hands out 8 symbols, which are shown as they are.
@@ -351,16 +431,89 @@ fn describe(listed: &ListedService) -> String {
     )
 }
 
-/// `palveni-node service …`: changes services.json under its lock.
-fn service(
-    config_path: &std::path::Path,
+/// A path segment with everything but unreserved characters escaped.
+fn segment(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A service change, through the running node when there is one (it
+/// applies at once), else in services.json (applied at the next start).
+enum Change {
+    Add(NewService),
+    Update(String, ServicePatch),
+    Remove(String),
+}
+
+async fn change_service(
+    config_path: Option<PathBuf>,
+    config: &NodeConfig,
+    change: Change,
+) -> anyhow::Result<(ManagedService, bool)> {
+    let client = LocalClient::new(&config.data_dir);
+    let answer = match &change {
+        Change::Add(new) => client.call(Method::POST, "/v1/services", Some(new)).await,
+        Change::Update(id, patch) => {
+            client
+                .call(
+                    Method::PATCH,
+                    &format!("/v1/services/{}", segment(id)),
+                    Some(patch),
+                )
+                .await
+        }
+        Change::Remove(id) => {
+            client
+                .call::<(), _>(
+                    Method::DELETE,
+                    &format!("/v1/services/{}", segment(id)),
+                    None,
+                )
+                .await
+        }
+    };
+    match answer {
+        Ok(service) => return Ok((service, true)),
+        Err(LocalError::NotRunning(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let source = ServiceSource::new(config_path, &config.data_dir);
+    let config_services = source.config_services(&config.services)?;
+    let (service, _) = services::modify(
+        &config.data_dir,
+        &config_services,
+        |registry| match change {
+            Change::Add(new) => registry.add(new, unix_now()),
+            Change::Update(id, patch) => registry.update(&id, patch),
+            Change::Remove(id) => registry.remove(&id),
+        },
+    )??;
+    Ok((service, false))
+}
+
+/// `palveni-node service …`.
+async fn service(
+    config_path: Option<PathBuf>,
     config: &NodeConfig,
     command: ServiceCommand,
 ) -> anyhow::Result<()> {
-    let source = ServiceSource::new(Some(config_path.to_owned()), &config.data_dir);
-    let applies = "A running node applies this within a few seconds.";
-    let changed = match command {
+    let applied = |running: bool| {
+        if running {
+            "Applied."
+        } else {
+            "Saved; the node applies it when it starts."
+        }
+    };
+    match command {
         ServiceCommand::List { json } => {
+            let source = ServiceSource::new(config_path, &config.data_dir);
             let list = source.load(&config.services)?.list();
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
@@ -373,46 +526,59 @@ fn service(
                     println!("{}", describe(listed));
                 }
             }
-            return Ok(());
+        }
+        ServiceCommand::Probe => {
+            let found = palveni_connect_node::probe::probe().await;
+            if found.is_empty() {
+                println!("Found no common services on this machine.");
+            }
+            for service in found {
+                println!(
+                    "{}  {}  ({})   add: palveni-node service add {:?} --target {} --kind {}",
+                    service.name,
+                    service.target,
+                    service.kind,
+                    service.name,
+                    service.target,
+                    service.kind
+                );
+            }
         }
         ServiceCommand::Add {
             name,
             target,
             kind,
             id,
-        } => services::modify(&config.data_dir, &config.services, |registry| {
-            registry.add(
-                NewService {
-                    name,
-                    target,
-                    kind,
-                    id,
-                },
-                unix_now(),
-            )
-        })?
-        .map(|(added, _)| {
-            format!(
-                "Added {} [{}] -> {} ({}).",
-                added.name, added.id, added.target, added.kind
-            )
-        }),
+        } => {
+            let new = NewService {
+                name,
+                target,
+                kind,
+                id,
+            };
+            let (added, running) = change_service(config_path, config, Change::Add(new)).await?;
+            println!(
+                "Added {} [{}] -> {} ({}). {}",
+                added.name,
+                added.id,
+                added.target,
+                added.kind,
+                applied(running)
+            );
+        }
         ServiceCommand::Rename { service, name } => {
-            services::modify(&config.data_dir, &config.services, |registry| {
-                registry.update(
-                    &service,
-                    ServicePatch {
-                        name: Some(name),
-                        ..ServicePatch::default()
-                    },
-                )
-            })?
-            .map(|(renamed, _)| {
-                format!(
-                    "Renamed [{}] to {}; its id stays.",
-                    renamed.id, renamed.name
-                )
-            })
+            let patch = ServicePatch {
+                name: Some(name),
+                ..ServicePatch::default()
+            };
+            let (renamed, running) =
+                change_service(config_path, config, Change::Update(service, patch)).await?;
+            println!(
+                "Renamed [{}] to {}; its id stays. {}",
+                renamed.id,
+                renamed.name,
+                applied(running)
+            );
         }
         ServiceCommand::Set {
             service,
@@ -423,138 +589,98 @@ fn service(
                 anyhow::bail!("give --target, --kind or both");
             }
             let retargeted = target.is_some();
-            services::modify(&config.data_dir, &config.services, |registry| {
-                registry.update(
-                    &service,
-                    ServicePatch {
-                        target,
-                        kind,
-                        ..ServicePatch::default()
-                    },
-                )
-            })?
-            .map(|(changed, _)| {
-                format!(
-                    "{} [{}] -> {} ({}).{}",
-                    changed.name,
-                    changed.id,
-                    changed.target,
-                    changed.kind,
-                    if retargeted {
-                        " Streams to its old target end."
-                    } else {
-                        ""
-                    }
-                )
-            })
+            let patch = ServicePatch {
+                target,
+                kind,
+                ..ServicePatch::default()
+            };
+            let (changed, running) =
+                change_service(config_path, config, Change::Update(service, patch)).await?;
+            println!(
+                "{} [{}] -> {} ({}).{} {}",
+                changed.name,
+                changed.id,
+                changed.target,
+                changed.kind,
+                if retargeted {
+                    " Streams to its old target end."
+                } else {
+                    ""
+                },
+                applied(running)
+            );
         }
         ServiceCommand::Remove { service } => {
-            services::modify(&config.data_dir, &config.services, |registry| {
-                registry.remove(&service)
-            })?
-            .map(|(removed, _)| {
-                format!(
-                    "Removed {} [{}]; streams to it end. Its id is not reused on its own.",
-                    removed.name, removed.id
-                )
-            })
+            let (removed, running) =
+                change_service(config_path, config, Change::Remove(service)).await?;
+            println!(
+                "Removed {} [{}]; streams to it end. Its id is not reused on its own. {}",
+                removed.name,
+                removed.id,
+                applied(running)
+            );
         }
-    };
-    let message = changed.map_err(anyhow::Error::from)?;
-    println!("{message} {applies}");
+    }
     Ok(())
 }
 
-/// How often a running node looks for changed services.
-const SERVICE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Applies changes to node.toml's services and services.json while the
-/// node runs.
-async fn watch_services(
-    node: &Node,
-    source: ServiceSource,
-    mut applied: services::Stamp,
-    fallback: Vec<palveni_connect_node::ServiceConfig>,
-) {
-    let mut ticks = tokio::time::interval(SERVICE_CHECK_EVERY);
-    loop {
-        ticks.tick().await;
-        let stamp = source.stamp();
-        if stamp == applied {
-            continue;
-        }
-        applied = stamp;
-        match source
-            .load(&fallback)
-            .and_then(|registry| node.set_services(registry.effective()))
-        {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::error!(%error, "the services changed but cannot be applied; keeping the current ones")
+/// Stops on Ctrl-C or SIGTERM.
+async fn stop_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
             }
+            Err(_) => std::future::pending::<()>().await,
         }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminate => {}
     }
 }
 
 async fn run(
-    config_path: std::path::PathBuf,
+    config_path: Option<PathBuf>,
     config: NodeConfig,
     identity: SecretIdentity,
     lock_keys: Vec<EndpointKey>,
+    log_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let saved = match SavedNode::load(&config.credentials_path())? {
-        Some(saved) => saved,
-        None => {
-            let key = std::env::var("PALVENI_NODE_ENROLL_KEY").ok();
-            if key.is_none() {
-                anyhow::bail!(
-                    "this node has not joined an account: run `palveni-node enroll`, or set \
-                     PALVENI_NODE_ENROLL_KEY to a key created in the app"
-                );
-            }
-            enroll(&config, &identity, key.as_deref()).await?
-        }
-    };
-    if let Some(expected) = config.server_key
-        && saved.credentials.server_key != expected
-    {
-        anyhow::bail!(
-            "this node pinned the signing key {} at enrollment, but node.toml names {expected}",
-            saved.credentials.server_key
-        );
-    }
-    if saved.control_url.trim_end_matches('/') != config.control_url.trim_end_matches('/') {
-        anyhow::bail!(
-            "this node enrolled with {} but the configuration names {}",
-            saved.control_url,
-            config.control_url
-        );
-    }
-    let options = NodeOptions {
-        port: config.port,
-        lock: config.lock.clone(),
-        initial_lock_keys: lock_keys,
-        lock_file: Some(config.lock_path()),
-        first_lock_until: saved.first_lock_until(),
-        ..NodeOptions::default()
-    };
-    let source = ServiceSource::new(Some(config_path), &config.data_dir);
-    let stamp = source.stamp();
-    let registry = source.load(&config.services)?;
-    for listed in registry.list().iter().filter(|listed| listed.shadowed) {
-        tracing::warn!(service = %listed.id, "an added service is not applied: node.toml has its id or name");
-    }
-    let node = Node::start(
+    let logs = logs::init(log_file.as_deref())?;
+    let data_dir = config.data_dir.clone();
+    let host = NodeHost::new(HostConfig {
+        config_path,
         identity,
-        &config.control_url,
-        saved.credentials,
-        registry.effective(),
-        options,
-    )?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        () = watch_services(&node, source, stamp, config.services.clone()) => {}
-    }
-    node.shutdown().await;
-    Ok(())
+        lock_keys,
+        enroll_key: std::env::var("PALVENI_NODE_ENROLL_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty()),
+        options: NodeOptions::default(),
+        logs,
+        config,
+    });
+    let shutdown = CancellationToken::new();
+    let control = local::bind_control(&data_dir).await?;
+    let api = api::routes(ApiState {
+        host: host.clone(),
+        access: Access::Local,
+    });
+    let serve =
+        axum::serve(control, api).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let server = tokio::spawn(async move { serve.await });
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        stop_signal().await;
+        stop.cancel();
+    });
+    let result = host.run(shutdown.clone()).await;
+    shutdown.cancel();
+    let _ = server.await;
+    remove_socket(&data_dir);
+    result
+}
+
+fn remove_socket(data_dir: &Path) {
+    let _ = std::fs::remove_file(local::socket_path(data_dir));
 }

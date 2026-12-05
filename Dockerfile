@@ -31,6 +31,11 @@ VOLUME /data
 # 需要 network_mode: host：直连打洞要用宿主机的 UDP，转发目标通常在局域网。
 FROM runtime AS node
 COPY --from=build /usr/local/bin/palveni-node /usr/local/bin/palveni-node
+# paln 是 palveni-node console 的简写：docker exec -it <容器> paln
+USER root
+RUN ln -s palveni-node /usr/local/bin/paln
+USER 1000:1000
+# 挂了 node.toml 就用它；没挂时用 PALVENI_NODE_CONTROL_URL 等环境变量（见 deploy/node-compose.yaml）。
 ENV PALVENI_NODE_CONFIG=/etc/palveni-node/node.toml
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/palveni-node"]
 CMD ["run"]

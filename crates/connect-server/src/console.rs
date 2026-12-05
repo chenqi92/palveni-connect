@@ -10,9 +10,9 @@
 mod channels;
 mod draw;
 mod relays;
-pub mod svg;
-pub mod text;
-mod theme;
+
+use palveni_connect_ui::theme;
+pub use palveni_connect_ui::{svg, text};
 
 use std::time::{Duration, Instant};
 

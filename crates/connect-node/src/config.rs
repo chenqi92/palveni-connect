@@ -159,6 +159,44 @@ impl ServiceConfig {
 }
 
 impl NodeConfig {
+    /// A configuration from the environment, for containers set up without
+    /// a node.toml: `PALVENI_NODE_CONTROL_URL` (required),
+    /// `PALVENI_NODE_DATA_DIR` (default `/data`), `PALVENI_NODE_NAME`,
+    /// `PALVENI_NODE_PORT` and `PALVENI_NODE_SERVER_KEY`. `None` without a
+    /// control URL.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let Some(control_url) = var("PALVENI_NODE_CONTROL_URL") else {
+            return Ok(None);
+        };
+        let config = Self {
+            control_url,
+            data_dir: var("PALVENI_NODE_DATA_DIR")
+                .map_or_else(|| PathBuf::from("/data"), PathBuf::from),
+            name: var("PALVENI_NODE_NAME"),
+            port: var("PALVENI_NODE_PORT")
+                .map(|port| port.parse())
+                .transpose()
+                .map_err(|_| anyhow::anyhow!("PALVENI_NODE_PORT must be a port number"))?
+                .unwrap_or(0),
+            services: Vec::new(),
+            lock: LockConfig::default(),
+            server_key: var("PALVENI_NODE_SERVER_KEY")
+                .map(|key| key.parse())
+                .transpose()
+                .map_err(|_| {
+                    anyhow::anyhow!("PALVENI_NODE_SERVER_KEY must be 64 hex characters")
+                })?,
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
@@ -201,13 +239,53 @@ impl NodeConfig {
     }
 }
 
+/// Where node.toml is looked for when none is named: the working directory,
+/// then the platform's usual place.
+pub fn default_config_paths() -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from("node.toml")];
+    if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(
+                PathBuf::from(home).join("Library/Application Support/Palveni Node/node.toml"),
+            );
+        }
+    } else {
+        paths.push(PathBuf::from("/etc/palveni-node/node.toml"));
+    }
+    paths
+}
+
+/// What a command prints, trimmed, if it runs.
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 fn host_name() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty() && name.chars().count() <= 64)
+    let usable = |name: &String| !name.is_empty() && name.chars().count() <= 64;
+    // A Mac's own name ("Alice's Mac mini") reads better than its host name.
+    let mac = if cfg!(target_os = "macos") {
+        command_output("scutil", &["--get", "ComputerName"])
+    } else {
+        None
+    };
+    mac.filter(usable)
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_owned())
+        })
+        .filter(usable)
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .filter(|name| !name.is_empty() && name.chars().count() <= 64)
+        .filter(usable)
+        .or_else(|| command_output("hostname", &[]))
+        .filter(usable)
         .unwrap_or_else(|| "palveni-node".to_owned())
 }
 

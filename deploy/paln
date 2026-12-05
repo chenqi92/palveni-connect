@@ -1,0 +1,44 @@
+#!/bin/sh
+# paln: opens the Palveni Connect home node's terminal console.
+#
+# Where the node runs in Docker, paln finds its container (the one running
+# `palveni-node … run`) and opens the console inside it; where palveni-node
+# is installed directly, it runs that. Arguments go to the console, e.g.
+# `paln --lang en`. PALN_CONTAINER names the container when there is more
+# than one. Chinese is the default when LANG starts with zh.
+#
+# Install on the host:  sudo install -m 755 deploy/paln /usr/local/bin/paln
+set -eu
+
+lang=""
+case "${LANG:-}${LC_ALL:-}" in
+  *zh*) lang="--lang zh" ;;
+esac
+for arg in "$@"; do
+  case "$arg" in --lang|--lang=*) lang="" ;; esac
+done
+
+if command -v docker >/dev/null 2>&1; then
+  docker="docker"
+  if ! docker ps >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+    docker="sudo docker"
+  fi
+  container="${PALN_CONTAINER:-}"
+  if [ -z "$container" ]; then
+    container="$($docker ps --no-trunc --format '{{.Names}}	{{.Command}}' 2>/dev/null |
+      awk -F'\t' '$2 ~ /palveni-node.* run/ { print $1; exit }')"
+  fi
+  if [ -n "$container" ]; then
+    # shellcheck disable=SC2086
+    exec $docker exec -it "$container" palveni-node console $lang "$@"
+  fi
+fi
+
+if command -v palveni-node >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  exec palveni-node console $lang "$@"
+fi
+
+echo "paln: no home node here (no container running 'palveni-node run'," >&2
+echo "      and palveni-node is not installed). Set PALN_CONTAINER to pick one." >&2
+exit 1

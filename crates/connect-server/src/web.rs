@@ -21,7 +21,7 @@ use crate::api::{ApiError, AppState};
 use crate::error::Error;
 
 const INDEX: &str = include_str!("../web/index.html");
-const STYLES: &str = include_str!("../web/app.css");
+const STYLES: &str = palveni_connect_ui::WEB_STYLES;
 const SCRIPT: &str = include_str!("../web/app.js");
 const ICON: &str = include_str!("../web/icon.svg");
 

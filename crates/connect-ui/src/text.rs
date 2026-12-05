@@ -115,3 +115,10 @@ pub fn date(timestamp: u64) -> String {
         minutes % 60
     )
 }
+
+/// `text` followed by spaces up to `width` terminal columns (characters of
+/// Chinese take two).
+pub fn pad(text: &str, width: usize) -> String {
+    let used = ratatui::text::Span::raw(text).width();
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}

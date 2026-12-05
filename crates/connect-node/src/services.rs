@@ -531,13 +531,21 @@ impl ServiceSource {
         ]
     }
 
-    /// node.toml's services (as they are now; the rest of node.toml applies
-    /// at the next start) merged with `services.json`.
-    pub fn load(&self, fallback_config: &[ServiceConfig]) -> anyhow::Result<Registry> {
-        let config = match &self.config_path {
+    /// node.toml's services as they are now (the rest of node.toml applies
+    /// at the next start).
+    pub fn config_services(
+        &self,
+        fallback: &[ServiceConfig],
+    ) -> anyhow::Result<Vec<ServiceConfig>> {
+        Ok(match &self.config_path {
             Some(path) => NodeConfig::load(path)?.services,
-            None => fallback_config.to_vec(),
-        };
+            None => fallback.to_vec(),
+        })
+    }
+
+    /// node.toml's services merged with `services.json`.
+    pub fn load(&self, fallback_config: &[ServiceConfig]) -> anyhow::Result<Registry> {
+        let config = self.config_services(fallback_config)?;
         Ok(Registry::new(config, ServicesFile::load(&self.file_path)?))
     }
 }

@@ -9,8 +9,26 @@ pub mod config;
 pub mod control;
 pub mod enroll;
 pub mod lock;
+pub mod netinfo;
 pub mod node;
 pub mod services;
 
+#[cfg(feature = "cli")]
+pub mod api;
+#[cfg(feature = "cli")]
+pub mod console;
+#[cfg(feature = "cli")]
+pub mod host;
+#[cfg(feature = "cli")]
+pub mod local;
+#[cfg(feature = "cli")]
+pub mod logs;
+#[cfg(feature = "cli")]
+pub mod probe;
+
 pub use config::{NodeConfig, ServiceConfig};
-pub use node::{Node, NodeOptions, NodeStatus};
+pub use node::{NetworkSummary, Node, NodeOptions, NodeStatus, RelayLatency};
+
+pub(crate) fn unix_now_secs() -> u64 {
+    palveni_connect_proto::time::unix_now()
+}

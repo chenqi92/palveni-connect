@@ -22,6 +22,7 @@ use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{SecretIdentity, write_private_file};
 use serde::{Deserialize, Serialize};
 
+use crate::config::NodeConfig;
 use crate::control::ControlClient;
 
 /// How a node joined its owner's account.
@@ -73,6 +74,60 @@ impl SavedNode {
             _ => None,
         }
     }
+}
+
+/// Joins an account (with `key`, or else by showing a code through
+/// `show`), checks the pinned server key and saves the credentials.
+pub async fn join(
+    config: &NodeConfig,
+    identity: &SecretIdentity,
+    key: Option<&str>,
+    show: impl FnOnce(&EnrollStarted),
+) -> anyhow::Result<SavedNode> {
+    let path = config.credentials_path();
+    if let Some(saved) = SavedNode::load(&path)? {
+        anyhow::bail!(
+            "this node already belongs to {}; delete {} to enroll it again",
+            saved.credentials.owner_name,
+            path.display()
+        );
+    }
+    let control = ControlClient::new(&config.control_url)?;
+    let name = config.display_name();
+    let (credentials, method) = match key {
+        Some(key) => (
+            with_key(&control, identity, &name, key).await?,
+            EnrollMethod::Key,
+        ),
+        None => (
+            with_code(&control, identity, &name, show).await?,
+            EnrollMethod::Code,
+        ),
+    };
+    if let Some(expected) = config.server_key
+        && credentials.server_key != expected
+    {
+        anyhow::bail!(
+            "the control server presented the signing key {}, but node.toml pins {expected}; \
+             not enrolling",
+            credentials.server_key
+        );
+    }
+    let saved = SavedNode {
+        control_url: config.control_url.clone(),
+        credentials,
+        enrolled_at: Some(crate::unix_now_secs()),
+        enrolled_with: Some(method),
+    };
+    saved.save(&path)?;
+    // Also in the log of a node that enrolled at its first start, so its
+    // owner can check whose account it joined.
+    tracing::info!(
+        account = %saved.credentials.owner_name,
+        node = %identity.public(),
+        "joined an account"
+    );
+    Ok(saved)
 }
 
 fn platform() -> String {
