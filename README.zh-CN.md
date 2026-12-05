@@ -23,6 +23,7 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - **用自家网站的账号**：已经在运营方网站上有账号的人，直接用那个账号登录；网站通过只在内网应答的内部接口查找、列出、预先建好、修改、删除这些账号（尤其是数据中转权限）。详见[来自其他网站的账号](#来自其他网站的账号)。
 - **服务端碰不到你的内容，也不知道你家在哪**：隧道端到端加密，控制端不保存家庭节点的任何网络地址。"节点锁"可以由 App 给每个新节点默认加上，加锁后节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。详见[服务端能看到什么](#服务端能看到什么)。
 - **默认没有网页前端**：管理在服务器本机的终端界面里进行，每个中转的实时数据都能看到。网页管理界面也有，但配置文件允许之后，还要在终端界面里临时开放 1 或 4 小时才会出现。
+- **看得见、管得了的家庭节点**：有群晖 DSM 和飞牛的安装包、给绿联等 NAS 的 Compose 模板、Linux 静态程序和 macOS 通用程序。每个节点都有终端界面 `paln`，还有可选的网页管理（只在本机和局域网能打开）；服务名随意起，中文也行，改了不用重启。详见[家庭节点](#家庭节点)。
 
 ## 目录
 
@@ -32,6 +33,7 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - [关联项目](#关联项目)
 - [其他项目如何接入](#其他项目如何接入)
 - [部署](#部署)
+- [家庭节点](#家庭节点)
 - [管理](#管理)
 - [来自其他网站的账号](#来自其他网站的账号)
 - [服务端能看到什么](#服务端能看到什么)
@@ -110,7 +112,7 @@ flowchart LR
 |---|---|---|---|
 | 控制端 | `palveni-connect serve` | 你的服务器 | 账号、设备、节点、分享、签发授权、中转目录；也可以自带信令和数据中转 |
 | 边缘中转 | `palveni-connect relay` | 其他地区的服务器 | 只做中转，向控制端询问放行谁 |
-| 家庭节点 | `palveni-node run` | NAS、家里的服务器、容器 | 验证授权，把流转发到配置里的本地服务 |
+| 家庭节点 | `palveni-node run` | NAS、家里的服务器、Mac、容器 | 验证授权，把流转发到它提供的本地服务；用 `paln` 和可选的网页管理 |
 | 客户端库 | `palveni-connect-client` | App 内 | 登录、注册设备、开隧道、本地回环端口转发、续期授权、查看路径 |
 | 协议 | `palveni-connect-proto` | 各处 | 身份、授权、设备证书、隧道帧、接口类型 |
 | 管理界面 | `palveni-connect console`、`/admin` | 控制端服务器 | 终端界面（本机随时可用），网页界面（默认关闭） |
@@ -280,6 +282,135 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 同一个家里的设备，在控制端看来也可能不在同一网络：一台走 IPv4、另一台走 IPv6，手机用的是移动数据，控制端就在家里的局域网上（它看到的是每台设备各自的内网地址），或者显示代码之后控制端重启过。这些情况下输入完整代码都可以。控制端在反向代理后面时，要在 `[api]` 里设置 `client_ip_header`：否则所有客户端看起来都来自代理，短码在哪里都能用。
 
 旧版节点会把收到的 16 位原样打印出来，输入全部 16 位在哪里都能用。旧版客户端把输入原样发出，`different_network` 会被当成普通的 403 拒绝（`Forbidden`），`code_used` 会被当成 409 服务端错误，都带着服务端的说明。
+
+## 家庭节点
+
+家庭节点 `palveni-node` 和它提供的服务放在一起：NAS、家里的服务器、Mac 或容器里都行。它只把隧道转发到你列出的服务，各服务自己的登录照旧。
+
+<p align="center">
+  <img src="assets/screenshots/paln-overview-zh.svg" alt="paln：概览" width="49%">
+  <img src="assets/screenshots/node-web-overview.png" alt="节点网页管理：概览" width="49%">
+</p>
+
+| 装在哪 | 安装 | 怎么管理 |
+|---|---|---|
+| 群晖 DSM 7 | Release 里的 `PalveniNode-<架构>-<版本>.spk`，套件中心 › 手动安装 | 主菜单 › Palveni Node（局域网，密码在安装向导里设），SSH 里 `sudo paln` |
+| 飞牛 fnOS | `palveninode_<版本>_<x86\|arm>.fpk`，应用中心 › 手动安装 | 桌面图标（飞牛登录，仅管理员），SSH 里 `sudo paln` |
+| 绿联和其他装了 Docker 的 NAS | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272`（设置码在容器日志里），`docker exec -it palveni-node paln` |
+| Linux | `palveni-node-<版本>-linux-<架构>.tar.gz`（静态链接，各发行版通用） | `sudo paln`；打开时的网页 |
+| macOS 13+ | `palveni-node-<版本>-macos-universal.tar.gz` | `paln`、`http://127.0.0.1:7272` |
+| 服务器上的 Docker | `palveni/palveni-node`，[`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`，或在主机上装 [`deploy/paln`](deploy/paln) |
+
+还没加入账号的节点会常驻等待（以前是直接退出）：`paln` 和网页上能显示在 App 里输入的代码，也能填一次性密钥（`pck_…`）。设了 `PALVENI_NODE_ENROLL_KEY` 的，和以前一样在第一次启动时加入。
+
+### 群晖 DSM 7
+
+1. 下载对应的 `.spk`：Intel、AMD 机型用 `x86_64`，64 位 ARM 机型（例如 RTD1296、RTD1619、Armada 37xx 系列）用 `armv8`。
+2. **套件中心 › 手动安装**，选这个文件。套件没有群晖的签名，DSM 会提示发布者未知，继续即可。
+3. 向导里填节点名称、控制端（用 `connect.palveni.com` 时保持默认）、可选的加入密钥和锁公钥，以及管理页面的密码。
+4. 从主菜单打开 **Palveni Node**（只有管理员看得到），会在局域网里打开 `http://<NAS>:7272`。没填密钥的话在「账号」页加入，然后添加服务。
+
+套件以自己的用户运行（`run-as: package`），从不用 root。数据在 `/var/packages/PalveniNode/var`，升级时保留；卸载时会问要不要保留。DSM 防火墙的应用列表里有「Palveni Node」（7272 端口）；这个端口不会出现在路由器端口转发的列表里。
+
+### 飞牛 fnOS
+
+1. 下载 `.fpk`：`x86` 或 `arm`。
+2. **应用中心 › 手动安装**（左下角），选这个文件。暂未签名，飞牛会提示未经验证的应用，继续即可。
+3. 向导里填节点名称、控制端，以及可选的加入密钥和锁公钥。
+4. 从桌面打开 **Palveni Node**。它经飞牛自己的统一网关打开：飞牛先校验你的登录，节点只放行管理员。节点不另开端口。
+
+### 绿联，以及任何装了 Docker 的 NAS
+
+UGOS Pro 里：**Docker › 项目 › 创建**，粘贴 [`deploy/node-compose.yaml`](deploy/node-compose.yaml)（镜像版本号改成最新的 Release），部署。容器日志里有网页管理的一次性设置码；打开 `http://<NAS>:7272`，设好密码，加入账号，添加服务。终端里：`docker exec -it palveni-node paln`。群晖的 Container Manager 和其他 NAS 也能用这个文件。
+
+### Linux
+
+```sh
+tar xzf palveni-node-<版本>-linux-x86_64.tar.gz && cd palveni-node-<版本>-linux-x86_64
+sudo useradd --system --home /var/lib/palveni-node --shell /usr/sbin/nologin palveni-node
+sudo install -m 755 palveni-node /usr/local/bin/ && sudo ln -sf palveni-node /usr/local/bin/paln
+sudo install -d /etc/palveni-node && sudo install -m 644 node.toml /etc/palveni-node/   # 先改好
+sudo install -m 644 palveni-node.service /etc/systemd/system/
+sudo systemctl enable --now palveni-node
+sudo paln
+```
+
+二进制是静态链接的（musl），不挑系统的 glibc 版本。systemd 单元让节点以自己的用户运行：系统只读、不带任何 capability、数据目录私有。
+
+### macOS
+
+```sh
+tar xzf palveni-node-<版本>-macos-universal.tar.gz && cd palveni-node-<版本>-macos-universal
+xattr -d com.apple.quarantine palveni-node      # 暂未公证：先去掉下载隔离属性
+sudo install -m 755 palveni-node /usr/local/bin/ && sudo ln -sf palveni-node /usr/local/bin/paln
+sudo palveni-node autostart enable              # 开机启动，以你的身份运行
+paln
+```
+
+`autostart enable` 安装一个 launchd 守护进程（`/Library/LaunchDaemons/com.palveni.node.plist`），开机后不用登录就以你的身份运行节点。没有 node.toml 时，它在 `~/Library/Application Support/Palveni Node/` 下写一份，网页管理只在这台 Mac 上打开（`http://127.0.0.1:7272`），并打印设置码。用守护进程而不用 launch agent，是因为 macOS 允许 launchd 守护进程直接访问局域网，agent 却要本地网络权限。`--dry-run` 只显示要装的内容；`autostart disable` 卸掉。不想用 `xattr` 的话，也可以先运行一次，再到「系统设置 › 隐私与安全性」里允许。
+
+### `paln`
+
+`paln` 是节点的终端界面，风格和控制端的一样：状态（账号、是否在线、到各中转的往返时间、隧道数、节点锁），加入账号（大字显示代码，或输入密钥），服务（添加、改名、改目标、删除，探测本机的常见服务），日志，网页管理（临时开放 1 或 4 小时、生成设置码、清除密码）。语言跟随 `LANG`（以 `zh` 开头时为中文；`--lang en|zh`；按 `L` 切换）。
+
+它通过数据目录里的套接字（`run/node.sock`）和运行中的节点通信，只有节点的用户和 root 能打开。节点没在运行时，它直接改节点的文件。
+
+| | `paln` 是 |
+|---|---|
+| 直接安装 | 指向 `palveni-node` 的链接，等于 `palveni-node console` |
+| Docker 镜像里 | `docker exec -it <容器> paln` |
+| Docker 主机上 | [`deploy/paln`](deploy/paln)：找到节点的容器，在里面打开界面 |
+| 群晖、飞牛 | `sudo paln`（节点的文件属于套件自己的用户） |
+
+<p align="center">
+  <img src="assets/screenshots/paln-join-zh.svg" alt="paln：用代码加入" width="49%">
+  <img src="assets/screenshots/paln-services-zh.svg" alt="paln：服务" width="49%">
+</p>
+
+### 服务管理
+
+```sh
+palveni-node service add 家里的音乐 --target 127.0.0.1:4533        # 名称随意，中文也行
+palveni-node service add 照片 --target 192.168.1.10:445 --kind smb
+palveni-node service rename subsonic 客厅的音乐                   # 按 id 或名称
+palveni-node service set smb --target 192.168.1.11:445
+palveni-node service remove smb
+palveni-node service list
+palveni-node service probe                                        # 本机的常见服务
+```
+
+- 用命令、`paln` 或网页加的服务存在数据目录的 `services.json` 里。`node.toml` 里手写的服务保持原样：命令不改 node.toml（Docker 里它是只读挂载的），和它同 id 或同名的服务以 node.toml 为准。
+- 运行中的节点立即生效（直接改文件的几秒内生效），并马上告诉控制端；主人的 App 和被分享的人下次列出节点时就能看到新名字。正在连被删除或改了目标的服务的连接会断开。
+- id 从名字里的字母数字生成；中文名用类型做 id（`subsonic`、`smb-2`）。分享和 App 里的设置认 id，所以改名不影响；删掉的服务的 id 不会自动给新服务用，分享不会悄悄覆盖到别的服务上。
+- 探测只看本机（回环地址和本机自己的地址）上的少数端口（Navidrome、Subsonic、Jellyfin、Emby、Plex、SMB、WebDAV、Audiobookshelf、Komga、calibre-web），只在你要求时探测，不扫描网络里的其他设备。
+
+### 网页管理
+
+| | 默认 |
+|---|---|
+| 命令行的 `palveni-node`、Docker | 关闭；`palveni-node web open 1h`（或 `4h`）临时开放，node.toml 里 `[web] enabled = true` 长期开 |
+| 群晖套件 | 开，局域网，7272 端口，密码在向导里设 |
+| 飞牛应用 | 只经飞牛网关打开（飞牛登录，仅管理员） |
+| 绿联 compose 模板 | 开，局域网，7272 端口，设置码在容器日志里 |
+| macOS `autostart enable` | 开，只在这台 Mac 上（`127.0.0.1:7272`） |
+
+```toml
+[web]
+enabled = true
+listen = ["lan"]           # 本机所有地址，局域网以外来的连接直接断开；
+                           # 或者写具体地址，例如 "127.0.0.1:7272"（只能是回环或局域网地址）
+hosts = ["nas.home.arpa"]  # 除了 IP、localhost 和 *.local，用来打开它的名字
+```
+
+- **只在本机和局域网。** 只监听回环或局域网地址（`listen` 里写公网地址会报错）；来自其他源地址的连接（例如公网 IPv6）在读到任何内容前就断开。隧道和中转都到不了它：隧道只连列出的服务，指向本机管理端口的服务会被拒绝。
+- **第一次打开**：先输入一次性设置码（10 位，24 小时内有效：`paln` › 网页，`palveni-node web setup-code`，或启动时容器日志里那一行），再设至少 10 个字符的密码（Argon2id）。之后登录用会话令牌，存在标签页里（勾选「保持登录」则一周），不用 Cookie。每个地址 15 分钟内最多试 5 次，所有地址合计 20 次。会改东西的请求必须来自这个页面本身，`Host` 必须是 IP、`localhost`、`.local` 名字或 `hosts` 里列的名字（防 DNS 重绑定）。
+- **它做不了的**：改节点锁、退出账号、开关它自己。这些只能在本机做（`paln`、`palveni-node lock|web`）。
+- **经 NAS 网关**（飞牛）：不开 TCP 端口；系统先校验自己的登录，节点只放行管理员。
+
+<p align="center">
+  <img src="assets/screenshots/node-web-services.png" alt="网页管理：服务" width="49%">
+  <img src="assets/screenshots/node-web-join.png" alt="网页管理：用代码加入" width="49%">
+</p>
 
 ## 管理
 
@@ -496,6 +627,7 @@ Palveni Connect 的设计目标是：运营控制端的人（包括服务器主�
    - 容器以非 root 用户、只读根文件系统、不带任何 capability 运行。
    - 登录、注册、邀请码、代码批准、设备注册都按账号和来源地址限速，邀请码还有全局限速，密码哈希的并发数有上限。
    - 节点短码只在节点所在的网络里有效（见[用代码加入](#用代码加入)）。
+   - 家庭节点的网页管理默认关闭（NAS 安装包里默认打开），只在本机和局域网能打开，先要设置码再要密码，改不了节点锁；经飞牛网关打开时用飞牛自己的登录，只有管理员能进。
 6. **应急处置**：
    1. 停掉控制端，删除 `server.key`（会自动生成新的）。
    2. 重新加入各个节点（它们固定的是旧密钥）。
@@ -555,6 +687,7 @@ palveni-node lock reset          # 锁密钥丢了：解锁，30 分钟内主人
   4. 要不要从第一次启动就上节点锁（需要 App 给出的锁公钥）；
   5. 路由器能不能给这台机器做一个 UDP 端口转发（能的话，在外面直连更容易成功）。
 - 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
+- 节点的网页管理默认关闭；除非我要求，不要打开它。要看节点状态或加入代码，用 docker exec -it <容器> paln，或看日志。
 - 节点只转发我列出的服务。除了我同意的那个 UDP 端口转发，不要开放任何入站端口。
 - 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
 
@@ -595,6 +728,7 @@ palveni-node lock reset          # 锁密钥丢了：解锁，30 分钟内主人
   5. 要不要从第一次启动就上节点锁（需要锁公钥）；
   6. 路由器能不能给这台机器做一个 UDP 端口转发。
 - 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
+- 节点的网页管理默认关闭；除非我要求，不要打开它。要看节点状态或加入代码，用 docker exec -it <容器> paln，或看日志。
 - 节点只转发我列出的服务。除了我同意的 UDP 端口转发，不要开放任何入站端口。
 - 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
 
@@ -707,8 +841,9 @@ cargo fmt --all
 
 发布由人手动触发：**Actions → Release → Run workflow**，填版本号，例如 `0.2.0`。
 
-- 工作流先跑全部检查并构建所有产物：Apple 的 XCFramework 在 macOS 上构建，两个镜像分别在原生的 amd64 和 arm64 机器上编译。
-- 全部成功后才提交版本号、打标签 `v<版本>`、建 GitHub Release（附 XCFramework）并给镜像打标签。构建失败不会留下标签、Release 或镜像标签。
+- 工作流先跑全部检查并构建所有产物：Apple 的 XCFramework 在 macOS 上构建，两个镜像分别在原生的 amd64 和 arm64 机器上编译；家庭节点的 Linux 静态程序和群晖、飞牛安装包分别在原生的 x86_64 和 aarch64 机器上编译、打包，macOS 通用程序在 macOS 上编译。
+- 全部成功后才提交版本号、打标签 `v<版本>`、建 GitHub Release（附 XCFramework、节点安装包和 `SHA256SUMS`），为每个文件生成构建来源证明（`gh attestation verify <文件> --repo chenqi92/palveni-connect` 可查），并给镜像打标签。构建失败不会留下标签、Release 或镜像标签。
+- 群晖、飞牛安装包用普通的 `tar` 打包，不需要厂商的工具链；`scripts/package/check.sh` 检查包结构，`scripts/package/smoke.sh` 按 DSM、飞牛的方式安装、启动、停止一遍。两者都还没有厂商签名，macOS 程序也还没公证。
 - 勾选「只构建不发布」时只做检查和构建。
 
 Docker Hub 需要在仓库里配置 Secret `DOCKERHUB_TOKEN`（有推送权限的访问令牌）；用户名默认 `palveni`，可以用仓库变量 `DOCKERHUB_USERNAME` 改。没有这个 Secret 时只推 GHCR。GHCR 上新建的镜像默认是私有的，第一次发布后要在镜像设置里改成公开。
@@ -722,13 +857,17 @@ Docker Hub 需要在仓库里配置 Secret `DOCKERHUB_TOKEN`（有推送权限�
 - 两级中转及其开关；
 - 边缘中转及其上报的数据；
 - 节点锁（加入时配置、主人 App 设置、轮换、在节点本机重置）；
-- 网页控制台的开放时段。
+- 网页控制台的开放时段；
+- 运行中的节点改服务（中文名、分享、删除的服务）；
+- 节点的本机控制口（用代码加入、服务、作为本机操作的节点锁）；
+- 节点网页管理（设置码、密码、限次、`Host` 检查、来自其他网站的请求、管理端口不能当服务、飞牛网关只放行管理员）。
 
 | crate | 内容 |
 |---|---|
 | `crates/connect-proto` | 身份、授权、设备证书、证明、隧道帧、接口类型 |
 | `crates/connect-server` | 控制端、中转、边缘、管理界面、命令行 |
-| `crates/connect-node` | 家庭节点 |
+| `crates/connect-node` | 家庭节点、`paln`、节点网页管理 |
+| `crates/connect-ui` | 两套终端界面和网页共用的配色、横幅、语言、SVG 截图和样式表 |
 | `crates/connect-client` | 客户端库与 `palveni-connect-cli` |
 | `crates/connect-tests` | 端到端测试 |
 

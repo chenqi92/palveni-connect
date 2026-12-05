@@ -23,6 +23,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, lists, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
 - **No web front end by default.** Administration happens in a terminal console on the server itself, with live figures for every relay. A web console exists, but it is off unless the configuration allows it, and even then it opens only for an hour or four at a time from the terminal console.
+- **Home nodes you can see into.** Packages for Synology DSM and fnOS, a Compose template for UGREEN and other NAS, static Linux and universal macOS programs. Each node has a terminal console, `paln`, and an optional web page that answers only on its own machine and the home network; services take any name, in any language, and changes apply without a restart. See [Home node](#home-node).
 
 ## Contents
 
@@ -32,6 +33,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - [Related projects](#related-projects)
 - [Using it from another project](#using-it-from-another-project)
 - [Deploying](#deploying)
+- [Home node](#home-node)
 - [Administration](#administration)
 - [Accounts from another site](#accounts-from-another-site)
 - [What the server can see](#what-the-server-can-see)
@@ -110,7 +112,7 @@ flowchart LR
 |---|---|---|---|
 | Control server | `palveni-connect serve` | your server | accounts, devices, nodes, shares, grant signing, relay directory; can run the signal and data relays itself |
 | Edge relay | `palveni-connect relay` | servers in other regions | relays only; asks the control server whom to admit |
-| Home node | `palveni-node run` | NAS, home server, container | verifies grants, forwards streams to the configured local services |
+| Home node | `palveni-node run` | NAS, home server, Mac, container | verifies grants, forwards streams to the local services it offers; managed with `paln` and an optional web page |
 | Client library | `palveni-connect-client` | inside apps | sign-in, device registration, tunnels, loopback forwards, grant renewal, path status |
 | Protocol | `palveni-connect-proto` | everywhere | identities, grants, device certificates, wire frames, API types |
 | Consoles | `palveni-connect console`, `/admin` | the control server | terminal console (always available locally), web console (off by default) |
@@ -261,6 +263,135 @@ Case, spaces and dashes do not matter. A short code typed on another network is 
 Devices on one home network can still look like different networks to the control server: one reaching it over IPv4 and the other over IPv6, a phone on mobile data, a control server on the home network itself (it sees each device's private address), or a control server restarted since the code was shown. The full code works in all of these. Behind a reverse proxy, set `client_ip_header` under `[api]`: otherwise every client seems to come from the proxy, and short codes would work from anywhere.
 
 Older nodes print the 16 symbols as they receive them; typed in full, they work from anywhere. Older clients send what is typed and see `different_network` as a plain 403 refusal (`Forbidden`) and `code_used` as a 409 server error, both with the server's message.
+
+## Home node
+
+The home node, `palveni-node`, runs next to the services it offers: on a NAS, a home server, a Mac or in a container. It only forwards tunnels to the services you list, and the services' own sign-in still applies.
+
+<p align="center">
+  <img src="assets/screenshots/paln-overview.svg" alt="paln: overview" width="49%">
+  <img src="assets/screenshots/node-web-overview.png" alt="The node's web page: overview" width="49%">
+</p>
+
+| Where | Install | Managed with |
+|---|---|---|
+| Synology DSM 7 | `PalveniNode-<arch>-<version>.spk` from the release, Package Center › Manual Install | main menu › Palveni Node (home network, password from the install wizard), `sudo paln` over SSH |
+| fnOS | `palveninode_<version>_<x86\|arm>.fpk`, App Center › Manual install | desktop icon (fnOS sign-in, administrators only), `sudo paln` over SSH |
+| UGREEN and other NAS with Docker | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272` (setup code in the container log), `docker exec -it palveni-node paln` |
+| Linux | `palveni-node-<version>-linux-<arch>.tar.gz` (static, any distribution) | `sudo paln`; the web page when opened |
+| macOS 13+ | `palveni-node-<version>-macos-universal.tar.gz` | `paln`, `http://127.0.0.1:7272` |
+| Docker on a server | `palveni/palveni-node`, [`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`, or [`deploy/paln`](deploy/paln) on the host |
+
+A node that has not joined an account waits for it (it used to exit): `paln` and the web page show the code to enter in the app, or take a one-time key (`pck_…`). With `PALVENI_NODE_ENROLL_KEY` it joins at its first start, as before.
+
+### Synology DSM 7
+
+1. Download the `.spk` for your NAS: `x86_64` for Intel and AMD models, `armv8` for 64-bit ARM ones (for example the RTD1296, RTD1619 and Armada 37xx families).
+2. **Package Center › Manual Install**, choose the file. The package is not signed by Synology, so DSM warns about an unknown publisher; continue.
+3. The wizard asks for the node's name, the control server (keep the default for `connect.palveni.com`), an optional enrollment key and lock keys, and a password for the management page.
+4. Open **Palveni Node** from the main menu (administrators only). It opens `http://<NAS>:7272` on the home network. Join the account on the Account page if you gave no key, then add services.
+
+The package runs as its own user (`run-as: package`), never as root. Its data stays in `/var/packages/PalveniNode/var` across upgrades; uninstalling asks whether to keep it. DSM's firewall lists "Palveni Node" for port 7272; the port is not offered for router port forwarding.
+
+### fnOS
+
+1. Download the `.fpk`: `x86` or `arm`.
+2. **App Center › Manual install** (bottom left), choose the file. It is not signed yet, so fnOS warns about an unverified app; continue.
+3. The wizard asks for the name, the control server and an optional key and lock keys.
+4. Open **Palveni Node** from the desktop. It goes through fnOS's own gateway: fnOS checks your sign-in, and the node lets administrators in. No port of its own is opened.
+
+### UGREEN, and any NAS with Docker
+
+In UGOS Pro: **Docker › Project › Create**, paste [`deploy/node-compose.yaml`](deploy/node-compose.yaml) (change the image version to the latest release), and deploy. The container log shows the web page's one-time setup code; open `http://<NAS>:7272`, set a password, join the account and add services. In a terminal: `docker exec -it palveni-node paln`. The same file works in Synology's Container Manager and on other NAS.
+
+### Linux
+
+```sh
+tar xzf palveni-node-<version>-linux-x86_64.tar.gz && cd palveni-node-<version>-linux-x86_64
+sudo useradd --system --home /var/lib/palveni-node --shell /usr/sbin/nologin palveni-node
+sudo install -m 755 palveni-node /usr/local/bin/ && sudo ln -sf palveni-node /usr/local/bin/paln
+sudo install -d /etc/palveni-node && sudo install -m 644 node.toml /etc/palveni-node/   # edit it first
+sudo install -m 644 palveni-node.service /etc/systemd/system/
+sudo systemctl enable --now palveni-node
+sudo paln
+```
+
+The binary is static (musl): no glibc version to match. The systemd unit runs the node as its own user with a read-only system, no capabilities and a private data directory.
+
+### macOS
+
+```sh
+tar xzf palveni-node-<version>-macos-universal.tar.gz && cd palveni-node-<version>-macos-universal
+xattr -d com.apple.quarantine palveni-node      # not notarized yet: clear the download quarantine
+sudo install -m 755 palveni-node /usr/local/bin/ && sudo ln -sf palveni-node /usr/local/bin/paln
+sudo palveni-node autostart enable              # starts at boot, as you
+paln
+```
+
+`autostart enable` installs a launchd daemon (`/Library/LaunchDaemons/com.palveni.node.plist`) that runs the node as you, before anyone signs in. It writes `~/Library/Application Support/Palveni Node/node.toml` if there is none, with the web page on this Mac only (`http://127.0.0.1:7272`), and prints a setup code for it. A daemon rather than a launch agent: macOS lets launchd daemons reach the home network without asking, while an agent would need the Local Network permission. `--dry-run` shows what it would install; `autostart disable` removes it. Instead of `xattr`, you can try to run it once and allow it in System Settings › Privacy & Security.
+
+### `paln`
+
+`paln` is the node's terminal console, in the style of the control server's: status (account, online, round trip to each relay, tunnels, node lock), joining an account (the code in large type, or a key), services (add, rename, retarget, remove, and finding common services on this machine), the log, and the web page (open it for an hour or four, a setup code, forgetting the password). It follows `LANG` (Chinese when it starts with `zh`; `--lang en|zh`; `L` switches).
+
+It talks to the running node over a socket in its data directory (`run/node.sock`), which only the node's user and root may open. When the node is not running it works on the node's files instead.
+
+| | `paln` is |
+|---|---|
+| installed directly | a link to `palveni-node`, the same as `palveni-node console` |
+| in the Docker image | `docker exec -it <container> paln` |
+| on a Docker host | [`deploy/paln`](deploy/paln): finds the node's container and opens the console in it |
+| Synology, fnOS | `sudo paln` (the node's files belong to the package's user) |
+
+<p align="center">
+  <img src="assets/screenshots/paln-join.svg" alt="paln: joining with the code" width="49%">
+  <img src="assets/screenshots/paln-services.svg" alt="paln: services" width="49%">
+</p>
+
+### Services
+
+```sh
+palveni-node service add 家里的音乐 --target 127.0.0.1:4533        # any name, in any language
+palveni-node service add "Photos" --target 192.168.1.10:445 --kind smb
+palveni-node service rename subsonic "Living room music"          # by id or by name
+palveni-node service set photos --target 192.168.1.11:445
+palveni-node service remove photos
+palveni-node service list
+palveni-node service probe                                        # common services on this machine
+```
+
+- Services added this way, in `paln` or on the web page are kept in `services.json` in the data directory. Those written in `node.toml` stay as they are: commands do not change node.toml (in Docker it is mounted read-only), and they win over an added service with the same id or name.
+- A running node applies a change at once (or within a few seconds when a file is edited) and tells the control server; the owner's apps and the people the node is shared with see the new name when they next list nodes. Streams to a removed or retargeted service end.
+- The id is made from the name's letters and digits, or from the kind (`subsonic`, `smb-2`) for a name in Chinese. Shares and app settings name the id, so renaming keeps them working; the id of a removed service is not handed to a new one on its own, so a share that named it never quietly covers something else.
+- Finding services looks at this machine only (loopback and its own addresses) on a short list of ports (Navidrome, Subsonic, Jellyfin, Emby, Plex, SMB, WebDAV, Audiobookshelf, Komga, calibre-web), and only when asked. Nothing else on the network is scanned.
+
+### The web page
+
+| | Default |
+|---|---|
+| `palveni-node` on the command line, Docker | off; `palveni-node web open 1h` (or `4h`) opens it for a while, `[web] enabled = true` in node.toml for good |
+| Synology package | on, home network, port 7272, password from the wizard |
+| fnOS package | through fnOS's gateway only (fnOS sign-in, administrators only) |
+| UGREEN compose template | on, home network, port 7272, setup code in the container log |
+| macOS `autostart enable` | on, this Mac only (`127.0.0.1:7272`) |
+
+```toml
+[web]
+enabled = true
+listen = ["lan"]           # every address, connections from outside the home network dropped;
+                           # or addresses such as "127.0.0.1:7272" (loopback or home network only)
+hosts = ["nas.home.arpa"]  # names it is opened by, besides IP addresses, localhost and *.local
+```
+
+- **Only this machine and the home network.** It listens on loopback or home-network addresses only (a public address in `listen` is an error), and a connection from any other source address, for example a public IPv6 address, is dropped before anything is read. Tunnels and relays never reach it: tunnels go only to the services listed, and a service pointing at the page's own port on this machine is refused.
+- **First visit**: a one-time setup code (10 symbols, valid 24 hours: `paln` › Web page, `palveni-node web setup-code`, or the container log at start), then a password of at least 10 characters (Argon2id). Then sign-in, a session token in the tab (or a week with "keep me signed in"), no cookies. Five attempts per address and twenty in all per 15 minutes. Requests that change something must come from the page itself, and the `Host` must be an IP address, `localhost`, a `.local` name or one listed in `hosts` (no DNS rebinding).
+- **What it cannot do**: change the node lock, leave the account, or open or close itself. Those stay with this machine (`paln`, `palveni-node lock|web`).
+- **Through a NAS gateway** (fnOS): no TCP port; the system checks its own sign-in and the node admits administrators only.
+
+<p align="center">
+  <img src="assets/screenshots/node-web-services.png" alt="Web page: services" width="49%">
+  <img src="assets/screenshots/node-web-join.png" alt="Web page: joining with the code" width="49%">
+</p>
 
 ## Administration
 
@@ -466,7 +597,7 @@ What each layer limits if something goes wrong:
 2. **Service credentials.** A tunnel only provides reachability; Navidrome, SMB or WebDAV still ask for their own passwords. Keep them.
 3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash. A short node code is small enough to recover from its hash, but it only counts on the node's network, which the database does not reveal; the full code (80 bits) is not recoverable.
 4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end tests `a_compromised_control_server_cannot_open_locked_nodes` and `a_forged_owner_grant_cannot_change_an_existing_lock` sign grants with the real server key and show they neither open a locked node nor change its lock.
-5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. The internal API exists only with `[internal]`, on the private network, for allowed peer addresses with a service token. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads. A node's short code counts only on the node's network (see [Joining by code](#joining-by-code)).
+5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. The internal API exists only with `[internal]`, on the private network, for allowed peer addresses with a service token. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads. A node's short code counts only on the node's network (see [Joining by code](#joining-by-code)). A home node's web page is off unless turned on (the NAS packages turn it on), answers only on its own machine and the home network, needs a setup code and then a password, and cannot change the node lock; through fnOS's gateway it takes the NAS's own sign-in, administrators only.
 6. **Recovery.** Stop the server, remove `server.key` (a new one is created), re-enroll the nodes (they pinned the old key), and have people sign in again. Grants live at most 10 minutes.
 
 Node lock in practice (apps do the same through the SDK):
@@ -527,6 +658,8 @@ https://connect.palveni.com. Follow these rules:
      then succeed more often).
 - Never print the join key or any other secret into the chat; pass the join key only as an
   environment variable on the first start.
+- Leave the node's web page off (it is off by default) unless I ask for it; to see the node's state
+  or its code, use docker exec -it <container> paln, or the log.
 - The node forwards only the services I list. Open no inbound port except the UDP port forward I
   agreed to.
 - Show me every file before writing it; tell me before running commands that change the system or
@@ -576,6 +709,8 @@ Follow these rules:
   6. whether my router can forward one UDP port to this machine.
 - Never print the join key or any other secret into the chat; pass the join key only as an
   environment variable on the first start.
+- Leave the node's web page off (it is off by default) unless I ask for it; to see the node's state
+  or its code, use docker exec -it <container> paln, or the log.
 - The node forwards only the services I list. Open no inbound port except the UDP port forward I
   agreed to.
 - Show me every file before writing it; tell me before running commands that change the system or
@@ -710,17 +845,18 @@ cargo fmt --all
 
 ### Releasing
 
-Releases are started by hand: **Actions → Release → Run workflow**, with a version such as `0.2.0`. The workflow first runs every check and builds everything (the Apple XCFramework on macOS, both images on native amd64 and arm64 runners); only when all of it succeeds does it commit the version, tag `v<version>`, create the GitHub release with the XCFramework and tag the images. A failed build leaves no tag, release or image tag behind. "Build only" runs the checks and builds without publishing anything.
+Releases are started by hand: **Actions → Release → Run workflow**, with a version such as `0.2.0`. The workflow first runs every check and builds everything (the Apple XCFramework on macOS, both images on native amd64 and arm64 runners, the home node's static Linux programs with the Synology and fnOS packages on native x86_64 and aarch64 runners, its universal macOS program); only when all of it succeeds does it commit the version, tag `v<version>`, create the GitHub release with the XCFramework, the node packages and `SHA256SUMS`, attest where each file was built (`gh attestation verify <file> --repo chenqi92/palveni-connect`) and tag the images. The Synology and fnOS packages are built with plain `tar` (no vendor toolkit), checked by `scripts/package/check.sh` and installed, started and stopped the way DSM and fnOS would by `scripts/package/smoke.sh`; neither is signed by the vendor yet, nor is the macOS program notarized. A failed build leaves no tag, release or image tag behind. "Build only" runs the checks and builds without publishing anything.
 
 Docker Hub needs a repository secret `DOCKERHUB_TOKEN` (an access token that may push); the user name is `palveni` unless the repository variable `DOCKERHUB_USERNAME` says otherwise. Without the secret the images go to GHCR only. New GHCR packages start private; make them public once in the package settings.
 
-`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, joining nodes by code (short codes only on the node's network, full codes from anywhere, used codes), forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays and their figures, the node lock (from the enrollment configuration, set by the owner's app, rotated, reset on the node), and the web console's opening hours.
+`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, joining nodes by code (short codes only on the node's network, full codes from anywhere, used codes), forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays and their figures, the node lock (from the enrollment configuration, set by the owner's app, rotated, reset on the node), the web console's opening hours, services changed on a running node (names in Chinese, shares, removed services), the node's control socket (joining with the code, services, the lock as local access), and its web page (setup code, password, attempt limits, `Host` checks, requests from other sites, the page's own port never a service, the fnOS gateway's administrator check).
 
 | Crate | Contents |
 |---|---|
 | `crates/connect-proto` | identities, grants, device certificates, proofs, wire frames, API types |
 | `crates/connect-server` | control server, relays, edges, consoles, CLI |
-| `crates/connect-node` | home node |
+| `crates/connect-node` | home node, `paln`, its web page |
+| `crates/connect-ui` | what the consoles and web pages share: colours, banner, language, SVG pictures, stylesheet |
 | `crates/connect-client` | client library and `palveni-connect-cli` |
 | `crates/connect-tests` | end-to-end tests |
 
