@@ -202,6 +202,19 @@ pub fn set_password_hash(c: &Connection, id: &str, password_hash: &str) -> Resul
     Ok(())
 }
 
+/// Deletes an account. Its sessions, devices (and with its nodes their
+/// shares), enrollments, enrollment keys, the shares it holds and its
+/// identity links go with it through `ON DELETE CASCADE`; challenges have no
+/// foreign key (see [`crate::store::challenges::delete_for_user`]). Audit
+/// records keep its id until they age out.
+pub fn delete(c: &Connection, id: &str) -> Result<()> {
+    let removed = c.execute("DELETE FROM users WHERE id = ?1", [id])?;
+    if removed == 0 {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
 pub fn count_admins(c: &Connection) -> Result<u64> {
     Ok(c.query_row(
         "SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0",

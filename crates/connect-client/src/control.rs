@@ -336,6 +336,18 @@ impl ControlApi {
         self.call::<(), _>(Method::GET, "/v1/me", None).await
     }
 
+    /// Deletes the signed-in account with everything that belongs to it
+    /// (its devices, its nodes and their shares, the shares it holds, its
+    /// links to identity providers), then forgets the session as
+    /// [`Self::logout`] does. The server's last administrator is refused
+    /// with a 409 [`ClientError::Api`]; nothing is deleted then.
+    pub async fn delete_account(&self) -> Result<(), ClientError> {
+        self.call_empty::<()>(Method::DELETE, "/v1/me", None)
+            .await?;
+        self.set_session_token(None);
+        Ok(())
+    }
+
     /// Registers this app install under the signed-in account, proving that
     /// it holds `identity`.
     pub async fn register_device(

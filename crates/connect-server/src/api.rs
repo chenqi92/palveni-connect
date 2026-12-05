@@ -167,7 +167,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/link", post(link_identity))
         .route("/v1/me/identities", get(list_identities))
         .route("/v1/me/identities/{provider}", delete(unlink_identity))
-        .route("/v1/me", get(me))
+        .route("/v1/me", get(me).delete(delete_me))
         .route("/v1/devices", get(list_devices).post(register_device))
         .route("/v1/devices/challenge", post(device_challenge))
         .route("/v1/devices/{id}", delete(remove_device))
@@ -643,6 +643,17 @@ async fn logout(State(state): Shared, headers: HeaderMap) -> AppResult<StatusCod
 async fn me(State(state): Shared, SessionUser(user): SessionUser) -> AppResult<Json<UserView>> {
     let current = state.store.call(|c| settings::load(c)).await?;
     Ok(Json(ops::user_view(&current, &user)))
+}
+
+/// The signed-in person deletes their account (see [`ops::delete_account`]).
+async fn delete_me(State(state): Shared, SessionUser(user): SessionUser) -> AppResult<StatusCode> {
+    state
+        .store
+        .call(move |c| ops::delete_account(c, &user, unix_now()))
+        .await?;
+    // Relays drop the account's devices and nodes now, not at the next round.
+    state.access_changed.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- devices

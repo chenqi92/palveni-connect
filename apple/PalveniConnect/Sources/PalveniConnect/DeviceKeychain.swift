@@ -183,6 +183,19 @@ extension ConnectClient {
         try? keychain.setDeviceId(nil)
     }
 
+    /// Deletes the signed-in account on the server with everything that
+    /// belongs to it (its devices, its nodes and their shares, the shares it
+    /// holds, its links to other services), then forgets the session and the
+    /// device id as `signOut` does. The device secret and the owner's lock key
+    /// stay. Throws when the server refuses, and nothing is deleted then; a
+    /// `ConnectError.Server` with status 409 means this is the server's last
+    /// administrator.
+    public func deleteAccount(keychain: DeviceKeychain) async throws {
+        try await deleteAccount()
+        try? keychain.setSessionToken(nil)
+        try? keychain.setDeviceId(nil)
+    }
+
     /// Certifies this install with the owner's lock key and presents the
     /// certificate on every tunnel opened from now on. Returns it, so the app
     /// can keep it with its other certificates.

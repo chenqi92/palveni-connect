@@ -133,7 +133,7 @@ flowchart LR
 
 - 节点加入账号有两种方式：代码方式是节点显示 `KX7M-4QPD`，主人在已登录的 App 里输入，节点永远见不到密码；无界面的安装用一次性密钥。
 - 注册设备和节点都要对一次性挑战签名。
-- 分享到具体服务，可设到期。撤销分享、删除设备、停用账号都会产生撤销记录，节点在一次同步（15 秒）内收到并断开正在用的隧道。
+- 分享到具体服务，可设到期。撤销分享、删除设备、停用或注销账号都会产生撤销记录，节点在一次同步（15 秒）内收到并断开正在用的隧道。
 - 无权访问和不存在一律返回 404。各类令牌前缀不同、分表保存、只存哈希。
 
 ## 关联项目
@@ -191,7 +191,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 
 - [`apple/PalveniConnect`](apple/PalveniConnect) 是建在同一个 Rust 客户端上的 Swift 包（iOS 16、macOS 13、tvOS 16），绑定由 UniFFI 生成；XCFramework 用 `scripts/build-xcframework.sh` 在 Mac 上构建。
 - `ConnectClient` 负责登录、设备、节点和分享。`ConnectClient.serve` 返回 `ServiceEndpoint`：每个节点和服务一个本机回环端口，进程存活期间不变，带 `warmUp()`、`path()` 和 `stop()`。
-- `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里；`signIn(…)` 和 `signUp(…, inviteCode:…)` 负责登录或注册、注册本机设备并把两者存好。`serverInfo().invites` 告诉 App 要不要显示邀请码输入框。
+- `DeviceKeychain` 把设备密钥、会话和设备 id 存在只属于本机的钥匙串里；`signIn(…)` 和 `signUp(…, inviteCode:…)` 负责登录或注册、注册本机设备并把两者存好；`deleteAccount(keychain:)` 在服务端注销账号，并像 `signOut(keychain:)` 一样把两者清掉（见[注销账号](#账号注册渠道与邀请码)）。`serverInfo().invites` 告诉 App 要不要显示邀请码输入框。
 - 访问 HTTPS 服务时连本机回环端口，证书按服务自己的主机名校验。
 - App 以远程包的方式引用，固定到某个发布版本；SwiftPM 会下载那个版本附带的 XCFramework：
 
@@ -309,6 +309,8 @@ palveni-connect key                              # 节点固定的授权签名�
 3. **身份服务**：`[[identity_provider]]` 打开 `allow_signup` 后，第一次用受信任服务的票据登录时自动建账号；再写上 `channel = "<渠道名>"`，这些账号就归入该渠道（见 [`deploy/connect.toml`](deploy/connect.toml)）。
 
 `settings set --registration open` 开放注册后，谁都能注册；邀请码可填可不填，填了就进入对应渠道。
+
+**注销账号**：不管账号从哪来，本人都能在 App 里注销。带会话调用 `DELETE /v1/me`（`ControlApi::delete_account`；Apple 平台用 `ConnectClient.deleteAccount(keychain:)`），返回 204，并在同一个事务里删掉账号本身和它的会话、App 设备、家庭节点、这些节点的分享和它收到的分享、与身份服务的关联，以及未完成的加入流程、一次性加入密钥和挑战。访问权的结束方式和逐台删除设备一样：中转立刻断开它的设备和节点，别人的节点在下一次同步时断开它的设备，它自己的节点在下一次同步时停止服务。之后同一个身份在允许注册的身份服务下登录，会得到一个全新的空账号。审计日志记一条 `user.delete`；审计记录只用 id 指代账号，到期后自然清除。没有有效会话时返回 401；最后一个未停用的管理员会被拒绝（409），先把另一个账号设为管理员才行。
 
 渠道替它名下的账号决定两件事：能不能再进新账号（注册开关、可选的账号上限、是否停用），以及能不能用数据中转：
 

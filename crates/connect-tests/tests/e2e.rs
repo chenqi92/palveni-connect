@@ -872,7 +872,124 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
     ));
     carol.unlink_identity("primuse-ai").await.unwrap();
     assert!(carol.identities().await.unwrap().is_empty());
+
+    // Deleting the account signs out every device of it and lets go of the
+    // identity: its next sign-in starts a new, empty account.
+    api.delete_account().await.unwrap();
+    assert!(api.session_token().is_none());
+    assert!(matches!(
+        other_device.me().await,
+        Err(ClientError::Unauthorized)
+    ));
+    let fresh_start = api
+        .exchange("primuse-ai", &ticket(&provider_key, "after-deletion"))
+        .await
+        .unwrap();
+    assert_ne!(fresh_start.user.id, again.user.id);
+    assert!(api.devices().await.unwrap().is_empty());
+    assert!(api.nodes().await.unwrap().is_empty());
+    assert_eq!(api.identities().await.unwrap().len(), 1);
+    // Carol, who linked an identity at the same provider, is untouched.
+    assert_eq!(carol.me().await.unwrap().username, "carol");
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_an_account_ends_its_sessions_nodes_and_tunnels() {
+    /// Sends `message` to the echo service through `tunnel` (over a direct
+    /// path: without a relay allowance the node serves no other).
+    async fn echo(tunnel: &palveni_connect_client::Tunnel, message: &[u8]) -> Vec<u8> {
+        let (mut send, mut recv) = tunnel.open_stream("echo").await.unwrap();
+        send.write_all(message).await.unwrap();
+        send.finish().unwrap();
+        within("echo", recv.read_to_end(1024)).await.unwrap()
+    }
+
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+    let bob = world.user("bob", false).await;
+    let alice_home = home_node(&world, &alice, vec![echo_service().await]).await;
+    let bob_home = home_node(&world, &bob, vec![echo_service().await]).await;
+    let alice_phone = device(&alice, ConnectorOptions::default()).await;
+    let bob_phone = device(&bob, ConnectorOptions::default()).await;
+    let share_all = |username: &str| ShareRequest {
+        username: username.into(),
+        services: ServiceScope::all(),
+        expires_at: None,
+    };
+    alice
+        .share(&alice_home.id, &share_all("bob"))
+        .await
+        .unwrap();
+    bob.share(&bob_home.id, &share_all("alice")).await.unwrap();
+    // Sharing revokes the grantee's earlier grants, in whole seconds: nodes
+    // refuse grants from that same second, so open the tunnels in the next.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let alice_to_bob = within("open", alice_phone.connector.open(&bob_home.id, None))
+        .await
+        .unwrap();
+    let bob_to_alice = within("open", bob_phone.connector.open(&alice_home.id, None))
+        .await
+        .unwrap();
+    let bob_to_own = within("open", bob_phone.connector.open(&bob_home.id, None))
+        .await
+        .unwrap();
+    // In use, as tunnels are when the account goes.
+    assert_eq!(echo(&alice_to_bob, b"to bob").await, b"to bob");
+    assert_eq!(echo(&bob_to_alice, b"to alice").await, b"to alice");
+
+    // Another copy of Alice's session, as a second device of hers would hold.
+    let elsewhere = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    elsewhere.set_session_token(alice.session_token());
+    alice.delete_account().await.unwrap();
+    assert!(alice.session_token().is_none());
+    assert!(matches!(
+        elsewhere.me().await,
+        Err(ClientError::Unauthorized)
+    ));
+    assert!(matches!(
+        elsewhere.delete_account().await,
+        Err(ClientError::Unauthorized)
+    ));
+
+    // Bob's node drops Alice's phone at its next sync; Alice's node is
+    // refused at its next sync and drops every tunnel, Bob's included.
+    // Alice's phone and node are cut from the relay at once, so the other end
+    // of such a tunnel may learn of it only when it next uses it: what counts
+    // is that the nodes serve them no more.
+    bob_home
+        .wait_for("Bob's node drops the deleted account's phone", |status| {
+            status.tunnels == 1
+        })
+        .await;
+    alice_home
+        .wait_for("the deleted account's node stops serving", |status| {
+            status.suspended && status.tunnels == 0
+        })
+        .await;
+
+    // Bob keeps his account, his node and his own tunnel; the share Alice
+    // gave him and the one he gave her are gone.
+    let nodes = bob.nodes().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, bob_home.id);
+    assert!(bob.shares(&bob_home.id).await.unwrap().is_empty());
+    assert!(matches!(
+        bob_phone.connector.open(&alice_home.id, None).await,
+        Err(ClientError::NotFound)
+    ));
+    assert!(!bob_home.node.status().suspended);
+    assert_eq!(echo(&bob_to_own, b"still here").await, b"still here");
+
+    // The server keeps an administrator: the last one cannot delete itself.
+    let root = world.user("root", true).await;
+    assert!(matches!(
+        root.delete_account().await,
+        Err(ClientError::Api { status: 409, .. })
+    ));
+    assert_eq!(root.me().await.unwrap().username, "root");
+    alice_home.node.shutdown().await;
+    bob_home.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

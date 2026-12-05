@@ -758,3 +758,60 @@ fn a_failed_migration_leaves_the_database_as_it_was() {
         .unwrap();
     assert_eq!(allowed, 1);
 }
+
+#[test]
+fn accounts_in_a_migrated_database_go_with_what_they_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&version_1_database(&dir, 1)).unwrap();
+    let count =
+        |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |row| row.get(0)).unwrap() };
+    store
+        .call_blocking(|c| {
+            // Rows in tables of version 1 and of later versions: a share of
+            // Alice's node with Bob, her enrollment key and identity link,
+            // and a session of Bob's.
+            crate::store::shares::upsert(
+                c,
+                "d_node",
+                "u_bob",
+                &palveni_connect_proto::ServiceScope::all(),
+                None,
+                1,
+            )?;
+            crate::store::enroll::insert_key(c, "u_alice", 1)?;
+            identities::link(c, "palveni-site", "42", "u_alice", 1)?;
+            c.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+                 VALUES ('t_bob', 'u_bob', 1, 4000000000)",
+                [],
+            )?;
+            users::delete(c, "u_alice")?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .call_blocking(|c| {
+            for table in ["sessions", "devices", "enroll_keys", "external_identities"] {
+                let left = count(
+                    c,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE user_id = 'u_alice'"),
+                );
+                assert_eq!(left, 0, "{table}");
+            }
+            // The share of her node went with the node.
+            assert_eq!(count(c, "SELECT COUNT(*) FROM shares"), 0);
+            // Bob stays, and the audit log keeps its record of Alice.
+            assert!(users::by_name(c, "bob")?.is_some());
+            assert_eq!(
+                count(c, "SELECT COUNT(*) FROM sessions WHERE user_id = 'u_bob'"),
+                1
+            );
+            assert_eq!(
+                count(c, "SELECT COUNT(*) FROM audit WHERE user_id = 'u_alice'"),
+                1
+            );
+            assert!(matches!(users::delete(c, "u_alice"), Err(Error::NotFound)));
+            Ok(())
+        })
+        .unwrap();
+}

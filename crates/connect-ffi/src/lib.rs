@@ -638,6 +638,23 @@ impl ConnectClient {
         Ok(())
     }
 
+    /// Deletes the signed-in account on the server with everything that
+    /// belongs to it: its devices (this install included), its nodes and
+    /// their shares, the shares it holds, and its links to other services
+    /// (signing in through one of them later starts a new, empty account).
+    /// Then closes every tunnel of this client and forgets the session and
+    /// the device id, as signing out does; the device secret and
+    /// certificates stay. A `Server` error with status 409 means this is the
+    /// server's last administrator; nothing is deleted then.
+    pub async fn delete_account(&self) -> Result<(), ConnectError> {
+        self.api.delete_account().await?;
+        if let Some(connector) = self.connector.lock().await.take() {
+            connector.close().await;
+        }
+        self.set_device_id(None);
+        Ok(())
+    }
+
     pub async fn me(&self) -> Result<ConnectUser, ConnectError> {
         let user = self.api.me().await?;
         Ok(ConnectUser {

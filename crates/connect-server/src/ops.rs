@@ -598,6 +598,59 @@ pub fn remove_share(c: &mut Connection, user: &User, share_id: &str, now: u64) -
     Ok(())
 }
 
+// --------------------------------------------------------------- accounts
+
+/// Ends an account's sessions and every tunnel to and from it: its app
+/// devices are revoked on every node they may reach, and every device on its
+/// own nodes. Its nodes also stop being served: the control server refuses
+/// them from their next sync on (see [`node_for_token`]), and a refused node
+/// closes all its tunnels.
+fn cut_off(c: &Connection, user_id: &str, now: u64) -> Result<()> {
+    sessions::delete_for_user(c, user_id)?;
+    policy::revoke_user_everywhere(c, user_id, now)?;
+    for node in devices::list_by_kind(c, user_id, DeviceKind::Node)? {
+        policy::revoke_all_on_node(c, &node, now)?;
+    }
+    Ok(())
+}
+
+/// Deletes the caller's own account with everything that belongs to it: its
+/// sessions, app devices and home nodes, the shares of its nodes and the
+/// shares it holds, its identity links (that identity then signs up afresh,
+/// to a new and empty account, where its provider allows sign-up), its
+/// enrollment keys, enrollments and challenges. Tunnels end as with
+/// [`remove_device`] for each device: other people's nodes drop its devices
+/// at their next sync, and its own nodes, refused from their next sync on,
+/// close every tunnel. The audit log keeps its records, which name the
+/// account by id only, until they age out.
+///
+/// An administrator may delete their account while another enabled
+/// administrator remains; the last one is refused, as demoting it is (see
+/// [`patch_user`]), so the server always keeps one.
+pub fn delete_account(c: &mut Connection, user: &User, now: u64) -> Result<()> {
+    let tx = c.transaction()?;
+    // Read the account again: the session was checked before this
+    // transaction began.
+    let user = users::by_id(&tx, &user.id)?
+        .filter(|user| !user.disabled)
+        .ok_or(Error::Unauthorized)?;
+    if user.is_admin && users::count_admins(&tx)? <= 1 {
+        return Err(Error::Conflict(
+            "this is the last administrator account: make another account an administrator \
+             before deleting this one"
+                .into(),
+        ));
+    }
+    // Revocations are found through the devices and shares, so they come
+    // before the rows go.
+    cut_off(&tx, &user.id, now)?;
+    challenges::delete_for_user(&tx, &user.id)?;
+    users::delete(&tx, &user.id)?;
+    audit(&tx, now, Some(&user.id), "user.delete", &user.id)?;
+    tx.commit()?;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ admin
 
 /// `actor_id` is the administrator (or `None` for the command line).
@@ -661,11 +714,7 @@ pub fn patch_user_by(
     let changes = user_changes(&tx, patch)?;
     let after = users::update(&tx, user_id, &changes)?;
     if after.disabled && !before.disabled {
-        sessions::delete_for_user(&tx, &after.id)?;
-        policy::revoke_user_everywhere(&tx, &after.id, now)?;
-        for node in devices::list_by_kind(&tx, &after.id, DeviceKind::Node)? {
-            policy::revoke_all_on_node(&tx, &node, now)?;
-        }
+        cut_off(&tx, &after.id, now)?;
     }
     audit_by(
         &tx,
@@ -759,6 +808,8 @@ pub fn prune(c: &Connection, now: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod account_tests;
 #[cfg(test)]
 mod channel_tests;
 pub mod channels;

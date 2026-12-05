@@ -68,6 +68,12 @@ pub fn consume(
     )
 }
 
+/// Forgets the challenges an account asked for (when it is deleted).
+pub fn delete_for_user(c: &Connection, user_id: &str) -> Result<()> {
+    c.execute("DELETE FROM challenges WHERE user_id = ?1", [user_id])?;
+    Ok(())
+}
+
 pub fn prune(c: &Connection, now: u64) -> Result<usize> {
     Ok(c.execute("DELETE FROM challenges WHERE expires_at <= ?1", [now])?)
 }
