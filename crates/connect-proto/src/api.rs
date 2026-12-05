@@ -210,6 +210,9 @@ pub struct EnrollStart {
 #[serde(rename_all = "camelCase")]
 pub struct EnrollStarted {
     pub enroll_id: String,
+    /// The code to show, `XXXX-XXXX-XXXX-XXXX` (older servers: `XXXX-XXXX`).
+    /// Its first 8 symbols are accepted only from the node's network; see
+    /// [`crate::enroll_code`].
     pub user_code: String,
     /// Only the node knows this; it must accompany every poll.
     pub poll_secret: String,
@@ -217,6 +220,10 @@ pub struct EnrollStarted {
     pub interval_secs: u64,
 }
 
+/// Approves a node's code: the full code, or its first 8 symbols from the
+/// node's network. A short code from elsewhere is refused with 403
+/// `different_network`; a code that already added its node to another
+/// account with 409 `code_used`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollApprove {

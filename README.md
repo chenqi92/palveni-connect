@@ -18,7 +18,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Peer to peer first.** Apps and home nodes talk directly over QUIC ([iroh](https://github.com/n0-computer/iroh)) whenever the network allows it; relays only help to set the connection up.
 - **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for setting up connections. The *data relay*, fast enough for media, stays off until the operator switches it on and grants an allowance to a registration channel or an account; it limits each connection (50 Mbit/s by default), so one person cannot take a relay's whole uplink.
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
-- **Accounts and per-service sharing.** Nodes join an account with a code shown on the node or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
+- **Accounts and per-service sharing.** Nodes join an account with a code shown on the node (its short form only on the node's own network) or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
 - **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, lists, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
@@ -119,7 +119,7 @@ flowchart LR
 
 **Edges and route selection.** An edge joins once with a one-time token (`palveni-connect edge invite`), then reports every 10 seconds; only enabled edges that reported recently are listed. Endpoints measure their latency to every listed relay and home on the nearest, with hysteresis, so a node and a phone in different places each pick their own closest relay, without DNS-based routing. Apps can be given several addresses of the same control server (for example on different networks); the client asks all of them and keeps the first that answers with the expected server key.
 
-**Accounts and isolation.** Nodes join an account by code (the node shows `KX7M-4QPD`, the owner types it into a signed-in app, so the node never sees a password) or with a one-time key for headless installs. Registering a device or a node requires a signature over a single-use challenge. Shares name services and may expire; withdrawing a share, removing a device, or disabling or deleting an account produces revocations that nodes pick up within one sync (15 seconds) and that close live tunnels. Objects you cannot access and objects that do not exist both answer 404. Bearer tokens have distinct prefixes, live in separate tables and are stored only as hashes.
+**Accounts and isolation.** Nodes join an account by code (the node shows `KX7M-4QPD-9WTH-C3NB`, the owner types it into a signed-in app, so the node never sees a password) or with a one-time key for headless installs. On the node's own network the first 8 symbols are enough; from anywhere else the app needs all 16, so guessing a short code does not take someone's node from afar (see [Joining by code](#joining-by-code)). Registering a device or a node requires a signature over a single-use challenge. Shares name services and may expire; withdrawing a share, removing a device, or disabling or deleting an account produces revocations that nodes pick up within one sync (15 seconds) and that close live tunnels. Objects you cannot access and objects that do not exist both answer 404. Bearer tokens have distinct prefixes, live in separate tables and are stored only as hashes.
 
 ## Related projects
 
@@ -239,7 +239,28 @@ One control server can have more than one address: when some networks cannot rea
 
 - **Apps**: pass the other entries with `ConnectClient.withAlternates` (in Swift, `ConnectClient.restore(controlURL:alternateURLs:keychain:)`). When the main address cannot be reached the client moves to the next one and uses the one that answered first from then on. It moves only when no connection was made, so nothing is sent twice; the session goes along, so list only entries of the same server.
 - **Home nodes**: `control_url` may be any entry; `server_key` stays the same.
-- **Proxies in a chain**: each hop passes `X-Forwarded-For` along, and the outermost one overwrites it with the real client address (never keeping what the client sent). List those proxies in `trusted_proxies` under `[api]` on the control server, so sign-in and other limits count the real client.
+- **Proxies in a chain**: each hop passes `X-Forwarded-For` along, and the outermost one overwrites it with the real client address (never keeping what the client sent). List those proxies in `trusted_proxies` under `[api]` on the control server, so sign-in and other limits count the real client, and short node codes are checked against the client's network.
+
+### Joining by code
+
+`palveni-node enroll` without a key shows a code of 16 symbols, valid for 10 minutes, and waits:
+
+```text
+  On the same network as this node, the first 8 symbols are enough:
+      KX7M-4QPD
+  Anywhere else, enter the full code:
+      KX7M-4QPD-9WTH-C3NB
+```
+
+- **On the node's network** the first 8 symbols are enough: the phone reaches the control server from the same public IPv4 address as the node, or from the same IPv6 /64.
+- **From anywhere else** the app needs all 16. The full code appears only in the node's own output; whoever types it first gets the node, so keep it to yourself.
+- **For a node you are not near**, an enrollment key (`pck_…`, created in an app or with `palveni-connect-cli enroll-key`) is still the better way: nobody needs to read a code off the node, and the setup command can lock the node from its first start.
+
+Case, spaces and dashes do not matter. A short code typed on another network is refused with 403 `different_network` (`ClientError::DifferentNetwork`; in Swift `ConnectError.DifferentNetwork`), a wrong or expired code with 404. A code that already added its node returns that node again to the same account (a retried request) and answers any other account with 409 `code_used` (`ClientError::CodeUsed`, `ConnectError.CodeUsed`): someone else got there first. The node prints the account it joined; if that is not yours, delete `node.key` and `node.json` from its data directory and enroll it again. Every attempt, short or full, counts against the same limits: per account, per address and across all accounts.
+
+Devices on one home network can still look like different networks to the control server: one reaching it over IPv4 and the other over IPv6, a phone on mobile data, a control server on the home network itself (it sees each device's private address), or a control server restarted since the code was shown. The full code works in all of these. Behind a reverse proxy, set `client_ip_header` under `[api]`: otherwise every client seems to come from the proxy, and short codes would work from anywhere.
+
+Older nodes print the 16 symbols as they receive them; typed in full, they work from anywhere. Older clients send what is typed and see `different_network` as a plain 403 refusal (`Forbidden`) and `code_used` as a 409 server error, both with the server's message.
 
 ## Administration
 
@@ -416,7 +437,7 @@ Palveni Connect is built so that whoever runs the control server (its owner incl
 | shares: who may open which services of which node, until when | network addresses of home nodes, public or on the home network (older versions stored them; upgrading wipes them) |
 | audit entries, when devices were last seen, and totals for the consoles | lock keys and device certificates |
 
-Like every server, the control server and the relays see the address a connection comes from while it is open. They use it for rate limits in memory and do not store it, and logs at the default level name devices and nodes by key, never by IP address.
+Like every server, the control server and the relays see the address a connection comes from while it is open. They use it for rate limits in memory and do not store it, and logs at the default level name devices and nodes by key, never by IP address. One exception keeps no address either: while a node's code waits for approval (10 minutes at most), the database holds a hash of the node's network, keyed with a secret that exists only in the server's memory, to check where a short code is typed; it is erased when the code is approved.
 
 **Without the node lock**, the control server is trusted to grant access: it signs the grants nodes accept. Whoever controls it, the operator or an intruder, could sign a grant for a device of their own and open a tunnel to any node that is not locked, reaching its services as far as the services' own passwords allow. They still cannot read anyone else's tunnels.
 
@@ -443,9 +464,9 @@ What each layer limits if something goes wrong:
 
 1. **Traffic.** Tunnels are QUIC, end-to-end encrypted between the app and the node. Neither the control server nor any relay can read them.
 2. **Service credentials.** A tunnel only provides reachability; Navidrome, SMB or WebDAV still ask for their own passwords. Keep them.
-3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash.
+3. **A leaked database.** Passwords are Argon2id hashes; every bearer token and enrollment code is stored only as a hash. A short node code is small enough to recover from its hash, but it only counts on the node's network, which the database does not reveal; the full code (80 bits) is not recoverable.
 4. **A stolen signing key.** Whoever holds it can sign grants and reach nodes without the lock (still stopped by layer 2). With the **node lock** on, a node also requires a device certificate signed by a lock key that lives only on the owner's devices, so the control server can still revoke access but can no longer grant it. The end-to-end tests `a_compromised_control_server_cannot_open_locked_nodes` and `a_forged_owner_grant_cannot_change_an_existing_lock` sign grants with the real server key and show they neither open a locked node nor change its lock.
-5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. The internal API exists only with `[internal]`, on the private network, for allowed peer addresses with a service token. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads.
+5. **Attack surface.** The administration API and the web console are off by default; administration happens over SSH in the terminal console. Where the web console is allowed, it opens only for a limited time from the server itself. The internal API exists only with `[internal]`, on the private network, for allowed peer addresses with a service token. Containers run as a non-root user with a read-only root file system and no capabilities. Logins, sign-ups, invite codes, code approvals and device registrations are rate limited per account and per client address, and codes also across all addresses; password hashing runs on a bounded number of threads. A node's short code counts only on the node's network (see [Joining by code](#joining-by-code)).
 6. **Recovery.** Stop the server, remove `server.key` (a new one is created), re-enroll the nodes (they pinned the old key), and have people sign in again. Grants live at most 10 minutes.
 
 Node lock in practice (apps do the same through the SDK):
@@ -499,8 +520,8 @@ https://connect.palveni.com. Follow these rules:
      kinds are http, https, smb, webdav, subsonic, tcp);
   2. the node's name;
   3. how it joins: with a one-time join key from the app (Settings > Palveni Connect > Add Node >
-     create a join key; it starts with pck_), or with the code the node shows in its log, which I
-     then enter in the app;
+     create a join key; it starts with pck_; best when I am not near the node), or with the code
+     the node shows in its log, which I then enter in the app;
   4. whether to lock the node from its first start (needs the lock public key the app shows);
   5. whether my router can forward one UDP port to this machine (direct connections from outside
      then succeed more often).
@@ -526,8 +547,10 @@ Steps:
    /etc/palveni-node/node.toml and a volume at /data. With a join key, pass
    PALVENI_NODE_ENROLL_KEY; to lock it, pass PALVENI_NODE_LOCK_KEYS=<lock public key>.
 5. Read the log: with a join key it should say it joined and is online; with a code, tell me the
-   code, I enter it under Add Node in the app, then check the node is online. A node that joined
-   with a code can be locked from the app within 30 minutes.
+   code (valid for 10 minutes): the first 8 symbols if my phone is on the same network as this
+   machine, otherwise all 16. I enter it under Add Node in the app; then check that the log names
+   my account as the one the node joined (if it names another, stop and tell me) and that the
+   node is online. A node that joined with a code can be locked from the app within 30 minutes.
 6. Once joined, remove the join key from the start configuration (it works once), recreate the
    container and check the node is still online.
 Finally, report what you changed, what you verified and what you could not finish.
@@ -546,8 +569,9 @@ Follow these rules:
      subsonic, tcp);
   3. the node's name;
   4. how it joins: a one-time join key from the app (starts with pck_; point the app's server
-     address at my control server first), a key from palveni-connect-cli enroll-key, or the code
-     the node shows in its log, which I enter in the app;
+     address at my control server first), a key from palveni-connect-cli enroll-key (either is
+     best when I am not near the node), or the code the node shows in its log, which I enter in
+     the app;
   5. whether to lock the node from its first start (needs a lock public key);
   6. whether my router can forward one UDP port to this machine.
 - Never print the join key or any other secret into the chat; pass the join key only as an
@@ -567,8 +591,9 @@ Steps:
 4. Start the container: host network, read-only root filesystem, all capabilities dropped,
    no-new-privileges, restart on boot; node.toml read-only at /etc/palveni-node/node.toml, a volume
    at /data; pass PALVENI_NODE_ENROLL_KEY and PALVENI_NODE_LOCK_KEYS as needed.
-5. Check the log says it joined and is online (with a code, tell me the code and I enter it in the
-   app).
+5. Check the log says it joined and is online (with a code, tell me the code: the first 8 symbols
+   if my phone is on the same network as this machine, otherwise all 16; I enter it in the app,
+   and you check the log names my account).
 6. Once joined, remove the join key from the start configuration, recreate the container and check
    it is still online.
 Finally, report what you changed, what you verified and what you could not finish.
@@ -689,7 +714,7 @@ Releases are started by hand: **Actions → Release → Run workflow**, with a v
 
 Docker Hub needs a repository secret `DOCKERHUB_TOKEN` (an access token that may push); the user name is `palveni` unless the repository variable `DOCKERHUB_USERNAME` says otherwise. Without the secret the images go to GHCR only. New GHCR packages start private; make them public once in the package settings.
 
-`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays and their figures, the node lock (from the enrollment configuration, set by the owner's app, rotated, reset on the node), and the web console's opening hours.
+`crates/connect-tests` starts a control server, relays, home nodes and clients in one process and runs real QUIC tunnels through real relays: account isolation, joining nodes by code (short codes only on the node's network, full codes from anywhere, used codes), forged and borrowed grants, share scopes, revocation, the relay tiers and their switches, edge relays and their figures, the node lock (from the enrollment configuration, set by the owner's app, rotated, reset on the node), and the web console's opening hours.
 
 | Crate | Contents |
 |---|---|

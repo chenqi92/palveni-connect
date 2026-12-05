@@ -66,6 +66,16 @@ pub struct World {
 impl World {
     /// A control server with the administration API on, and the given relays.
     pub async fn start(relays: RelaysConfig) -> Self {
+        Self::start_with(relays, None).await
+    }
+
+    /// As if behind a reverse proxy: a request's client address is the last
+    /// entry of its `X-Forwarded-For`, or the peer without one.
+    pub async fn behind_proxy(relays: RelaysConfig) -> Self {
+        Self::start_with(relays, Some("X-Forwarded-For".to_owned())).await
+    }
+
+    async fn start_with(relays: RelaysConfig, client_ip_header: Option<String>) -> Self {
         init_tracing();
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -74,7 +84,7 @@ impl World {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 admin: true,
                 web: false,
-                client_ip_header: None,
+                client_ip_header,
                 trusted_proxies: Vec::new(),
             },
             relay: relays,

@@ -268,14 +268,17 @@ pub struct ApiConfig {
     #[serde(default)]
     pub web: bool,
     /// Behind a reverse proxy: the header carrying the client address (for
-    /// example `X-Forwarded-For`), used for rate limits. Unset, the peer
-    /// address is used. Set it only when the proxy overwrites or appends it.
+    /// example `X-Forwarded-For`), used for rate limits and to tell whether
+    /// a node's short code is typed on the node's network. Unset, the peer
+    /// address is used (behind a proxy, every client would then look like
+    /// the proxy). Set it only when the proxy overwrites or appends it.
     pub client_ip_header: Option<String>,
     /// Further proxies you run in front of that one (for example a relay
     /// host that forwards requests from another region). Their addresses
-    /// are skipped from the end of `client_ip_header`, so rate limits count
-    /// the client rather than the proxy. List only proxies you run: the
-    /// first address from the end that is not one of them is the client.
+    /// are skipped from the end of `client_ip_header`, so rate limits and
+    /// short codes see the client rather than the proxy. List only proxies
+    /// you run: the first address from the end that is not one of them is
+    /// the client.
     #[serde(default)]
     pub trusted_proxies: Vec<Cidr>,
 }

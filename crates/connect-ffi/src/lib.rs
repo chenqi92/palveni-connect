@@ -50,6 +50,19 @@ pub enum ConnectError {
     /// `serve_on` asked for a loopback port another program holds.
     #[error("port {port} is already in use")]
     PortInUse { port: u16 },
+    /// `approve_node` got a node's short code (its first 8 symbols) on
+    /// another network than the node's. Ask for the full code the node shows
+    /// (16 symbols, accepted from anywhere; case, spaces and dashes do not
+    /// matter), or suggest an enrollment key. A wrong or expired code, short
+    /// or full, is `NotFound`.
+    #[error("{message}")]
+    DifferentNetwork { message: String },
+    /// `approve_node` got a code that already added its node to another
+    /// account. Tell the person that if this was not them, they should reset
+    /// the node's identity on the node and enroll it again. Typed again by
+    /// the account it added the node to, a used code returns that node.
+    #[error("{message}")]
+    CodeUsed { message: String },
 }
 
 impl From<ClientError> for ConnectError {
@@ -73,6 +86,8 @@ impl From<ClientError> for ConnectError {
             },
             ClientError::Invalid(message) => Self::Invalid { message },
             ClientError::PortInUse(port) => Self::PortInUse { port },
+            ClientError::DifferentNetwork(message) => Self::DifferentNetwork { message },
+            ClientError::CodeUsed(message) => Self::CodeUsed { message },
         }
     }
 }
@@ -694,6 +709,10 @@ impl ConnectClient {
     }
 
     /// Adds the node showing `code` to this account.
+    // The full code (16 symbols) works from anywhere, its first 8 only on
+    // the node's network (`DifferentNetwork` elsewhere); see the error cases.
+    // (A doc comment would change this function's checksum in the bindings,
+    // and with it their compatibility with already built libraries.)
     pub async fn approve_node(&self, code: String) -> Result<ConnectDevice, ConnectError> {
         Ok(device(self.api.approve_node(&code).await?))
     }
@@ -959,6 +978,22 @@ mod tests {
             serde_name(&palveni_connect_proto::wire::RefusalCode::FirstLockClosed),
             "first_lock_closed"
         );
+    }
+
+    #[test]
+    fn enrollment_answers_stay_apart() {
+        assert!(matches!(
+            ConnectError::from(ClientError::DifferentNetwork("short".into())),
+            ConnectError::DifferentNetwork { message } if message == "short"
+        ));
+        assert!(matches!(
+            ConnectError::from(ClientError::CodeUsed("used".into())),
+            ConnectError::CodeUsed { message } if message == "used"
+        ));
+        assert!(matches!(
+            ConnectError::from(ClientError::NotFound),
+            ConnectError::NotFound
+        ));
     }
 
     #[test]

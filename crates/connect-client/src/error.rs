@@ -29,6 +29,17 @@ pub enum ClientError {
     /// The loopback port asked for is taken by another program.
     #[error("port {0} is already in use")]
     PortInUse(u16),
+    /// A node's short code (its first 8 symbols) was typed on another
+    /// network than the node's: type the full code the node shows, or add
+    /// the node with an enrollment key (`different_network`).
+    #[error("{0}")]
+    DifferentNetwork(String),
+    /// The node's code already added it to another account. If that was not
+    /// the person typing it, someone else got there first: the node's
+    /// identity should be reset on the node, and the node enrolled again
+    /// (`code_used`).
+    #[error("{0}")]
+    CodeUsed(String),
     #[error("network error: {0}")]
     Transport(String),
 }

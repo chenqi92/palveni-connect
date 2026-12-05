@@ -101,8 +101,8 @@ fn deleting_an_account_removes_what_it_owns_and_nothing_else() {
             signature: sign_proof(&code_node, ProofPurpose::EnrollNode, &challenge),
             challenge,
         };
-        let started = enroll_start(c, &request, NOW).unwrap();
-        enroll_approve(c, &alice, &started.user_code, NOW).unwrap();
+        let started = enroll_start(c, &request, "network", NOW).unwrap();
+        enroll_approve(c, &alice, &started.user_code, "elsewhere", NOW).unwrap();
         identities::link(
             c,
             &alice,

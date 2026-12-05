@@ -15,6 +15,18 @@ pub enum Error {
     Invalid(String),
     #[error("too many attempts, try again later")]
     RateLimited,
+    /// A short enrollment code from another network than the node's.
+    #[error(
+        "this short code works only on the network the node is on: enter the full code the \
+         node shows, or add the node with an enrollment key"
+    )]
+    DifferentNetwork,
+    /// An enrollment code that already added its node to another account.
+    #[error(
+        "this code was already used to add its node to an account; if that was not you, reset \
+         the node's identity and enroll it again"
+    )]
+    CodeUsed,
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("{0}")]

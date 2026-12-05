@@ -152,7 +152,7 @@ impl ConnectServer {
                 trusted_proxies: config.api.trusted_proxies.clone(),
                 identity_providers: config.identity_providers.clone(),
             },
-        ));
+        )?);
         let listener = tokio::net::TcpListener::bind(config.api.bind)
             .await
             .with_context(|| format!("cannot bind the API on {}", config.api.bind))?;

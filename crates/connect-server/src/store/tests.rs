@@ -399,6 +399,169 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
+/// The schema of version 4 as released, frozen like [`V1_SCHEMA`]: an
+/// enrollment's code had 8 symbols, and nothing recorded the network the
+/// node started from.
+const V4_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channels (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    note           TEXT,
+    data_relay     INTEGER NOT NULL DEFAULT 0,
+    signup_enabled INTEGER NOT NULL DEFAULT 1,
+    max_accounts   INTEGER,
+    disabled       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_invites (
+    id         TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL UNIQUE,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    max_uses   INTEGER,
+    expires_at INTEGER,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channel_invites_channel ON channel_invites(channel_id);
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash   TEXT NOT NULL,
+    is_admin        INTEGER NOT NULL DEFAULT 0,
+    disabled        INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    channel_id      TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    data_relay_mode TEXT NOT NULL DEFAULT 'inherit'
+                    CHECK (data_relay_mode IN ('inherit', 'on', 'off'))
+);
+CREATE INDEX IF NOT EXISTS users_channel ON users(channel_id);
+CREATE INDEX IF NOT EXISTS users_created ON users(created_at, id);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS devices (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('client', 'node')),
+    endpoint_id   TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    platform      TEXT,
+    token_hash    TEXT UNIQUE,
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER,
+    services_json TEXT,
+    relay_url     TEXT
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS challenges (
+    challenge  TEXT PRIMARY KEY,
+    purpose    TEXT NOT NULL,
+    user_id    TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enrollments (
+    id               TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    poll_secret_hash TEXT NOT NULL,
+    endpoint_id      TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    platform         TEXT,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'claimed')),
+    user_id          TEXT REFERENCES users(id) ON DELETE CASCADE,
+    device_id        TEXT,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enroll_keys (
+    key_hash   TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shares (
+    id              TEXT PRIMARY KEY,
+    node_id         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    services_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    UNIQUE (node_id, grantee_user_id)
+);
+CREATE INDEX IF NOT EXISTS shares_grantee ON shares(grantee_user_id);
+CREATE TABLE IF NOT EXISTS revocations (
+    seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id            TEXT NOT NULL,
+    client_endpoint_id TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revocations_node ON revocations(node_id, seq);
+CREATE TABLE IF NOT EXISTS edges (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    region            TEXT,
+    relays_json       TEXT NOT NULL,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL CHECK (status IN ('invited', 'joined')),
+    invite_hash       TEXT UNIQUE,
+    invite_expires_at INTEGER,
+    token_hash        TEXT UNIQUE,
+    created_at        INTEGER NOT NULL,
+    last_seen_at      INTEGER,
+    version           TEXT
+);
+CREATE TABLE IF NOT EXISTS external_identities (
+    provider     TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    PRIMARY KEY (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS external_identities_user ON external_identities(user_id);
+CREATE TABLE IF NOT EXISTS ticket_uses (
+    provider   TEXT NOT NULL,
+    jti        TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, jti)
+);
+CREATE TABLE IF NOT EXISTS relay_status (
+    source         TEXT PRIMARY KEY,
+    version        TEXT,
+    started_at     INTEGER,
+    reported_at    INTEGER NOT NULL,
+    signal_clients INTEGER,
+    data_clients   INTEGER,
+    control_rtt_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    user_id TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT,
+    actor   TEXT
+);
+CREATE TABLE IF NOT EXISTS internal_tokens (
+    id           TEXT PRIMARY KEY,
+    label        TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS internal_tokens_label ON internal_tokens(label)
+    WHERE revoked_at IS NULL;
+";
+
 /// What version 1 and 2 servers stored for a node: its home relay, and the
 /// public and home-network addresses it reported.
 const OLD_ADDR_JSON: &str = r#"{"relayUrl":"https://east1.relay.example.com/","directAddrs":["203.0.113.77:41641","192.168.77.20:41641","[2001:db8::77]:41641"]}"#;
@@ -516,6 +679,9 @@ fn check_migrated(store: &Store) {
         assert!(!columns(store, table).is_empty(), "{table}");
     }
     assert!(columns(store, "audit").contains(&"actor".to_owned()));
+    let enrollment_columns = columns(store, "enrollments");
+    assert!(enrollment_columns.contains(&"full_code_hash".to_owned()));
+    assert!(enrollment_columns.contains(&"origin_network".to_owned()));
     let (alice, bob) = store
         .call_blocking(|c| {
             Ok((
@@ -634,6 +800,7 @@ fn a_fresh_database_has_the_current_schema() {
         "devices",
         "audit",
         "internal_tokens",
+        "enrollments",
     ] {
         assert_eq!(columns(&fresh, table), columns(&migrated, table), "{table}");
     }
@@ -720,6 +887,112 @@ fn a_version_3_database_gains_internal_tokens_and_audit_actors() {
             .len(),
         1
     );
+}
+
+#[test]
+fn a_version_4_database_keeps_its_enrollments_and_gains_full_codes() {
+    const NOW: u64 = 1_800_000_100;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect.sqlite3");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(V4_SCHEMA).unwrap();
+    c.pragma_update(None, "user_version", 4).unwrap();
+    for (id, name) in [("u_alice", "alice"), ("u_bob", "bob")] {
+        c.execute(
+            "INSERT INTO users (id, username, password_hash, created_at)
+             VALUES (?1, ?2, '!', 1800000000)",
+            params![id, name],
+        )
+        .unwrap();
+    }
+    let key = |seed: u8| {
+        palveni_connect_proto::SecretIdentity::from_secret_bytes(&[seed; 32])
+            .public()
+            .to_string()
+    };
+    c.execute(
+        "INSERT INTO devices (id, user_id, kind, endpoint_id, name, created_at)
+         VALUES ('d_node', 'u_alice', 'node', ?1, 'nas', 1800000000)",
+        [key(1)],
+    )
+    .unwrap();
+    // As version 4 stored them: the hash of an 8-symbol code. One node
+    // waits for approval, Alice approved the other.
+    for (id, code, seed, status, user, device) in [
+        ("e_waiting", "ABCD-EFGH", 2, "pending", None, None),
+        (
+            "e_done",
+            "JKMN-PQRS",
+            1,
+            "approved",
+            Some("u_alice"),
+            Some("d_node"),
+        ),
+    ] {
+        c.execute(
+            "INSERT INTO enrollments (id, user_code, poll_secret_hash, endpoint_id, name,
+                                      status, user_id, device_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'nas', ?5, ?6, ?7, 1800000000, 1800000600)",
+            params![
+                id,
+                secret_hash(code),
+                secret_hash("pcp_secret"),
+                key(seed),
+                status,
+                user,
+                device
+            ],
+        )
+        .unwrap();
+    }
+    drop(c);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    let network = enroll::NetworkKey::from_bytes([1; 32]).tag("203.0.113.7".parse().unwrap());
+    store
+        .call_blocking(|c| {
+            let alice = users::by_name(c, "alice")?.unwrap();
+            let bob = users::by_name(c, "bob")?.unwrap();
+            let waiting = enroll::by_id(c, "e_waiting")?.unwrap();
+            assert_eq!(waiting.full_code_hash, None);
+            assert_eq!(waiting.origin_network, None);
+            // A short code that recorded no network counts from none; and
+            // there is no full code to type instead.
+            assert!(matches!(
+                crate::ops::enroll_approve(c, &alice, "abcd efgh", &network, NOW),
+                Err(Error::DifferentNetwork)
+            ));
+            assert!(matches!(
+                crate::ops::enroll_approve(c, &alice, "ABCD-EFGH-ABCD-EFGH", &network, NOW),
+                Err(Error::NotFound)
+            ));
+            // The approved code answers Alice and tells Bob it is taken.
+            let node = crate::ops::enroll_approve(c, &alice, "JKMN-PQRS", &network, NOW)?;
+            assert_eq!(node.id, "d_node");
+            assert!(matches!(
+                crate::ops::enroll_approve(c, &bob, "jkmn pqrs", &network, NOW),
+                Err(Error::CodeUsed)
+            ));
+            // New enrollments work beside the old ones.
+            let endpoint =
+                palveni_connect_proto::SecretIdentity::from_secret_bytes(&[3; 32]).public();
+            let started = enroll::insert(c, &endpoint, "attic", None, &network, NOW)?;
+            let attic = crate::ops::enroll_approve(c, &bob, &started.code, "elsewhere", NOW)?;
+            assert_eq!(attic.name, "attic");
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    // Opening it again changes nothing.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    let left: i64 = store
+        .call_blocking(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM enrollments", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(left, 3);
 }
 
 #[test]

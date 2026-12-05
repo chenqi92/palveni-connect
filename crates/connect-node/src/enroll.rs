@@ -3,9 +3,10 @@
 //! Two ways, both proving possession of the node key to the control server:
 //!
 //! * **Code flow**, for a node with a screen or a log: the node shows a code
-//!   such as `KX7M-4QPD`; its owner types it into an app where they are
-//!   signed in. Like signing a NAS into a vendor account, the node never
-//!   sees the owner's password.
+//!   such as `KX7M-4QPD-9WTH-C3NB`; its owner types it into an app where
+//!   they are signed in. Like signing a NAS into a vendor account, the node
+//!   never sees the owner's password. On the node's own network the first 8
+//!   symbols are enough; elsewhere the control server wants all 16.
 //! * **Enrollment key**, for headless installs such as a container: the
 //!   owner creates a one-time `pck_` key in an app and passes it to the node.
 

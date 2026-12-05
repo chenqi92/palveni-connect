@@ -10,6 +10,7 @@ use palveni_connect_proto::api::{
     NodeSyncReply, NodeView, RegisterDevice, RelayDirectory, RelayInfo, RelayTier, Session,
     Settings, SettingsPatch, ShareRequest, ShareView, UserView,
 };
+use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::grant::GRANT_VERSION;
 use palveni_connect_proto::proof::{ProofPurpose, verify_proof};
 use palveni_connect_proto::{GrantClaims, SecretIdentity, is_valid_service_id};
@@ -170,7 +171,14 @@ fn check_endpoint_free(
     }
 }
 
-pub fn enroll_start(c: &mut Connection, request: &EnrollStart, now: u64) -> Result<EnrollStarted> {
+/// A node starts the code flow from the network `origin_network` (a
+/// [`enroll::NetworkKey::tag`] of its address).
+pub fn enroll_start(
+    c: &mut Connection,
+    request: &EnrollStart,
+    origin_network: &str,
+    now: u64,
+) -> Result<EnrollStarted> {
     devices::validate_name(&request.name)?;
     let tx = c.transaction()?;
     let proof = check_node_proof(
@@ -185,32 +193,56 @@ pub fn enroll_start(c: &mut Connection, request: &EnrollStart, now: u64) -> Resu
         return Err(error);
     }
     check_endpoint_free(&tx, &request.endpoint_id)?;
-    let (enrollment, poll_secret) = enroll::insert(
+    let started = enroll::insert(
         &tx,
         &request.endpoint_id,
         &request.name,
         request.platform.as_deref(),
+        origin_network,
         now,
     )?;
     tx.commit()?;
     Ok(EnrollStarted {
-        enroll_id: enrollment.id,
-        user_code: enrollment.user_code,
-        poll_secret,
-        expires_at: enrollment.expires_at,
+        enroll_id: started.enrollment.id,
+        user_code: started.code,
+        poll_secret: started.poll_secret,
+        expires_at: started.enrollment.expires_at,
         interval_secs: enroll::ENROLL_POLL_INTERVAL_SECS,
     })
 }
 
 /// The owner approves a code shown by a node; the node joins their account.
+/// `network` is the [`enroll::NetworkKey::tag`] of the approver's address.
+///
+/// The full code (16 symbols) counts from anywhere. The short code (its
+/// first 8) counts only from the network the node started from, and is
+/// refused with [`Error::DifferentNetwork`] elsewhere, so that guessing 40
+/// bits is not enough to take someone's node from afar. A code that already
+/// added its node answers that node again to the same account (a retried
+/// request), and [`Error::CodeUsed`] to any other, so its owner learns
+/// that someone else got there first. Every other input, including a full
+/// code with one symbol wrong, is [`Error::NotFound`].
 pub fn enroll_approve(
     c: &mut Connection,
     user: &User,
     user_code: &str,
+    network: &str,
     now: u64,
 ) -> Result<DeviceView> {
+    let code = EnrollCode::parse(user_code).ok_or(Error::NotFound)?;
     let tx = c.transaction()?;
-    let enrollment = enroll::pending_by_code(&tx, user_code, now)?.ok_or(Error::NotFound)?;
+    let enrollment = enroll::by_short_code(&tx, code.short(), now)?
+        .filter(|enrollment| match &code {
+            EnrollCode::Short(_) => true,
+            EnrollCode::Full(full) => enrollment.full_code_matches(full),
+        })
+        .ok_or(Error::NotFound)?;
+    if enrollment.status != enroll::Status::Pending {
+        return approved_before(&tx, user, &enrollment);
+    }
+    if !code.is_full() && !enrollment.started_from(network) {
+        return Err(Error::DifferentNetwork);
+    }
     check_endpoint_free(&tx, &enrollment.endpoint)?;
     check_node_quota(&tx, &user.id)?;
     let node = devices::insert(
@@ -227,6 +259,28 @@ pub fn enroll_approve(
     audit(&tx, now, Some(&user.id), "node.enroll.approve", &node.id)?;
     tx.commit()?;
     Ok(node.view())
+}
+
+/// A code typed again after it added its node: that node, to the account
+/// it joined; [`Error::CodeUsed`] to any other account.
+fn approved_before(
+    c: &Connection,
+    user: &User,
+    enrollment: &enroll::Enrollment,
+) -> Result<DeviceView> {
+    if enrollment.user_id.as_deref() != Some(user.id.as_str()) {
+        return Err(Error::CodeUsed);
+    }
+    // Removed since: the code has nothing left to add.
+    enrollment
+        .device_id
+        .as_deref()
+        .map(|id| devices::by_id(c, id))
+        .transpose()?
+        .flatten()
+        .filter(|node| node.is_node() && node.user_id == user.id)
+        .map(|node| node.view())
+        .ok_or(Error::NotFound)
 }
 
 fn check_node_quota(c: &Connection, user_id: &str) -> Result<()> {

@@ -2727,6 +2727,23 @@ enum ConnectError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case PortInUse(port: UInt16
     )
+    /**
+     * `approve_node` got a node's short code (its first 8 symbols) on
+     * another network than the node's. Ask for the full code the node shows
+     * (16 symbols, accepted from anywhere; case, spaces and dashes do not
+     * matter), or suggest an enrollment key. A wrong or expired code, short
+     * or full, is `NotFound`.
+     */
+    case DifferentNetwork(message: String
+    )
+    /**
+     * `approve_node` got a code that already added its node to another
+     * account. Tell the person that if this was not them, they should reset
+     * the node's identity on the node and enroll it again. Typed again by
+     * the account it added the node to, a used code returns that node.
+     */
+    case CodeUsed(message: String
+    )
 
     
 
@@ -2780,6 +2797,12 @@ public struct FfiConverterTypeConnectError: FfiConverterRustBuffer {
             )
         case 9: return .PortInUse(
             port: try FfiConverterUInt16.read(from: &buf)
+            )
+        case 10: return .DifferentNetwork(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .CodeUsed(
+            message: try FfiConverterString.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -2836,6 +2859,16 @@ public struct FfiConverterTypeConnectError: FfiConverterRustBuffer {
         case let .PortInUse(port):
             writeInt(&buf, Int32(9))
             FfiConverterUInt16.write(port, into: &buf)
+            
+        
+        case let .DifferentNetwork(message):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .CodeUsed(message):
+            writeInt(&buf, Int32(11))
+            FfiConverterString.write(message, into: &buf)
             
         }
     }

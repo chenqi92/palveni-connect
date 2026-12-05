@@ -11,6 +11,7 @@ use palveni_connect_proto::api::{
     InviteView, LinkedIdentity, NodeView, RegisterDevice, ServerInfo, Session, Settings,
     SettingsPatch, ShareRequest, ShareView, TicketExchange, UserView,
 };
+use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
 use reqwest::Method;
@@ -231,6 +232,12 @@ impl ControlApi {
         }
         let body = response.json::<ErrorBody>().await.ok();
         let message = body.as_ref().map(|b| b.message.clone()).unwrap_or_default();
+        // Answers the app tells apart, whatever their status.
+        match body.as_ref().map(|b| b.error.as_str()) {
+            Some("different_network") => return Err(ClientError::DifferentNetwork(message)),
+            Some("code_used") => return Err(ClientError::CodeUsed(message)),
+            _ => {}
+        }
         Err(match status.as_u16() {
             401 => ClientError::Unauthorized,
             403 => ClientError::Forbidden(message),
@@ -393,10 +400,20 @@ impl ControlApi {
     }
 
     /// Approves a node that shows `user_code`; it joins this account.
+    ///
+    /// Takes the full code (16 symbols, from anywhere) or its first 8 (only
+    /// on the network the node is on; elsewhere the answer is
+    /// [`ClientError::DifferentNetwork`]); case, spaces and dashes do not
+    /// matter. A code that already added its node to another account is
+    /// [`ClientError::CodeUsed`]; typed again by the same account, it
+    /// answers the same node.
     pub async fn approve_node(&self, user_code: &str) -> Result<DeviceView, ClientError> {
-        let body = EnrollApprove {
-            user_code: user_code.trim().to_owned(),
-        };
+        // Other lengths go as typed and the server tells what it makes of them.
+        let user_code = EnrollCode::parse(user_code).map_or_else(
+            || user_code.trim().to_owned(),
+            |code| code.as_str().to_owned(),
+        );
+        let body = EnrollApprove { user_code };
         self.call(Method::POST, "/v1/enroll/approve", Some(&body))
             .await
     }

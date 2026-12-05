@@ -461,22 +461,62 @@ fn device_registration_requires_a_fresh_proof_of_the_key() {
     });
 }
 
+/// Network tags as the API makes them, under a fixed key.
+fn net(address: &str) -> String {
+    enroll::NetworkKey::from_bytes([3; 32]).tag(address.parse().unwrap())
+}
+
+const HOME: &str = "203.0.113.7";
+
+impl World {
+    /// A node with key `seed` starts the code flow from `address`.
+    fn start_code(&self, seed: u8, address: &str) -> EnrollStarted {
+        let node_key = SecretIdentity::from_secret_bytes(&[seed; 32]);
+        self.with(|c| {
+            let (challenge, _) = challenges::issue(c, ProofPurpose::EnrollNode, None, NOW).unwrap();
+            let request = EnrollStart {
+                endpoint_id: node_key.public(),
+                name: "nas".into(),
+                platform: None,
+                signature: sign_proof(&node_key, ProofPurpose::EnrollNode, &challenge),
+                challenge,
+            };
+            enroll_start(c, &request, &net(address), NOW).unwrap()
+        })
+    }
+
+    fn approve(&self, user: &User, code: &str, address: &str) -> Result<DeviceView> {
+        self.with(|c| enroll_approve(c, user, code, &net(address), NOW + 1))
+    }
+
+    fn poll_status(&self, started: &EnrollStarted) -> EnrollStatus {
+        self.with(|c| {
+            enroll_poll(
+                c,
+                &self.server,
+                &started.enroll_id,
+                &started.poll_secret,
+                NOW + 1,
+            )
+            .unwrap()
+            .status
+        })
+    }
+}
+
+/// The first 8 symbols of a node's code.
+fn short(started: &EnrollStarted) -> String {
+    started.user_code[..9].to_owned()
+}
+
 #[test]
 fn code_flow_binds_the_node_to_the_approving_account_once() {
     let world = World::new();
     let alice = world.user("alice");
-    let node_key = SecretIdentity::from_secret_bytes(&[30; 32]);
-    let started = world.with(|c| {
-        let (challenge, _) = challenges::issue(c, ProofPurpose::EnrollNode, None, NOW).unwrap();
-        let request = EnrollStart {
-            endpoint_id: node_key.public(),
-            name: "nas".into(),
-            platform: None,
-            signature: sign_proof(&node_key, ProofPurpose::EnrollNode, &challenge),
-            challenge,
-        };
-        enroll_start(c, &request, NOW).unwrap()
-    });
+    let started = world.start_code(30, HOME);
+    // 16 symbols in four groups.
+    assert_eq!(started.user_code.len(), 19);
+    assert_eq!(started.user_code.matches('-').count(), 3);
     world.with(|c| {
         let pending = enroll_poll(
             c,
@@ -491,14 +531,14 @@ fn code_flow_binds_the_node_to_the_approving_account_once() {
             enroll_poll(c, &world.server, &started.enroll_id, "pcp_wrong", NOW),
             Err(Error::NotFound)
         ));
-        let typed = started.user_code.to_lowercase().replace('-', " ");
-        let node = enroll_approve(c, &alice, &typed, NOW).unwrap();
+        // The short code, typed carelessly, from the node's network.
+        let typed = short(&started).to_lowercase().replace('-', " ");
+        let node = enroll_approve(c, &alice, &typed, &net(HOME), NOW).unwrap();
         assert_eq!(node.kind, DeviceKind::Node);
-        // The code is spent.
-        assert!(matches!(
-            enroll_approve(c, &alice, &started.user_code, NOW),
-            Err(Error::NotFound)
-        ));
+        // Typed again (a retried request): the same node, nothing new.
+        let again = enroll_approve(c, &alice, &started.user_code, &net(HOME), NOW).unwrap();
+        assert_eq!(again.id, node.id);
+        assert_eq!(devices::list_for_user(c, &alice.id).unwrap().len(), 1);
         let approved = enroll_poll(
             c,
             &world.server,
@@ -509,6 +549,7 @@ fn code_flow_binds_the_node_to_the_approving_account_once() {
         .unwrap();
         let credentials = approved.credentials.unwrap();
         assert_eq!(credentials.owner_name, "alice");
+        assert_eq!(credentials.device_id, node.id);
         assert_eq!(credentials.server_key, world.server.public());
         assert!(node_for_token(c, &credentials.token).unwrap().is_some());
         let again = enroll_poll(
@@ -521,6 +562,220 @@ fn code_flow_binds_the_node_to_the_approving_account_once() {
         .unwrap();
         assert!(again.credentials.is_none());
     });
+}
+
+#[test]
+fn a_short_code_counts_only_on_the_network_the_node_started_from() {
+    let world = World::new();
+    let alice = world.user("alice");
+    let mallory = world.user("mallory");
+
+    // IPv4: the same address only.
+    let started = world.start_code(30, HOME);
+    for elsewhere in [
+        "203.0.113.8",
+        "198.51.100.7",
+        "2001:db8::1",
+        "::ffff:203.0.113.8",
+    ] {
+        assert!(
+            matches!(
+                world.approve(&mallory, &short(&started), elsewhere),
+                Err(Error::DifferentNetwork)
+            ),
+            "{elsewhere}"
+        );
+    }
+    // Refusals leave the code to its owner.
+    assert_eq!(world.poll_status(&started), EnrollStatus::Pending);
+    let node = world.approve(&alice, &short(&started), HOME).unwrap();
+    assert_eq!(node_owner(&world, &node.id), alice.id);
+
+    // IPv6: the same /64, whatever the rest.
+    let started = world.start_code(31, "2001:db8:1:2::10");
+    assert!(matches!(
+        world.approve(&alice, &short(&started), "2001:db8:1:3::10"),
+        Err(Error::DifferentNetwork)
+    ));
+    assert!(matches!(
+        world.approve(&alice, &short(&started), "203.0.113.7"),
+        Err(Error::DifferentNetwork)
+    ));
+    world
+        .approve(&alice, &short(&started), "2001:db8:1:2:aaaa:bbbb:cccc:dddd")
+        .unwrap();
+
+    // IPv4 written as IPv6 (a socket bound to [::]) is that IPv4 address,
+    // on either side.
+    let started = world.start_code(32, "::ffff:198.51.100.20");
+    assert!(matches!(
+        world.approve(&alice, &short(&started), "198.51.100.21"),
+        Err(Error::DifferentNetwork)
+    ));
+    world
+        .approve(&alice, &short(&started), "198.51.100.20")
+        .unwrap();
+    let started = world.start_code(33, "198.51.100.30");
+    world
+        .approve(&alice, &short(&started), "::ffff:198.51.100.30")
+        .unwrap();
+}
+
+fn node_owner(world: &World, node_id: &str) -> String {
+    world.with(|c| devices::by_id(c, node_id).unwrap().unwrap().user_id)
+}
+
+#[test]
+fn the_full_code_counts_from_anywhere_and_only_when_every_symbol_is_right() {
+    let world = World::new();
+    let alice = world.user("alice");
+    let started = world.start_code(30, HOME);
+    let full = started.user_code.clone();
+    // One symbol off, anywhere in the second half or the first: not found,
+    // like a code that does not exist.
+    for position in [0, 10, 18] {
+        let mut wrong: Vec<char> = full.chars().collect();
+        wrong[position] = if wrong[position] == 'A' { 'B' } else { 'A' };
+        let wrong: String = wrong.into_iter().collect();
+        assert!(
+            matches!(
+                world.approve(&alice, &wrong, "198.51.100.7"),
+                Err(Error::NotFound)
+            ),
+            "{wrong}"
+        );
+        // Not even from the node's own network.
+        assert!(matches!(
+            world.approve(&alice, &wrong, HOME),
+            Err(Error::NotFound)
+        ));
+    }
+    // Neither 8 nor 16 symbols: not found.
+    for odd in ["", &full[..4], &full[..14], &format!("{full}X")] {
+        assert!(
+            matches!(world.approve(&alice, odd, HOME), Err(Error::NotFound)),
+            "{odd}"
+        );
+    }
+    assert_eq!(world.poll_status(&started), EnrollStatus::Pending);
+    // The right one from another network, in lower case without dashes.
+    let typed = full.to_lowercase().replace('-', "");
+    let node = world.approve(&alice, &typed, "2001:db8:9::1").unwrap();
+    assert_eq!(node_owner(&world, &node.id), alice.id);
+    assert_eq!(world.poll_status(&started), EnrollStatus::Approved);
+}
+
+#[test]
+fn a_used_code_answers_its_account_and_tells_others_it_is_taken() {
+    let world = World::new();
+    let alice = world.user("alice");
+    let bob = world.user("bob");
+    let started = world.start_code(30, HOME);
+    let node = world.approve(&alice, &short(&started), HOME).unwrap();
+    // The network is forgotten once the code is approved.
+    let origin = world.with(|c| {
+        enroll::by_id(c, &started.enroll_id)
+            .unwrap()
+            .unwrap()
+            .origin_network
+    });
+    assert_eq!(origin, None);
+
+    // Alice again, in any form and from anywhere: the same node.
+    for (code, address) in [
+        (short(&started), HOME),
+        (short(&started), "198.51.100.7"),
+        (started.user_code.clone(), "198.51.100.7"),
+    ] {
+        assert_eq!(world.approve(&alice, &code, address).unwrap().id, node.id);
+    }
+    // Bob, with either form, even from the node's network: taken.
+    for (code, address) in [
+        (short(&started), HOME),
+        (short(&started), "198.51.100.7"),
+        (started.user_code.clone(), "198.51.100.7"),
+    ] {
+        assert!(
+            matches!(world.approve(&bob, &code, address), Err(Error::CodeUsed)),
+            "{code} {address}"
+        );
+    }
+    // A wrong full code says nothing about it.
+    let mut wrong = started.user_code.clone();
+    wrong.replace_range(18.., if wrong.ends_with('A') { "B" } else { "A" });
+    assert!(matches!(
+        world.approve(&bob, &wrong, HOME),
+        Err(Error::NotFound)
+    ));
+    // Still so after the node collected its credentials.
+    let credentials = world.with(|c| {
+        enroll_poll(
+            c,
+            &world.server,
+            &started.enroll_id,
+            &started.poll_secret,
+            NOW + 2,
+        )
+        .unwrap()
+        .credentials
+        .unwrap()
+    });
+    assert_eq!(credentials.owner_name, "alice");
+    assert!(matches!(
+        world.approve(&bob, &short(&started), HOME),
+        Err(Error::CodeUsed)
+    ));
+    assert_eq!(
+        world.approve(&alice, &short(&started), HOME).unwrap().id,
+        node.id
+    );
+    // Once Alice removed the node, the code has nothing left to give her.
+    world.with(|c| remove_device(c, &alice, &node.id, NOW + 3).unwrap());
+    assert!(matches!(
+        world.approve(&alice, &short(&started), HOME),
+        Err(Error::NotFound)
+    ));
+    // After the code expired, it is unknown to everyone. Expired enrollments
+    // are kept an hour longer, then deleted.
+    let expired = started.expires_at;
+    world.with(|c| {
+        for user in [&alice, &bob] {
+            assert!(matches!(
+                enroll_approve(c, user, &short(&started), &net(HOME), expired),
+                Err(Error::NotFound)
+            ));
+        }
+        assert_eq!(enroll::prune(c, expired + 3599).unwrap(), 0);
+        assert_eq!(enroll::prune(c, expired + 3600).unwrap(), 1);
+    });
+}
+
+#[test]
+fn enrollments_from_before_the_upgrade_need_a_new_code() {
+    let world = World::new();
+    let alice = world.user("alice");
+    let started = world.start_code(30, HOME);
+    // As a version 4 server stored it: the hash of 8 symbols, no full code
+    // and no network.
+    world.with(|c| {
+        c.execute(
+            "UPDATE enrollments SET full_code_hash = NULL, origin_network = NULL WHERE id = ?1",
+            [&started.enroll_id],
+        )
+        .unwrap();
+    });
+    // Its short code counts from no network, and it has no full code.
+    for address in [HOME, "198.51.100.7"] {
+        assert!(matches!(
+            world.approve(&alice, &short(&started), address),
+            Err(Error::DifferentNetwork)
+        ));
+        assert!(matches!(
+            world.approve(&alice, &started.user_code, address),
+            Err(Error::NotFound)
+        ));
+    }
+    assert_eq!(world.poll_status(&started), EnrollStatus::Pending);
 }
 
 #[test]

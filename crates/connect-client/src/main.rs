@@ -53,7 +53,8 @@ enum Command {
     Logout,
     /// Nodes you own or that were shared with you.
     Nodes,
-    /// Approve the code a node shows, adding it to your account.
+    /// Approve the code a node shows, adding it to your account: its first
+    /// 8 symbols on the node's network, all 16 from anywhere.
     Approve {
         code: String,
     },

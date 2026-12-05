@@ -64,6 +64,9 @@ pub struct AppState {
     pub global_code_limiter: AttemptLimiter,
     /// Device registrations per account.
     pub device_limiter: AttemptLimiter,
+    /// Keys the networks pending enrollments remember (see
+    /// [`crate::store::enroll::NetworkKey`]); made afresh at every start.
+    pub enroll_networks: crate::store::enroll::NetworkKey,
     /// Header naming the client address when behind a reverse proxy.
     pub client_ip_header: Option<axum::http::HeaderName>,
     /// Proxies skipped from the end of that header (see `ApiConfig`).
@@ -98,7 +101,7 @@ impl AppState {
         relays: RelayDirectory,
         access_changed: Arc<Notify>,
         settings: ApiSettings,
-    ) -> Self {
+    ) -> crate::error::Result<Self> {
         let ApiSettings {
             admin_api,
             web_console,
@@ -106,7 +109,7 @@ impl AppState {
             trusted_proxies,
             identity_providers,
         } = settings;
-        Self {
+        Ok(Self {
             store,
             server_key,
             relays,
@@ -117,11 +120,12 @@ impl AppState {
             code_limiter: AttemptLimiter::new(10, Duration::from_secs(600)),
             global_code_limiter: AttemptLimiter::new(200, Duration::from_secs(600)),
             device_limiter: AttemptLimiter::new(20, Duration::from_secs(3600)),
+            enroll_networks: crate::store::enroll::NetworkKey::random()?,
             client_ip_header,
             trusted_proxies: Arc::new(trusted_proxies),
             identity_providers: Arc::new(identity_providers),
             access_changed,
-        }
+        })
     }
 }
 
@@ -252,6 +256,14 @@ impl IntoResponse for ApiError {
                 "rate_limited",
                 self.0.to_string(),
             ),
+            // The code may well be right; it is the place it was typed in
+            // that is not allowed to use it.
+            Error::DifferentNetwork => (
+                StatusCode::FORBIDDEN,
+                "different_network",
+                self.0.to_string(),
+            ),
+            Error::CodeUsed => (StatusCode::CONFLICT, "code_used", self.0.to_string()),
             Error::Db(_) | Error::Internal(_) => {
                 error!(error = %self.0, "request failed");
                 (
@@ -312,6 +324,11 @@ pub(crate) fn bearer<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str
 /// reverse proxy) the last address in that header, which the proxy appended,
 /// skipping addresses of the further proxies in `trusted_proxies`.
 fn client_address(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> String {
+    client_ip(state, headers, peer).to_string()
+}
+
+/// [`client_address`] as an address.
+fn client_ip(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
     let forwarded = state.client_ip_header.as_ref().and_then(|name| {
         let chain: Vec<IpAddr> = headers
             .get_all(name)
@@ -322,7 +339,7 @@ fn client_address(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> St
             .collect();
         forwarded_client(&chain, &state.trusted_proxies)
     });
-    forwarded.unwrap_or_else(|| peer.ip()).to_string()
+    forwarded.unwrap_or_else(|| peer.ip())
 }
 
 /// The last address of a forwarding chain that is not one of our own
@@ -727,12 +744,16 @@ async fn enroll_challenge(State(state): Shared) -> AppResult<Json<Challenge>> {
 
 async fn enroll_start(
     State(state): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<EnrollStart>,
 ) -> AppResult<Json<EnrollStarted>> {
+    // The network the node is on, against which its short code is checked.
+    let network = state.enroll_networks.tag(client_ip(&state, &headers, peer));
     Ok(Json(
         state
             .store
-            .call(move |c| ops::enroll_start(c, &body, unix_now()))
+            .call(move |c| ops::enroll_start(c, &body, &network, unix_now()))
             .await?,
     ))
 }
@@ -759,16 +780,19 @@ async fn enroll_approve(
     SessionUser(user): SessionUser,
     ApiJson(body): ApiJson<EnrollApprove>,
 ) -> AppResult<Json<DeviceView>> {
-    // Codes are short: neither one account, nor one address, nor everyone
-    // together may sweep them. Attempts count before the lookup.
-    let address = client_address(&state, &headers, peer);
+    // Short codes are short: neither one account, nor one address, nor
+    // everyone together may sweep them. Attempts count before the lookup,
+    // whatever the length of the code; only successes are given back.
+    let ip = client_ip(&state, &headers, peer);
+    let address = ip.to_string();
+    let network = state.enroll_networks.tag(ip);
     state.code_limiter.attempt(&user.id)?;
     state.address_limiter.attempt(&address)?;
     state.global_code_limiter.attempt(GLOBAL_CODE_FAILURES)?;
     let user_id = user.id.clone();
     let result = state
         .store
-        .call(move |c| ops::enroll_approve(c, &user, &body.user_code, unix_now()))
+        .call(move |c| ops::enroll_approve(c, &user, &body.user_code, &network, unix_now()))
         .await;
     if result.is_ok() {
         state.code_limiter.refund(&user_id);

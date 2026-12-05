@@ -9,6 +9,8 @@ use palveni_connect_node::control::ControlClient;
 use palveni_connect_node::enroll::{self, EnrollMethod, SavedNode};
 use palveni_connect_node::lock::LockState;
 use palveni_connect_node::{Node, NodeOptions};
+use palveni_connect_proto::api::EnrollStarted;
+use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::lock::{
     FIRST_LOCK_WINDOW_SECS, check_key_count, fingerprint, parse_keys,
 };
@@ -85,6 +87,14 @@ async fn main() -> anyhow::Result<()> {
                 "Enrolled into the account of {}. Start the node with `palveni-node run`.",
                 saved.credentials.owner_name
             );
+            if saved.enrolled_with == Some(EnrollMethod::Code) {
+                println!(
+                    "If that is not your account, someone else entered this node's code first: \
+                     delete {} and {}, then enroll again.",
+                    config.key_path().display(),
+                    config.credentials_path().display()
+                );
+            }
             if saved.first_lock_until().is_some() {
                 println!(
                     "Within the next {} minutes, the app can lock this node so that only your \
@@ -218,17 +228,7 @@ async fn enroll(
     };
     let credentials = match key {
         Some(key) => enroll::with_key(&control, identity, &name, key).await?,
-        None => {
-            enroll::with_code(&control, identity, &name, |started| {
-                println!();
-                println!("  To add this node to your account, open the app and enter:");
-                println!();
-                println!("      {}", started.user_code);
-                println!();
-                println!("  Waiting for approval…");
-            })
-            .await?
-        }
+        None => enroll::with_code(&control, identity, &name, show_code).await?,
     };
     if let Some(expected) = config.server_key
         && credentials.server_key != expected
@@ -246,7 +246,44 @@ async fn enroll(
         enrolled_with: Some(method),
     };
     saved.save(&path)?;
+    // Also in the log of a node that enrolled at its first start, so its
+    // owner can check whose account it joined.
+    tracing::info!(
+        account = %saved.credentials.owner_name,
+        node = %identity.public(),
+        "joined an account"
+    );
     Ok(saved)
+}
+
+/// Shows the code to type into the app. A full code (16 symbols) comes with
+/// its first 8, which are enough on this node's own network; an older
+/// control server hands out 8 symbols, which are shown as they are.
+fn show_code(started: &EnrollStarted) {
+    let minutes = started.expires_at.saturating_sub(unix_now()).div_ceil(60);
+    println!();
+    match EnrollCode::parse(&started.user_code) {
+        Some(code) if code.is_full() => {
+            println!("  To add this node to your account, open the app and enter its code.");
+            println!();
+            println!("  On the same network as this node, the first 8 symbols are enough:");
+            println!();
+            println!("      {}", code.short());
+            println!();
+            println!("  Anywhere else, enter the full code:");
+            println!();
+            println!("      {}", code.as_str());
+            println!();
+            println!("  Whoever enters the full code first gets this node: keep it to yourself.");
+        }
+        _ => {
+            println!("  To add this node to your account, open the app and enter:");
+            println!();
+            println!("      {}", started.user_code);
+        }
+    }
+    println!();
+    println!("  The code is valid for {minutes} minutes. Waiting for approval…");
 }
 
 async fn run(

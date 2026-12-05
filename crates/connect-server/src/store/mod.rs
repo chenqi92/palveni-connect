@@ -35,7 +35,9 @@ use crate::error::{Error, Result};
 /// node and wipes the network addresses earlier versions stored (see
 /// [`TO_VERSION_3`]). Version 4 added the internal API's service tokens and
 /// records who made a change without an account here (see [`TO_VERSION_4`]).
-pub const SCHEMA_VERSION: i64 = 4;
+/// Version 5 gave enrollments a full code next to the short one, and the
+/// network the node started from (see [`TO_VERSION_5`]).
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The current schema. Every statement is idempotent: it creates what an
 /// existing database lacks once its tables were brought up to date by the
@@ -117,7 +119,9 @@ CREATE TABLE IF NOT EXISTS enrollments (
     user_id          TEXT REFERENCES users(id) ON DELETE CASCADE,
     device_id        TEXT,
     created_at       INTEGER NOT NULL,
-    expires_at       INTEGER NOT NULL
+    expires_at       INTEGER NOT NULL,
+    full_code_hash   TEXT,
+    origin_network   TEXT
 );
 CREATE TABLE IF NOT EXISTS enroll_keys (
     key_hash   TEXT PRIMARY KEY,
@@ -297,6 +301,18 @@ const TO_VERSION_4: &str = r"
 ALTER TABLE audit ADD COLUMN actor TEXT;
 ";
 
+/// Version 4 to 5: the code a node shows grew from 8 to 16 symbols.
+/// `user_code` keeps the hash of the first 8, the short code, which finds the
+/// enrollment (and which is all that earlier enrollments have);
+/// `full_code_hash` holds the hash of all 16. `origin_network` is a keyed
+/// hash of the network the node started from, against which a short code is
+/// checked (see `enroll::NetworkKey`). Earlier enrollments have neither, so
+/// their short code counts from no network; they expire within minutes.
+const TO_VERSION_5: &str = r"
+ALTER TABLE enrollments ADD COLUMN full_code_hash TEXT;
+ALTER TABLE enrollments ADD COLUMN origin_network TEXT;
+";
+
 /// Brings the schema up to [`SCHEMA_VERSION`] in one transaction, so a
 /// failed step leaves the database as it was. `PRAGMA user_version` says
 /// which steps an existing database still needs; a database that has tables
@@ -335,6 +351,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if (1..=3).contains(&version) {
         tx.execute_batch(TO_VERSION_4)?;
     }
+    if (1..=4).contains(&version) {
+        tx.execute_batch(TO_VERSION_5)?;
+    }
     tx.execute_batch(SCHEMA)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -350,7 +369,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 /// Creates the database file readable only by its owner (SQLite gives the
 /// WAL and shared-memory files the same mode). It holds password hashes and
-/// pending enrollments (and no network addresses of nodes).
+/// pending enrollments (and no network addresses of nodes: of the network a
+/// pending enrollment started from, only a hash under a key that never leaves
+/// the server's memory).
 fn restrict_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
