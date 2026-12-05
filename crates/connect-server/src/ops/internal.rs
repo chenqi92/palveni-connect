@@ -1,6 +1,7 @@
 //! What the internal API does (see [`crate::internal_api`]): the accounts of
-//! an identity provider's users, the live relay figures and the data-relay
-//! switch, for the operator's own systems on the private network.
+//! an identity provider's users, by identity or by account (see
+//! [`list_accounts`]), the live relay figures and the data-relay switch, for the
+//! operator's own systems on the private network.
 //!
 //! Views of accounts carry names, platforms, times and service names, never
 //! network addresses, tokens or keys.
@@ -20,8 +21,20 @@ use crate::store::internal_tokens::{self, InternalToken};
 use crate::store::relay_status::{self, RelayStatus};
 use crate::store::{AuditActor, audit, audit_by, identities, settings, users, views};
 
+mod accounts;
+
+pub use accounts::{
+    AccountIdentity, AccountPage, AccountPatch, AccountQuery, AccountRemoval, AccountSummary,
+    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MAX_SEARCH_CHARS, account, list_accounts, patch_account,
+    remove_account,
+};
+
 /// The most characters kept of `X-Palveni-Actor`.
 pub const MAX_SITE_ACTOR_CHARS: usize = 64;
+
+/// Why the internal API leaves an administrator account alone.
+const ADMINISTRATORS_ON_SERVER_ONLY: &str =
+    "administrator accounts are changed on the server itself only";
 
 /// `GET /internal/v1/identities/{provider}/{subject}`, and the answer to
 /// `PUT` and `PATCH` there.
@@ -316,9 +329,7 @@ pub fn patch_identity(
     let link = identities::get(c, provider, subject)?.ok_or(Error::NotFound)?;
     let user = users::by_id(c, &link.user_id)?.ok_or(Error::NotFound)?;
     if user.is_admin {
-        return Err(Error::forbidden(
-            "administrator accounts are changed on the server itself only",
-        ));
+        return Err(Error::forbidden(ADMINISTRATORS_ON_SERVER_ONLY));
     }
     if *patch != IdentityPatch::default() {
         let changes = AdminUserPatch {
@@ -349,9 +360,7 @@ pub fn remove_identity(
     let link = identities::get(&tx, provider, subject)?.ok_or(Error::NotFound)?;
     let user = users::by_id(&tx, &link.user_id)?.ok_or(Error::NotFound)?;
     if user.is_admin {
-        return Err(Error::forbidden(
-            "administrator accounts are changed on the server itself only",
-        ));
+        return Err(Error::forbidden(ADMINISTRATORS_ON_SERVER_ONLY));
     }
     let only_way_in = user.password_hash == super::identities::NO_PASSWORD
         && identities::list_for_user(&tx, &user.id)?.len() <= 1;

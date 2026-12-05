@@ -1,6 +1,7 @@
 //! Accounts.
 
 use palveni_connect_proto::api::{AdminUserView, DataRelayMode};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{Error, Result, conflict_on_unique};
@@ -49,11 +50,12 @@ impl User {
     }
 }
 
-/// Accounts with their channel's name and relay grant.
-const SELECT: &str = "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled,
+/// Accounts with their channel's name and relay grant: the columns
+/// [`from_row`] reads, from [`FROM`].
+const COLUMNS: &str = "u.id, u.username, u.password_hash, u.is_admin, u.disabled,
         u.channel_id, ch.name, COALESCE(ch.data_relay = 1 AND ch.disabled = 0, 0),
-        u.data_relay_mode, u.created_at
-    FROM users u LEFT JOIN channels ch ON ch.id = u.channel_id";
+        u.data_relay_mode, u.created_at";
+const FROM: &str = "FROM users u LEFT JOIN channels ch ON ch.id = u.channel_id";
 
 fn mode_from_sql(index: usize, text: &str) -> rusqlite::Result<DataRelayMode> {
     DataRelayMode::parse(text).ok_or_else(|| {
@@ -135,15 +137,17 @@ pub fn insert_in(
 }
 
 pub fn by_id(c: &Connection, id: &str) -> Result<Option<User>> {
-    Ok(
-        c.query_row(&format!("{SELECT} WHERE u.id = ?1"), [id], from_row)
-            .optional()?,
+    Ok(c.query_row(
+        &format!("SELECT {COLUMNS} {FROM} WHERE u.id = ?1"),
+        [id],
+        from_row,
     )
+    .optional()?)
 }
 
 pub fn by_name(c: &Connection, username: &str) -> Result<Option<User>> {
     Ok(c.query_row(
-        &format!("{SELECT} WHERE u.username = ?1"),
+        &format!("SELECT {COLUMNS} {FROM} WHERE u.username = ?1"),
         [username],
         from_row,
     )
@@ -151,11 +155,120 @@ pub fn by_name(c: &Connection, username: &str) -> Result<Option<User>> {
 }
 
 pub fn list(c: &Connection) -> Result<Vec<User>> {
-    let mut statement = c.prepare(&format!("{SELECT} ORDER BY u.created_at, u.id"))?;
+    let mut statement = c.prepare(&format!(
+        "SELECT {COLUMNS} {FROM} ORDER BY u.created_at, u.id"
+    ))?;
     let users = statement
         .query_map([], from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(users)
+}
+
+/// An account in a [`page`], with figures about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub user: User,
+    /// App installs.
+    pub clients: u64,
+    /// Home nodes.
+    pub nodes: u64,
+    /// The account's latest activity: one of its app installs was issued a
+    /// grant, one of its nodes synced, or it signed in with an identity.
+    pub last_seen_at: Option<u64>,
+}
+
+/// Which accounts [`page`] returns.
+#[derive(Debug, Clone, Default)]
+pub struct PageQuery<'a> {
+    /// Only accounts linked to an identity at one of these providers; none
+    /// at all when it is empty.
+    pub providers: &'a [String],
+    /// Only this account.
+    pub id: Option<&'a str>,
+    /// Only accounts in this channel (by name, case ignored).
+    pub channel: Option<&'a str>,
+    /// Only accounts whose username contains this text (ASCII case ignored),
+    /// whose id is this text, or with an identity at one of `providers`
+    /// whose subject is this text.
+    pub text: Option<&'a str>,
+    /// Only accounts after this one (creation time and id) in the order.
+    pub after: Option<(u64, &'a str)>,
+    pub limit: usize,
+}
+
+/// Accounts newest first: by creation time, then by id, both descending,
+/// so a page can continue after its last account even when accounts are
+/// added or removed in between.
+pub fn page(c: &Connection, query: &PageQuery<'_>) -> Result<Vec<Listed>> {
+    if query.providers.is_empty() || query.limit == 0 {
+        return Ok(Vec::new());
+    }
+    // ?1-?7 are the filters below; the providers follow.
+    let providers = (0..query.providers.len())
+        .map(|index| format!("?{}", index + 8))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {COLUMNS},
+            (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.kind = 'client'),
+            (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.kind = 'node'),
+            (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.user_id = u.id),
+            (SELECT MAX(e.last_seen_at) FROM external_identities e WHERE e.user_id = u.id)
+         {FROM}
+         WHERE EXISTS (SELECT 1 FROM external_identities e
+                       WHERE e.user_id = u.id AND e.provider IN ({providers}))
+           AND (?1 IS NULL OR u.id = ?1)
+           AND (?2 IS NULL OR ch.name = ?2)
+           AND (?3 IS NULL OR u.username LIKE ?4 ESCAPE '\\' OR u.id = ?3
+                OR EXISTS (SELECT 1 FROM external_identities e
+                           WHERE e.user_id = u.id AND e.subject = ?3
+                             AND e.provider IN ({providers})))
+           AND (?5 IS NULL OR u.created_at < ?5 OR (u.created_at = ?5 AND u.id < ?6))
+         ORDER BY u.created_at DESC, u.id DESC
+         LIMIT ?7"
+    );
+    let text =
+        |value: Option<&str>| value.map_or(Value::Null, |value| Value::Text(value.to_owned()));
+    let mut values = vec![
+        text(query.id),
+        text(query.channel),
+        text(query.text),
+        text(query.text.map(like_pattern).as_deref()),
+        query.after.map_or(Value::Null, |(created_at, _)| {
+            Value::Integer(i64::try_from(created_at).unwrap_or(i64::MAX))
+        }),
+        text(query.after.map(|(_, id)| id)),
+        Value::Integer(i64::try_from(query.limit).unwrap_or(i64::MAX)),
+    ];
+    values.extend(query.providers.iter().cloned().map(Value::Text));
+    let mut statement = c.prepare(&sql)?;
+    let listed = statement
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            let devices_seen: Option<u64> = row.get(12)?;
+            let signed_in: Option<u64> = row.get(13)?;
+            Ok(Listed {
+                user: from_row(row)?,
+                clients: row.get(10)?,
+                nodes: row.get(11)?,
+                last_seen_at: devices_seen.max(signed_in),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(listed)
+}
+
+/// `%text%` for `LIKE … ESCAPE '\'`, with the text's own wildcards escaped.
+fn like_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
 }
 
 /// What [`update`] changes; `None` leaves a field as it is.

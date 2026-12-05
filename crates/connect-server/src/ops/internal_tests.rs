@@ -617,3 +617,384 @@ fn site_actors_are_sanitized_and_tokens_audited() {
     });
     assert_eq!(actions, ["internal_token.revoke", "internal_token.create"]);
 }
+
+// ------------------------------------------------------------- by account
+
+fn providers() -> Vec<String> {
+    vec!["primuse-ai".to_owned()]
+}
+
+fn provision_at(world: &World, provider: &IdentityProvider, subject: &str, at: u64) -> User {
+    world
+        .store
+        .call_blocking(|c| identities::provision(c, SITE, provider, subject, at))
+        .unwrap()
+        .0
+}
+
+fn list(world: &World, query: internal::AccountQuery) -> Result<internal::AccountPage> {
+    world
+        .store
+        .call_blocking(|c| internal::list_accounts(c, &providers(), &query))
+}
+
+fn query(limit: Option<u32>, cursor: Option<&str>) -> internal::AccountQuery {
+    internal::AccountQuery {
+        limit,
+        cursor: cursor.map(str::to_owned),
+        ..internal::AccountQuery::default()
+    }
+}
+
+fn names(page: &internal::AccountPage) -> Vec<&str> {
+    page.items.iter().map(|item| item.id.as_str()).collect()
+}
+
+fn patch_by_id(
+    world: &World,
+    id: &str,
+    patch: internal::AccountPatch,
+) -> Result<internal::AccountSummary> {
+    world
+        .store
+        .call_blocking(|c| internal::patch_account(c, SITE, &providers(), id, &patch, NOW + 50))
+}
+
+fn remove_by_id(world: &World, id: &str) -> Result<internal::AccountRemoval> {
+    world
+        .store
+        .call_blocking(|c| internal::remove_account(c, SITE, &providers(), id, NOW + 60))
+}
+
+#[test]
+fn accounts_are_listed_newest_first_a_page_at_a_time() {
+    let world = World::new();
+    create_channel(&world, "site", true);
+    let provider = site_provider(false, Some("site"));
+    // Five accounts of the provider, two of them created in the same second.
+    let first = provision_at(&world, &provider, "s1", NOW);
+    let second = provision_at(&world, &provider, "s2", NOW + 1);
+    let third = provision_at(&world, &provider, "s3", NOW + 2);
+    let fourth = provision_at(&world, &provider, "s4", NOW + 2);
+    let fifth = provision_at(&world, &provider, "s5", NOW + 3);
+    // Not listed: a password account, and one linked only to a provider that
+    // is not configured here.
+    world.user("alice");
+    let elsewhere = world.with(|c| users::insert(c, "bob", "x", false, NOW + 4).unwrap());
+    world.with(|c| identity_store::link(c, "elsewhere", "b-1", &elsewhere.id, NOW).unwrap());
+
+    let (later, earlier) = if third.id > fourth.id {
+        (&third, &fourth)
+    } else {
+        (&fourth, &third)
+    };
+    let everything = list(&world, query(None, None)).unwrap();
+    assert_eq!(
+        names(&everything),
+        [
+            fifth.id.as_str(),
+            later.id.as_str(),
+            earlier.id.as_str(),
+            second.id.as_str(),
+            first.id.as_str()
+        ]
+    );
+    assert_eq!(everything.next_cursor, None);
+
+    // Two at a time, through the same-second pair and to the end.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = list(&world, query(Some(2), cursor.as_deref())).unwrap();
+        pages += 1;
+        assert!(page.items.len() <= 2);
+        seen.extend(page.items.iter().map(|item| item.id.clone()));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, names(&everything));
+    // A page that ends exactly at the last account says so.
+    let exact = list(&world, query(Some(5), None)).unwrap();
+    assert_eq!(exact.items.len(), 5);
+    assert_eq!(exact.next_cursor, None);
+
+    // A cursor keeps working when its account is gone in the meantime.
+    let page = list(&world, query(Some(2), None)).unwrap();
+    remove_by_id(&world, later.id.as_str()).unwrap();
+    let rest = list(&world, query(Some(10), page.next_cursor.as_deref())).unwrap();
+    assert_eq!(
+        names(&rest),
+        [earlier.id.as_str(), second.id.as_str(), first.id.as_str()]
+    );
+
+    // What an entry says.
+    exchange(&world, &provider, "s1", "t1", None).unwrap();
+    world.client(&first, 71);
+    world.node(&first, 72);
+    switch_data_relay(&world, true);
+    let item = list(&world, query(None, None))
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == first.id)
+        .unwrap();
+    assert_eq!(item.username, first.username);
+    assert_eq!(item.channel.as_deref(), Some("site"));
+    assert_eq!(item.created_at, NOW);
+    // The sign-in (NOW + 10) is later than the node's sync (NOW).
+    assert_eq!(item.last_seen_at, Some(NOW + 10));
+    assert_eq!((item.devices, item.nodes), (1, 1));
+    assert_eq!(item.data_relay_mode, DataRelayMode::Inherit);
+    assert!(item.data_relay_effective, "the channel grants it");
+    assert!(!item.disabled && !item.is_admin);
+    assert_eq!(
+        item.identities,
+        [internal::AccountIdentity {
+            provider: "primuse-ai".into(),
+            subject: "s1".into(),
+        }]
+    );
+    let never = list(&world, query(None, None))
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == second.id)
+        .unwrap();
+    assert_eq!(never.last_seen_at, None);
+    assert_eq!((never.devices, never.nodes), (0, 0));
+    // Identities at other providers stay out of it; administrators are in.
+    world.with(|c| identity_store::link(c, "elsewhere", "f-1", &fifth.id, NOW).unwrap());
+    world.with(|c| {
+        users::update(
+            c,
+            &fifth.id,
+            &users::Changes {
+                is_admin: Some(true),
+                ..users::Changes::default()
+            },
+        )
+        .unwrap()
+    });
+    let admin = world
+        .with(|c| internal::account(c, &providers(), &fifth.id))
+        .unwrap();
+    assert!(admin.is_admin);
+    assert_eq!(admin.identities.len(), 1);
+    // No keys, relay URLs or addresses anywhere in it.
+    let json = serde_json::to_string(&item).unwrap();
+    for leak in ["endpoint", ".test", "192.168", "token", "Key", "password"] {
+        assert!(!json.contains(leak), "{leak} in {json}");
+    }
+    // Without configured providers, there is nothing to list.
+    let none = world
+        .with(|c| internal::list_accounts(c, &[], &query(None, None)))
+        .unwrap();
+    assert!(none.items.is_empty() && none.next_cursor.is_none());
+}
+
+#[test]
+fn accounts_are_found_by_channel_and_text() {
+    let world = World::new();
+    create_channel(&world, "site", false);
+    create_channel(&world, "viozi", false);
+    let mut provider = site_provider(false, Some("site"));
+    provider.app_channels = [("viozi".to_owned(), "viozi".to_owned())].into();
+    let in_site = provision_at(&world, &provider, "user-1", NOW);
+    let in_viozi = world
+        .store
+        .call_blocking(|c| {
+            let mut claims = ticket_claims("user-2", "t1", None);
+            claims.app = Some("viozi".into());
+            let mut signup = provider.clone();
+            signup.allow_signup = true;
+            identities::exchange(c, &signup, &claims, NOW + 1)
+        })
+        .unwrap()
+        .user;
+    let search = |channel: Option<&str>, q: Option<&str>| {
+        let page = list(
+            &world,
+            internal::AccountQuery {
+                channel: channel.map(str::to_owned),
+                q: q.map(str::to_owned),
+                ..internal::AccountQuery::default()
+            },
+        )
+        .unwrap();
+        page.items
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search(Some("viozi"), None), [in_viozi.id.as_str()]);
+    assert_eq!(search(Some("Site"), None), [in_site.id.as_str()]);
+    assert!(search(Some("nowhere"), None).is_empty());
+    // Empty values count as absent.
+    assert_eq!(search(Some(" "), Some("")).len(), 2);
+    // Part of the username (of its hash), any case; the whole id; the
+    // whole subject.
+    let hash = in_site.username.rsplit('-').next().unwrap();
+    let part = &hash[2..8].to_ascii_uppercase();
+    assert_eq!(search(None, Some(part)), [in_site.id.as_str()]);
+    assert_eq!(search(None, Some(&in_viozi.id)), [in_viozi.id.as_str()]);
+    assert_eq!(search(None, Some("user-2")), [in_viozi.id.as_str()]);
+    assert!(search(None, Some("user-")).is_empty());
+    // Wildcards are taken literally.
+    assert!(search(None, Some("%")).is_empty());
+    assert!(search(None, Some("_")).is_empty());
+    assert_eq!(
+        search(Some("viozi"), Some("user-2")),
+        [in_viozi.id.as_str()]
+    );
+    assert!(search(Some("site"), Some("user-2")).is_empty());
+
+    // Requests that make no sense are refused.
+    for bad in [
+        query(Some(0), None),
+        query(Some(internal::MAX_PAGE_SIZE + 1), None),
+        query(None, Some("not a cursor")),
+        query(None, Some("bm90LWEtY3Vyc29y")),
+        internal::AccountQuery {
+            q: Some("x".repeat(internal::MAX_SEARCH_CHARS + 1)),
+            ..internal::AccountQuery::default()
+        },
+    ] {
+        assert!(
+            matches!(list(&world, bad.clone()), Err(Error::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    assert!(list(&world, query(Some(internal::MAX_PAGE_SIZE), None)).is_ok());
+}
+
+#[test]
+fn accounts_change_and_go_by_id() {
+    let world = World::new();
+    create_channel(&world, "site", false);
+    let provider = site_provider(false, Some("site"));
+    let user = provision_at(&world, &provider, "21", NOW);
+    let session = exchange(&world, &provider, "21", "t1", None).unwrap();
+    let (phone_key, _) = world.client(&user, 81);
+    let (node_key, node) = world.node(&user, 82);
+    let other = provision_at(&world, &provider, "22", NOW);
+    let (other_phone_key, _) = world.client(&other, 83);
+
+    // The same changes as through the identity, audited the same way.
+    let granted = patch_by_id(
+        &world,
+        &user.id,
+        internal::AccountPatch {
+            data_relay_mode: Some(DataRelayMode::On),
+            ..internal::AccountPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(granted.data_relay_mode, DataRelayMode::On);
+    assert!(!granted.data_relay_effective, "the operator switch is off");
+    assert_eq!(
+        account(&world, &provider, "21").data_relay_mode,
+        DataRelayMode::On
+    );
+    let entry = world.with(|c| recent_audit(c, 1).unwrap().remove(0));
+    assert_eq!(entry.action, "user.patch");
+    assert_eq!(
+        entry.actor.as_deref(),
+        Some("internal:palveni-site/admin-7")
+    );
+    let disabled = patch_by_id(
+        &world,
+        &user.id,
+        internal::AccountPatch {
+            disabled: Some(true),
+            ..internal::AccountPatch::default()
+        },
+    )
+    .unwrap();
+    assert!(disabled.disabled);
+    assert!(
+        world
+            .with(|c| sessions::user_for(c, &session.token, NOW + 51).unwrap())
+            .is_none()
+    );
+    // An empty patch changes nothing and records nothing.
+    let before = world.with(|c| recent_audit(c, 100).unwrap().len());
+    patch_by_id(&world, &user.id, internal::AccountPatch::default()).unwrap();
+    assert_eq!(world.with(|c| recent_audit(c, 100).unwrap().len()), before);
+
+    // Out of reach: unknown ids, accounts without an identity at a
+    // configured provider, and (refused) administrators.
+    let alice = world.user("alice");
+    let root = world.with(|c| users::insert(c, "root", "x", true, NOW).unwrap());
+    world.with(|c| identity_store::link(c, &provider.id, "root-at-site", &root.id, NOW).unwrap());
+    for id in ["u_nobody", alice.id.as_str()] {
+        assert!(matches!(
+            world.with(|c| internal::account(c, &providers(), id)),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            patch_by_id(&world, id, internal::AccountPatch::default()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(remove_by_id(&world, id), Err(Error::NotFound)));
+    }
+    let disable = internal::AccountPatch {
+        disabled: Some(true),
+        ..internal::AccountPatch::default()
+    };
+    assert!(matches!(
+        patch_by_id(&world, &root.id, disable),
+        Err(Error::Forbidden(_))
+    ));
+    assert!(matches!(
+        remove_by_id(&world, &root.id),
+        Err(Error::Forbidden(_))
+    ));
+    assert!(!world.reload(&root).disabled);
+
+    // Deleting takes the whole account, disabled or not, and its devices
+    // and nodes lose the relays at once; the other account keeps them.
+    let removal = remove_by_id(&world, &user.id).unwrap();
+    assert_eq!(removal.id, user.id);
+    assert_eq!(removal.username, user.username);
+    assert_eq!(removal.removed, Removed::Account);
+    world.with(|c| {
+        assert!(users::by_id(c, &user.id).unwrap().is_none());
+        assert!(
+            identity_store::get(c, &provider.id, "21")
+                .unwrap()
+                .is_none()
+        );
+        assert!(node_for_token(c, &node.token).unwrap().is_none());
+        let entry = recent_audit(c, 1).unwrap().remove(0);
+        assert_eq!(entry.action, "user.delete");
+        assert_eq!(
+            entry.actor.as_deref(),
+            Some("internal:palveni-site/admin-7")
+        );
+        assert_eq!(entry.detail.as_deref(), Some(user.id.as_str()));
+    });
+    assert!(!world.admit(RelayTier::Signal, &phone_key));
+    assert!(!world.admit(RelayTier::Signal, &node_key));
+    assert!(world.admit(RelayTier::Signal, &other_phone_key));
+    assert!(matches!(
+        remove_by_id(&world, &user.id),
+        Err(Error::NotFound)
+    ));
+
+    // An account with a password and a linked identity goes as a whole too
+    // (removing the identity would only unlink it).
+    world.with(|c| identity_store::link(c, &provider.id, "23", &alice.id, NOW).unwrap());
+    assert_eq!(
+        remove_by_id(&world, &alice.id).unwrap().removed,
+        Removed::Account
+    );
+    assert!(
+        world
+            .with(|c| users::by_id(c, &alice.id).unwrap())
+            .is_none()
+    );
+}

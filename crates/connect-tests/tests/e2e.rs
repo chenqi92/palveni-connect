@@ -741,6 +741,7 @@ async fn primuse_ai_tickets_sign_people_in_over_http() {
             allow_signup: true,
             relay_from_ticket: true,
             channel: None,
+            app_channels: Default::default(),
         }],
         internal: None,
     };

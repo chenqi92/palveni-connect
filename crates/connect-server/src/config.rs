@@ -29,6 +29,7 @@
 //! allow = ["10.0.0.0/24"]
 //! ```
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -126,6 +127,8 @@ impl InternalConfig {
 /// allow_signup = true        # create an account on first sign-in
 /// relay_from_ticket = true   # the ticket decides the data-relay mode
 /// channel = "primuse"        # new accounts join this registration channel
+/// # A provider that serves several apps: new accounts join their app's channel.
+/// app_channels = { primuse = "primuse", viozi = "viozi" }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,7 +159,18 @@ pub struct IdentityProvider {
     /// accounts sign in either way.
     #[serde(default)]
     pub channel: Option<String>,
+    /// Channels by app, for a provider whose tickets serve several apps:
+    /// keyed by the ticket's `app` claim, the registration channel (by name)
+    /// that a new account from a ticket for that app joins, with the same
+    /// rules as `channel`. A ticket without an `app`, or for an app not
+    /// listed, uses `channel`. Only new accounts are placed: existing ones
+    /// stay in their channel whatever their next ticket says.
+    #[serde(default)]
+    pub app_channels: BTreeMap<String, String>,
 }
+
+/// The most characters of an `app_channels` key (a ticket's `app` claim).
+pub const MAX_APP_CHARS: usize = 64;
 
 fn default_audience() -> String {
     "palveni-connect".to_owned()
@@ -165,6 +179,76 @@ fn default_audience() -> String {
 impl IdentityProvider {
     pub fn issuer(&self) -> &str {
         self.issuer.as_deref().unwrap_or(&self.id)
+    }
+
+    /// The registration channel (by name) a new account joins when its
+    /// first ticket names `app`: the app's channel in `app_channels`,
+    /// otherwise `channel`.
+    pub fn channel_for(&self, app: Option<&str>) -> Option<&str> {
+        app.and_then(|app| self.app_channels.get(app))
+            .or(self.channel.as_ref())
+            .map(String::as_str)
+    }
+
+    /// Every channel this provider names, `channel` first, each once.
+    pub fn channel_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for name in self
+            .channel
+            .iter()
+            .chain(self.app_channels.values())
+            .map(String::as_str)
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let ok = (1..=32).contains(&self.id.len())
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            anyhow::bail!(
+                "identity_provider id `{}` must be 1-32 lowercase letters, digits or '-'",
+                self.id
+            );
+        }
+        let valid_channel = |name: &str| {
+            crate::store::channels::normalize_name(name).is_ok_and(|normalized| normalized == name)
+        };
+        if let Some(channel) = &self.channel
+            && !valid_channel(channel)
+        {
+            anyhow::bail!(
+                "identity_provider `{}`: channel `{channel}` must be 2-32 lowercase letters, \
+                 digits or '-'",
+                self.id
+            );
+        }
+        for (app, channel) in &self.app_channels {
+            let app_ok = (1..=MAX_APP_CHARS).contains(&app.chars().count())
+                && app.bytes().all(|b| b.is_ascii_graphic());
+            if !app_ok {
+                anyhow::bail!(
+                    "identity_provider `{}`: app_channels key `{app}` must be the ticket's app \
+                     claim: 1-{MAX_APP_CHARS} visible ASCII characters",
+                    self.id
+                );
+            }
+            if !valid_channel(channel) {
+                anyhow::bail!(
+                    "identity_provider `{}`: app_channels.{app} = `{channel}` must be 2-32 \
+                     lowercase letters, digits or '-'",
+                    self.id
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -476,29 +560,9 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         let mut ids = std::collections::HashSet::new();
         for provider in &self.identity_providers {
-            let ok = (1..=32).contains(&provider.id.len())
-                && provider
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-            if !ok {
-                anyhow::bail!(
-                    "identity_provider id `{}` must be 1-32 lowercase letters, digits or '-'",
-                    provider.id
-                );
-            }
+            provider.validate()?;
             if !ids.insert(provider.id.as_str()) {
                 anyhow::bail!("identity_provider `{}` is listed twice", provider.id);
-            }
-            if let Some(channel) = &provider.channel
-                && !crate::store::channels::normalize_name(channel)
-                    .is_ok_and(|normalized| &normalized == channel)
-            {
-                anyhow::bail!(
-                    "identity_provider `{}`: channel `{channel}` must be 2-32 lowercase letters, \
-                     digits or '-'",
-                    provider.id
-                );
             }
         }
         if self.api.web && !self.api.admin {
@@ -593,6 +657,60 @@ mod tests {
         // Tickets leave the relay mode alone unless asked to.
         let config: Config = toml::from_str(&with("primuse")).unwrap();
         assert!(!config.identity_providers[0].relay_from_ticket);
+        assert!(config.identity_providers[0].app_channels.is_empty());
+    }
+
+    #[test]
+    fn identity_providers_map_apps_to_channels() {
+        let key = "7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2";
+        let with = |lines: &str| -> anyhow::Result<Config> {
+            let config: Config = toml::from_str(&format!(
+                "data_dir = \"/x\"\n[[identity_provider]]\nid = \"primuse-ai\"\n\
+                 public_key = \"{key}\"\nallow_signup = true\n{lines}"
+            ))?;
+            config.validate()?;
+            Ok(config)
+        };
+        let config = with(
+            "channel = \"primuse\"\n\
+             app_channels = { primuse = \"primuse\", viozi = \"viozi\", lineby = \"lineby\" }",
+        )
+        .unwrap();
+        let provider = &config.identity_providers[0];
+        assert_eq!(provider.channel_for(Some("viozi")), Some("viozi"));
+        assert_eq!(provider.channel_for(Some("lineby")), Some("lineby"));
+        // An app that is not listed, or no app at all: `channel`.
+        assert_eq!(provider.channel_for(Some("other")), Some("primuse"));
+        assert_eq!(provider.channel_for(None), Some("primuse"));
+        assert_eq!(provider.channel_names(), ["primuse", "lineby", "viozi"]);
+
+        // Without `channel`, unlisted apps join no channel.
+        let config = with("app_channels = { viozi = \"viozi\" }").unwrap();
+        let provider = &config.identity_providers[0];
+        assert_eq!(provider.channel_for(Some("viozi")), Some("viozi"));
+        assert_eq!(provider.channel_for(Some("primuse")), None);
+        assert_eq!(provider.channel_for(None), None);
+        // The table form works as well, and app ids keep their case.
+        let config =
+            with("[identity_provider.app_channels]\n\"com.example.App\" = \"apps\"").unwrap();
+        let provider = &config.identity_providers[0];
+        assert_eq!(provider.channel_for(Some("com.example.App")), Some("apps"));
+        assert_eq!(provider.channel_for(Some("com.example.app")), None);
+
+        for bad in [
+            "app_channels = { viozi = \"Viozi\" }",
+            "app_channels = { viozi = \"v\" }",
+            "app_channels = { viozi = \"ch_1\" }",
+            "app_channels = { \"\" = \"viozi\" }",
+            "app_channels = { \"has space\" = \"viozi\" }",
+            "app_channels = { viozi = 3 }",
+            "app_channels = [\"viozi\"]",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let long = "a".repeat(MAX_APP_CHARS);
+        assert!(with(&format!("app_channels = {{ {long} = \"viozi\" }}")).is_ok());
+        assert!(with(&format!("app_channels = {{ {long}a = \"viozi\" }}")).is_err());
     }
 
     /// `deploy/*.toml` with the optional lines this change documents

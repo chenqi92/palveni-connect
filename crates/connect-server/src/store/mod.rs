@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS users (
                     CHECK (data_relay_mode IN ('inherit', 'on', 'off'))
 );
 CREATE INDEX IF NOT EXISTS users_channel ON users(channel_id);
+CREATE INDEX IF NOT EXISTS users_created ON users(created_at, id);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -308,7 +309,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )));
     }
     if version == SCHEMA_VERSION {
-        // Tables added without a version bump (none so far) still appear.
+        // Tables and indexes added without a version bump (the index of
+        // accounts by creation time) still appear.
         conn.execute_batch(SCHEMA)?;
         return Ok(());
     }

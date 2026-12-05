@@ -2,7 +2,9 @@
 //! private network, such as its website: look up and change the accounts of
 //! the site's users (found by identity provider and subject), provision them
 //! ahead of their first sign-in, remove them when the person is gone at the
-//! site, read the live relay figures, and flip the data-relay switch.
+//! site, list the accounts of the configured identity providers and change
+//! or delete them by account id, read the live relay figures, and flip the
+//! data-relay switch.
 //!
 //! It exists only with an `[internal]` section in the configuration, on a
 //! listener of its own, never on the public API. Before any handler runs:
@@ -26,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -46,8 +48,8 @@ use crate::config::{IdentityProvider, InternalConfig};
 use crate::error::Error;
 use crate::ops::identities;
 use crate::ops::internal::{
-    self, IdentityAccount, IdentityPatch, IdentityRemoval, InternalStats, RelaySwitch,
-    RelaySwitchPatch, Removed,
+    self, AccountPage, AccountPatch, AccountQuery, AccountRemoval, AccountSummary, IdentityAccount,
+    IdentityPatch, IdentityRemoval, InternalStats, RelaySwitch, RelaySwitchPatch, Removed,
 };
 use crate::store::internal_tokens::{self, InternalToken};
 use crate::store::{AuditActor, Store};
@@ -71,6 +73,9 @@ pub struct InternalState {
     /// Wakes the relay revalidation task after access changed.
     pub access_changed: Arc<Notify>,
     pub identity_providers: Arc<Vec<IdentityProvider>>,
+    /// Their ids: the accounts the internal API reaches by id are those
+    /// linked to an identity at one of them.
+    provider_ids: Arc<Vec<String>>,
     pub config: InternalConfig,
     per_token: AttemptLimiter,
     failures: AttemptLimiter,
@@ -88,6 +93,12 @@ impl InternalState {
             store,
             relays,
             access_changed,
+            provider_ids: Arc::new(
+                identity_providers
+                    .iter()
+                    .map(|provider| provider.id.clone())
+                    .collect(),
+            ),
             identity_providers: Arc::new(identity_providers),
             config,
             per_token: AttemptLimiter::new(REQUESTS_PER_MINUTE, Duration::from_secs(60)),
@@ -168,6 +179,11 @@ pub fn router(state: Arc<InternalState>) -> Router {
                 .put(provision)
                 .patch(patch_identity)
                 .delete(remove_identity),
+        )
+        .route("/internal/v1/accounts", get(list_accounts))
+        .route(
+            "/internal/v1/accounts/{id}",
+            get(get_account).patch(patch_account).delete(remove_account),
         )
         .route("/internal/v1/stats", get(stats))
         .route(
@@ -318,6 +334,12 @@ fn identity_path(
     Ok((provider, subject))
 }
 
+/// `{id}` from the path: an account id.
+fn account_path(path: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
+    let Path(id) = path.map_err(|rejection| Error::invalid(rejection.body_text()))?;
+    Ok(id)
+}
+
 // --------------------------------------------------------------- handlers
 
 async fn lookup(
@@ -416,6 +438,83 @@ async fn remove_identity(
         // deletion in the app.
         state.access_changed.notify_one();
     }
+    Ok(Json(removal))
+}
+
+/// One page of the accounts of the configured identity providers, newest
+/// first (see [`internal::list_accounts`]).
+async fn list_accounts(
+    State(state): Shared,
+    _caller: ServiceCaller,
+    query: Result<Query<AccountQuery>, QueryRejection>,
+) -> AppResult<Json<AccountPage>> {
+    let Query(query) = query.map_err(|rejection| Error::invalid(rejection.body_text()))?;
+    let providers = state.provider_ids.clone();
+    let page = state
+        .store
+        .call(move |c| internal::list_accounts(c, &providers, &query))
+        .await?;
+    Ok(Json(page))
+}
+
+async fn get_account(
+    State(state): Shared,
+    _caller: ServiceCaller,
+    path: Result<Path<String>, PathRejection>,
+) -> AppResult<Json<AccountSummary>> {
+    let id = account_path(path)?;
+    let providers = state.provider_ids.clone();
+    let account = state
+        .store
+        .call(move |c| internal::account(c, &providers, &id))
+        .await?;
+    Ok(Json(account))
+}
+
+async fn patch_account(
+    State(state): Shared,
+    caller: ServiceCaller,
+    path: Result<Path<String>, PathRejection>,
+    ApiJson(patch): ApiJson<AccountPatch>,
+) -> AppResult<Json<AccountSummary>> {
+    let id = account_path(path)?;
+    let actor = caller.audit_label();
+    let providers = state.provider_ids.clone();
+    let account = state
+        .store
+        .call(move |c| {
+            internal::patch_account(
+                c,
+                AuditActor::Service(&actor),
+                &providers,
+                &id,
+                &patch,
+                unix_now(),
+            )
+        })
+        .await?;
+    // As after a change through the identity: relays re-check now.
+    state.access_changed.notify_one();
+    Ok(Json(account))
+}
+
+/// Deletes the account with everything in it, as `DELETE /v1/me` does.
+async fn remove_account(
+    State(state): Shared,
+    caller: ServiceCaller,
+    path: Result<Path<String>, PathRejection>,
+) -> AppResult<Json<AccountRemoval>> {
+    let id = account_path(path)?;
+    let actor = caller.audit_label();
+    let providers = state.provider_ids.clone();
+    let removal = state
+        .store
+        .call(move |c| {
+            internal::remove_account(c, AuditActor::Service(&actor), &providers, &id, unix_now())
+        })
+        .await?;
+    // Relays drop the account's devices and nodes now.
+    state.access_changed.notify_one();
     Ok(Json(removal))
 }
 

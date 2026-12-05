@@ -54,18 +54,22 @@ pub fn exchange(
             .filter(|user| !user.disabled)
             .ok_or(Error::Unauthorized)?,
         None if provider.allow_signup => {
-            match create_account(&tx, provider, &claims.sub, now, true)? {
+            let app = claims.app.as_deref();
+            match create_account(&tx, provider, app, &claims.sub, now, true)? {
                 Ok(user) => {
                     audit(&tx, now, Some(&user.id), "identity.signup", &provider.id)?;
                     user
                 }
                 Err(reason) => {
+                    // Names the channel too: with `app_channels` it depends
+                    // on the app.
+                    let channel = provider.channel_for(app).unwrap_or_default();
                     audit(
                         &tx,
                         now,
                         None,
                         "identity.signup.refused",
-                        &format!("{} {reason}", provider.id),
+                        &format!("{} {reason} {channel}", provider.id),
                     )?;
                     // Committing keeps the ticket used.
                     tx.commit()?;
@@ -93,17 +97,19 @@ pub fn exchange(
 /// Creates the account of an identity as its first sign-in does: named
 /// `<provider>-<first 10 hex digits of SHA-256(subject)>` (with `-1`, `-2`…
 /// appended while that name is taken), without a password, in the
-/// provider's channel while that accepts sign-ups. `Ok(Err(reason))` when
-/// the channel turns it away. `signing_in` records the link as used now;
-/// otherwise it waits for the first sign-in.
+/// provider's channel for `app` (see [`IdentityProvider::channel_for`])
+/// while that accepts sign-ups. `Ok(Err(reason))` when the channel turns it
+/// away. `signing_in` records the link as used now; otherwise it waits for
+/// the first sign-in.
 fn create_account(
     c: &Connection,
     provider: &IdentityProvider,
+    app: Option<&str>,
     subject: &str,
     now: u64,
     signing_in: bool,
 ) -> Result<std::result::Result<User, &'static str>> {
-    let channel_id = match signup_channel(c, provider)? {
+    let channel_id = match signup_channel(c, provider, app)? {
         Ok(channel_id) => channel_id,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -133,8 +139,9 @@ fn create_account(
 /// relay). It is created exactly as that first sign-in would create it
 /// (same name, same channel, same channel limits), whether or not the
 /// provider allows sign-up through tickets, and that sign-in then finds it.
-/// An identity that already has an account keeps it. Returns the account
-/// and whether it was created now.
+/// Provisioning names no app, so the account joins the provider's
+/// `channel`, never one of its `app_channels`. An identity that already has
+/// an account keeps it. Returns the account and whether it was created now.
 pub fn provision(
     c: &mut Connection,
     actor: AuditActor<'_>,
@@ -148,7 +155,7 @@ pub fn provision(
         let user = users::by_id(&tx, &user_id)?.ok_or(Error::NotFound)?;
         return Ok((user, false));
     }
-    match create_account(&tx, provider, subject, now, false)? {
+    match create_account(&tx, provider, None, subject, now, false)? {
         Ok(user) => {
             audit_by(
                 &tx,
@@ -184,14 +191,16 @@ pub fn provision(
 
 const CHANNEL_MISSING: &str = "channel_missing";
 
-/// The channel new accounts from `provider` join: none, or its configured
-/// channel while that accepts sign-ups (exists, enabled, taking sign-ups,
-/// below its account limit). `Err` names why not.
+/// The channel new accounts from `provider` for `app` join: none, or the
+/// configured one (see [`IdentityProvider::channel_for`]) while that accepts
+/// sign-ups (exists, enabled, taking sign-ups, below its account limit).
+/// `Err` names why not.
 fn signup_channel(
     c: &Connection,
     provider: &IdentityProvider,
+    app: Option<&str>,
 ) -> Result<std::result::Result<Option<String>, &'static str>> {
-    let Some(name) = &provider.channel else {
+    let Some(name) = provider.channel_for(app) else {
         return Ok(Ok(None));
     };
     match channels::by_name(c, name)? {

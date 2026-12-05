@@ -20,7 +20,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
 - **Accounts and per-service sharing.** Nodes join an account with a code shown on the node or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
-- **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
+- **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, lists, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
 - **No web front end by default.** Administration happens in a terminal console on the server itself, with live figures for every relay. A web console exists, but it is off unless the configuration allows it, and even then it opens only for an hour or four at a time from the terminal console.
 
@@ -287,7 +287,7 @@ Registration is closed by default: nobody can create an account on their own. Ac
 
 1. **Administrators**: `user add`, the consoles, or the administration API.
 2. **Invite codes**: someone signs up in an app with a code from a *registration channel* and the account joins that channel.
-3. **Identity providers**: with `allow_signup`, the first sign-in with a ticket from a trusted provider creates the account; with `channel = "<name>"` in its `[[identity_provider]]` section, those accounts join that channel (see [`deploy/connect.toml`](deploy/connect.toml)).
+3. **Identity providers**: with `allow_signup`, the first sign-in with a ticket from a trusted provider creates the account; with `channel = "<name>"` in its `[[identity_provider]]` section, those accounts join that channel, and with `app_channels` the accounts of each app join the app's own channel (see [Accounts from another site](#accounts-from-another-site) and [`deploy/connect.toml`](deploy/connect.toml)).
 
 With `settings set --registration open` anyone can sign up; a code is then optional and, when given, puts the account in its channel.
 
@@ -345,9 +345,9 @@ The web console is static, embedded in the binary, loads nothing from elsewhere,
 When the operator also runs a website with accounts of its own, its users can use Palveni Connect with those accounts, and the website can manage their access. Four pieces work together:
 
 1. **The site as identity provider.** The site signs short-lived sign-in tickets (compact JWS with `alg: EdDSA`, valid at most 15 minutes, accepted once) with an Ed25519 key; the control server knows only the public key, from `[[identity_provider]]`. An app hands a ticket to `POST /v1/auth/exchange`. The first sign-in creates the account, named `<provider id>-<first 10 hex digits of SHA-256(subject)>` (with `-1`, `-2`… appended if that name is taken), without a password.
-2. **A channel for its accounts.** With `channel = "site"` these accounts join a registration channel: its account limit and data-relay policy apply to them, and pausing its sign-ups stops new accounts while existing ones keep signing in.
+2. **A channel for its accounts.** With `channel = "site"` these accounts join a registration channel: its account limit and data-relay policy apply to them, and pausing its sign-ups stops new accounts while existing ones keep signing in. A provider that signs tickets for several apps can give each app a channel of its own with `app_channels`, keyed by the ticket's `app` claim: a new account joins the channel of the app its first ticket names. A ticket without an `app`, or for an app the table does not list, uses `channel` (no channel at all without one); it is never refused for that. Only new accounts are placed this way: existing accounts stay in their channel, whichever app signs in next. Provisioning through the internal API names no app and uses `channel`.
 3. **Tickets without relay.** With `relay_from_ticket = false` (the default) tickets never change an account's data-relay mode. This is the recommended setup: relay access changes only through the internal API, so a leaked ticket key can create accounts and sign people in, but can never grant the data relay. (The server warns at start-up when the internal API is on and a provider still has `relay_from_ticket = true`.)
-4. **The internal API.** The website looks up, prepares, changes and removes these accounts and reads the relay figures, over the private network only.
+4. **The internal API.** The website looks up, prepares, lists, changes and removes these accounts and reads the relay figures, over the private network only.
 
 ```toml
 [[identity_provider]]
@@ -356,6 +356,9 @@ public_key = "<64 hex characters>"
 allow_signup = true
 relay_from_ticket = false   # tickets never change the data-relay mode
 channel = "site"            # create it first: palveni-connect channel add site
+# A provider signing tickets for several apps: each app's new accounts join
+# its own channel (create each first); other apps use `channel`.
+# app_channels = { primuse = "primuse", viozi = "viozi" }
 
 [internal]
 bind = "10.0.0.57:7271"     # the control server's address on the private network
@@ -376,9 +379,9 @@ In Docker, bind `0.0.0.0:7271` inside the container and publish the port on the 
 - Every request carries a service token (`Authorization: Bearer pci_…`), created on the server with `internal-token create`, stored only as a SHA-256 hash, and revoked with `internal-token revoke`, which takes effect at once. Session, node and edge tokens do not work here, and service tokens work nowhere else.
 - Limits: request bodies up to 16 KiB, 10 seconds per request, 64 requests in flight, 600 requests per minute per token; an address that presents a bad token 30 times is refused until ten minutes after its first failure. JSON only, and no CORS: requests a browser marks (`Origin`, `Sec-Fetch-Mode`) are refused.
 - Every change goes to the audit log as `internal:<token label>`, followed by `/<id>` when the request sends `X-Palveni-Actor: <id>`, the website's own id for the person who made the change (ASCII letters, digits and `._-@:+`, at most 64 characters; anything else becomes `_`).
-- It reaches only accounts of identity providers configured here, changes only their data-relay mode and whether they are disabled, and removes identities and the accounts only they sign into. Administrator accounts (refused with 403), registration and the web console stay on the server.
+- It reaches only accounts linked to an identity at a provider configured here (any other account answers 404, as an unknown one does), changes only their data-relay mode and whether they are disabled, and removes identities and accounts. Administrator accounts (refused with 403), registration and the web console stay on the server.
 
-**Endpoints.** `{provider}` is an `[[identity_provider]]` id; `{subject}` is the website's id for the person (the ticket's `sub`, percent-encoded).
+**Endpoints.** `{provider}` is an `[[identity_provider]]` id; `{subject}` is the website's id for the person (the ticket's `sub`, percent-encoded); `{id}` is an account id (`u_…`).
 
 | Request | Does |
 |---|---|
@@ -386,10 +389,14 @@ In Docker, bind `0.0.0.0:7271` inside the container and publish the port on the 
 | `PUT /internal/v1/identities/{provider}/{subject}` | creates the account before the person's first sign-in, exactly as that sign-in would (201); returns the existing one (200) |
 | `PATCH /internal/v1/identities/{provider}/{subject}` | `dataRelayMode` (`on`, `off` or `inherit`) and `disabled`, either or both |
 | `DELETE /internal/v1/identities/{provider}/{subject}` | for a person the website deleted: when the identity is the only way into its account (no password, no other linked identity), deletes the account as `DELETE /v1/me` does, disabled or not; otherwise unlinks only the identity. 200 with `{"provider", "subject", "userId", "removed": "account"}` or `"removed": "link"`; 404 when the identity has no account (also on a repeated request) |
+| `GET /internal/v1/accounts` | the accounts linked to a configured provider, newest first, a page at a time: `channel` (a channel name), `q` (part of the username, the account id, or an identity's subject), `limit` (1-200, default 50) and `cursor` (the previous page's `nextCursor`); answers `{"items": [...], "nextCursor": "…" or null}` |
+| `GET /internal/v1/accounts/{id}` | one account as listed, or 404 |
+| `PATCH /internal/v1/accounts/{id}` | as the identity `PATCH`: `dataRelayMode` and `disabled`; answers the account as listed |
+| `DELETE /internal/v1/accounts/{id}` | deletes the account as `DELETE /v1/me` does, whatever other ways in it has, disabled or not; 200 with `{"id", "username", "removed": "account"}`; 404 when there is no such account (also on a repeated request) |
 | `GET /internal/v1/stats` | the overview figures: accounts, nodes, devices, and every relay with its clients, heartbeat age, uptime, round trip and version |
 | `GET`, `PATCH /internal/v1/settings` | `dataRelayEnabled`, the operator switch of the data relay |
 
-An account comes back with its user id, username, channel, data-relay mode and effective data relay, disabled flag and times, its app devices (name, platform, last seen) and its nodes (name, online, last seen, services), never with addresses, tokens or keys. Changes take effect like changes in the consoles: running relays re-check their connections at once, nodes move to or from the data relay at their next sync, and new grants carry the new answer. A ticket from a provider with `relay_from_ticket = false` leaves a mode set here as it is.
+An account comes back with its user id, username, channel, data-relay mode and effective data relay, disabled flag and times, its app devices (name, platform, last seen) and its nodes (name, online, last seen, services), never with addresses, tokens or keys. In the account list, each account has `id`, `username`, `channel`, `createdAt`, `lastSeenAt` (its latest tunnel, node sync or sign-in; `null` if none), the number of its app `devices` and `nodes`, `dataRelayMode`, `dataRelayEffective`, `disabled`, `isAdmin` and its `identities` at configured providers (`provider`, `subject`). Changes take effect like changes in the consoles: running relays re-check their connections at once, nodes move to or from the data relay at their next sync, and new grants carry the new answer. A ticket from a provider with `relay_from_ticket = false` leaves a mode set here as it is.
 
 ```sh
 curl -sS -X PATCH http://10.0.0.57:7271/internal/v1/identities/palveni-site/42 \

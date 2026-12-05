@@ -45,6 +45,7 @@ fn site_provider(key: &SecretIdentity) -> IdentityProvider {
         allow_signup: true,
         relay_from_ticket: false,
         channel: Some("site".into()),
+        app_channels: Default::default(),
     }
 }
 
@@ -628,6 +629,304 @@ async fn the_site_removes_the_accounts_of_people_it_deleted() {
     // Both changes are in the audit log under the token and the site's user.
     let audit = store.call_blocking(|c| recent_audit(c, 100)).unwrap();
     for action in ["user.delete", "identity.unlink"] {
+        let entry = audit.iter().find(|entry| entry.action == action).unwrap();
+        assert_eq!(
+            entry.actor.as_deref(),
+            Some("internal:palveni-site/admin-42"),
+            "{action}"
+        );
+    }
+    home.node.shutdown().await;
+    world.server.shutdown().await;
+}
+
+/// The provider of the apps' own accounts: each app's new accounts join
+/// its channel.
+fn app_provider(key: &SecretIdentity) -> IdentityProvider {
+    IdentityProvider {
+        id: "primuse-ai".into(),
+        public_key: key.public(),
+        issuer: None,
+        audience: "palveni-connect".into(),
+        allow_signup: true,
+        relay_from_ticket: false,
+        channel: Some("primuse".into()),
+        app_channels: [("viozi", "viozi"), ("lineby", "lineby")]
+            .into_iter()
+            .map(|(app, channel)| (app.to_owned(), channel.to_owned()))
+            .collect(),
+    }
+}
+
+fn app_ticket(key: &SecretIdentity, subject: &str, jti: &str, app: &str) -> String {
+    let now = unix_now();
+    TicketClaims {
+        iss: "primuse-ai".into(),
+        aud: "palveni-connect".into(),
+        sub: subject.into(),
+        iat: now,
+        exp: now + 300,
+        jti: jti.into(),
+        app: Some(app.into()),
+        plan: Some("basic".into()),
+        tier: Some(0),
+        relay: None,
+    }
+    .sign(key, None)
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_site_lists_changes_and_deletes_accounts_by_id() {
+    let site_key = SecretIdentity::generate().unwrap();
+    let app_key = SecretIdentity::generate().unwrap();
+    let world = start(
+        Some(internal(&["127.0.0.0/8", "::1"])),
+        vec![site_provider(&site_key), app_provider(&app_key)],
+        both_relays(),
+    )
+    .await;
+    let store = world.server.store().clone();
+    for name in ["site", "primuse", "viozi"] {
+        store
+            .call_blocking(|c| {
+                let request = ChannelCreate {
+                    name: name.into(),
+                    note: None,
+                    data_relay: false,
+                    max_accounts: None,
+                };
+                ops::channels::create(c, None, &request, unix_now())
+            })
+            .unwrap();
+    }
+    let site = Site::new(&world.server, &token(&world.server, "palveni-site"));
+
+    // People signing in from two apps, and one prepared by the site.
+    let primuse_app = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    let primuse = primuse_app
+        .exchange(
+            "primuse-ai",
+            &app_ticket(&app_key, "acct-1", "t1", "primuse"),
+        )
+        .await
+        .unwrap();
+    let viozi_app = palveni_connect_client::ControlApi::new(&world.url()).unwrap();
+    let viozi = viozi_app
+        .exchange("primuse-ai", &app_ticket(&app_key, "acct-2", "t2", "viozi"))
+        .await
+        .unwrap();
+    let home = home_node(&world, &viozi_app, vec![echo_service().await]).await;
+    let (status, prepared) = site.call(Method::PUT, &identity("42"), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Not reachable from here: a password account of the server.
+    let alice = world.user("alice", false).await;
+
+    let (status, page) = site.call(Method::GET, "/internal/v1/accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["nextCursor"], Value::Null);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{page}");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&alice.me().await.unwrap().id.as_str()));
+    let viozi_item = items
+        .iter()
+        .find(|item| item["id"] == viozi.user.id.as_str())
+        .unwrap();
+    let mut keys: Vec<&str> = viozi_item
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "channel",
+            "createdAt",
+            "dataRelayEffective",
+            "dataRelayMode",
+            "devices",
+            "disabled",
+            "id",
+            "identities",
+            "isAdmin",
+            "lastSeenAt",
+            "nodes",
+            "username",
+        ]
+    );
+    assert_eq!(viozi_item["username"], viozi.user.username.as_str());
+    assert_eq!(viozi_item["channel"], "viozi");
+    assert_eq!(viozi_item["dataRelayMode"], "inherit");
+    assert_eq!(viozi_item["dataRelayEffective"], false);
+    assert_eq!(viozi_item["disabled"], false);
+    assert_eq!(viozi_item["isAdmin"], false);
+    assert_eq!(viozi_item["nodes"], 1);
+    assert_eq!(viozi_item["devices"], 0);
+    assert!(viozi_item["lastSeenAt"].as_u64().is_some());
+    assert!(viozi_item["createdAt"].as_u64().is_some());
+    assert_eq!(
+        viozi_item["identities"],
+        json!([{ "provider": "primuse-ai", "subject": "acct-2" }])
+    );
+    let prepared_item = items
+        .iter()
+        .find(|item| item["id"] == prepared["userId"])
+        .unwrap();
+    assert_eq!(prepared_item["channel"], "site");
+    assert_eq!(prepared_item["lastSeenAt"], Value::Null);
+
+    // By channel, by text, a page at a time.
+    let (_, by_channel) = site
+        .call(Method::GET, "/internal/v1/accounts?channel=viozi", None)
+        .await;
+    assert_eq!(by_channel["items"].as_array().unwrap().len(), 1);
+    assert_eq!(by_channel["items"][0]["id"], viozi.user.id.as_str());
+    let (_, by_subject) = site
+        .call(Method::GET, "/internal/v1/accounts?q=acct-1", None)
+        .await;
+    assert_eq!(by_subject["items"][0]["id"], primuse.user.id.as_str());
+    let (status, first) = site
+        .call(Method::GET, "/internal/v1/accounts?limit=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let (_, second) = site
+        .call(
+            Method::GET,
+            &format!("/internal/v1/accounts?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["nextCursor"], Value::Null);
+    for bad in [
+        "?limit=0",
+        "?limit=201",
+        "?limit=many",
+        "?cursor=nonsense",
+        "?provider=primuse-ai",
+    ] {
+        let (status, body) = site
+            .call(Method::GET, &format!("/internal/v1/accounts{bad}"), None)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(body["error"], "invalid", "{bad}");
+    }
+    // Answers need a token like everything else here.
+    let stranger = Site {
+        token: String::new(),
+        ..Site::new(&world.server, "")
+    };
+    let (status, _) = stranger
+        .call(Method::GET, "/internal/v1/accounts", None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // One account, changed by id like through its identity.
+    let account = |id: &str| format!("/internal/v1/accounts/{id}");
+    let (status, one) = site.call(Method::GET, &account(&viozi.user.id), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&one, viozi_item);
+    let (status, granted) = site
+        .call(
+            Method::PATCH,
+            &account(&viozi.user.id),
+            Some(json!({ "dataRelayMode": "on" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    assert_eq!(granted["dataRelayMode"], "on");
+    for body in [
+        json!({ "dataRelayMode": "sometimes" }),
+        json!({ "dataRelay": "on" }),
+        json!({ "channel": "site" }),
+    ] {
+        let (status, answer) = site
+            .call(Method::PATCH, &account(&viozi.user.id), Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(answer["error"], "invalid");
+    }
+    let (status, disabled) = site
+        .call(
+            Method::PATCH,
+            &account(&primuse.user.id),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(disabled["disabled"], true);
+    assert!(primuse_app.me().await.is_err());
+    let alice_id = alice.me().await.unwrap().id;
+    for id in ["u_nobody", alice_id.as_str()] {
+        for method in [Method::GET, Method::PATCH, Method::DELETE] {
+            let body = (method == Method::PATCH).then(|| json!({ "disabled": true }));
+            let (status, answer) = site.call(method.clone(), &account(id), body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {id}");
+            assert_eq!(answer["error"], "not_found");
+        }
+    }
+    assert!(alice.me().await.is_ok());
+
+    // Administrators are listed, and changed on the server only.
+    let root = world.user("root", true).await;
+    root.link_identity(PROVIDER, &ticket(&site_key, "44", "t3", None))
+        .await
+        .unwrap();
+    let root_id = root.me().await.unwrap().id;
+    let (_, listed_root) = site.call(Method::GET, &account(&root_id), None).await;
+    assert_eq!(listed_root["isAdmin"], true);
+    let (status, body) = site
+        .call(
+            Method::PATCH,
+            &account(&root_id),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "forbidden");
+    let (status, _) = site.call(Method::DELETE, &account(&root_id), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(root.me().await.is_ok());
+
+    // Deleting takes the account and everything in it; its node stops.
+    let (status, removal) = site
+        .call(Method::DELETE, &account(&viozi.user.id), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{removal}");
+    assert_eq!(
+        removal,
+        json!({
+            "id": viozi.user.id,
+            "username": viozi.user.username,
+            "removed": "account",
+        })
+    );
+    assert!(matches!(
+        viozi_app.me().await,
+        Err(ClientError::Unauthorized)
+    ));
+    home.wait_for("the deleted account's node stops serving", |status| {
+        status.suspended && status.tunnels == 0
+    })
+    .await;
+    let (status, _) = site
+        .call(Method::DELETE, &account(&viozi.user.id), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = site.call(Method::GET, &identity("42"), None).await;
+    assert_eq!(status, StatusCode::OK, "other accounts stay");
+
+    // Every change is in the audit log under the token and the site's user.
+    let audit = store.call_blocking(|c| recent_audit(c, 100)).unwrap();
+    for action in ["user.patch", "user.delete"] {
         let entry = audit.iter().find(|entry| entry.action == action).unwrap();
         assert_eq!(
             entry.actor.as_deref(),

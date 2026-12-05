@@ -832,6 +832,7 @@ pub(super) fn provider(
         allow_signup: signup,
         relay_from_ticket: relay,
         channel: None,
+        app_channels: Default::default(),
     };
     (provider, key)
 }

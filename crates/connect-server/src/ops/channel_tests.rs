@@ -720,6 +720,104 @@ fn provider_accounts_join_the_providers_channel() {
 }
 
 #[test]
+fn provider_accounts_join_their_apps_channel() {
+    let world = World::new();
+    let (mut provider, _) = provider(true, false);
+    provider.channel = Some("primuse".into());
+    provider.app_channels = [("viozi", "viozi"), ("lineby", "lineby")]
+        .into_iter()
+        .map(|(app, channel)| (app.to_owned(), channel.to_owned()))
+        .collect();
+    world.channel("primuse", false, None);
+    world.channel("viozi", false, None);
+    let exchange = |subject: &str, jti: &str, app: Option<&str>| {
+        let mut claims = ticket_claims(subject, jti, None);
+        claims.app = app.map(str::to_owned);
+        world
+            .store
+            .call_blocking(|c| identities::exchange(c, &provider, &claims, NOW))
+    };
+    let channel_of = |session: &Session| {
+        world.with(|c| {
+            users::by_id(c, &session.user.id)
+                .unwrap()
+                .unwrap()
+                .channel_name
+        })
+    };
+
+    // Each app's new accounts join its channel; tickets for apps that are
+    // not listed, or for no app, join the provider's channel.
+    let viozi = exchange("acct-v", "t1", Some("viozi")).unwrap();
+    assert_eq!(channel_of(&viozi).as_deref(), Some("viozi"));
+    let primuse = exchange("acct-p", "t2", Some("primuse")).unwrap();
+    assert_eq!(channel_of(&primuse).as_deref(), Some("primuse"));
+    let unlisted = exchange("acct-u", "t3", Some("elsewhere")).unwrap();
+    assert_eq!(channel_of(&unlisted).as_deref(), Some("primuse"));
+    let no_app = exchange("acct-n", "t4", None).unwrap();
+    assert_eq!(channel_of(&no_app).as_deref(), Some("primuse"));
+
+    // Existing accounts stay where they are, whichever app signs in next.
+    let again = exchange("acct-p", "t5", Some("viozi")).unwrap();
+    assert_eq!(again.user.id, primuse.user.id);
+    assert_eq!(channel_of(&again).as_deref(), Some("primuse"));
+
+    // The app's channel decides about sign-up: `lineby` does not exist yet,
+    // so its new accounts are refused while the others still sign up.
+    assert!(matches!(
+        exchange("acct-l", "t6", Some("lineby")),
+        Err(Error::Forbidden(_))
+    ));
+    let refusal = world.with(|c| recent_audit(c, 1).unwrap().remove(0));
+    assert_eq!(refusal.action, "identity.signup.refused");
+    assert_eq!(
+        refusal.detail.as_deref(),
+        Some("primuse-ai channel_missing lineby")
+    );
+    world.channel("lineby", false, None);
+    let lineby = exchange("acct-l", "t7", Some("lineby")).unwrap();
+    assert_eq!(channel_of(&lineby).as_deref(), Some("lineby"));
+    world.patch_channel(
+        "viozi",
+        ChannelPatch {
+            signup_enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        exchange("acct-v2", "t8", Some("viozi")),
+        Err(Error::Forbidden(_))
+    ));
+    assert_eq!(
+        exchange("acct-v", "t9", Some("viozi")).unwrap().user.id,
+        viozi.user.id
+    );
+    assert!(exchange("acct-p2", "t10", Some("primuse")).is_ok());
+
+    // The data relay follows each account's own channel.
+    world.patch_channel(
+        "viozi",
+        ChannelPatch {
+            data_relay: Some(true),
+            ..Default::default()
+        },
+    );
+    world.settings(SettingsPatch {
+        data_relay_enabled: Some(true),
+        ..Default::default()
+    });
+    let entitled = |session: &Session| {
+        world.with(|c| {
+            let user = users::by_id(c, &session.user.id).unwrap().unwrap();
+            data_relay_entitled(&settings::load(c).unwrap(), &user)
+        })
+    };
+    assert!(entitled(&viozi));
+    assert!(!entitled(&primuse));
+    assert!(!entitled(&lineby));
+}
+
+#[test]
 fn invites_validate_their_limits() {
     let world = World::new();
     world.channel("early", false, None);
