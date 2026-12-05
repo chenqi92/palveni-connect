@@ -25,6 +25,10 @@ pub mod local;
 pub mod logs;
 #[cfg(feature = "cli")]
 pub mod probe;
+#[cfg(feature = "cli")]
+pub mod web;
+#[cfg(feature = "cli")]
+pub mod webserver;
 
 pub use config::{NodeConfig, ServiceConfig};
 pub use node::{NetworkSummary, Node, NodeOptions, NodeStatus, RelayLatency};

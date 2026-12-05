@@ -94,7 +94,11 @@ pub fn routes(state: ApiState) -> Router {
         .route("/v1/enroll", post(enroll).delete(cancel_enroll))
         .route("/v1/logs", get(logs));
     router = if state.access == Access::Local {
-        router.route("/v1/lock", get(lock_status).post(change_lock))
+        router
+            .route("/v1/lock", get(lock_status).post(change_lock))
+            .route("/v1/web", post(open_web))
+            .route("/v1/web/setup-code", post(setup_code))
+            .route("/v1/web/reset-password", post(reset_password))
     } else {
         router.route("/v1/lock", get(lock_status))
     };
@@ -228,4 +232,52 @@ async fn change_lock(
     }
     lock.save(&path)?;
     Ok(Json(state.host.lock_view()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWeb {
+    /// How long to open the page for (at most four hours); 0 closes it.
+    pub open_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebOpened {
+    pub open_until: Option<u64>,
+}
+
+/// Opens the TCP page for a while, or closes it: local access only.
+async fn open_web(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<OpenWeb>,
+) -> ApiResult<WebOpened> {
+    let open_until = crate::web::open_for(&state.host.config().data_dir, request.open_secs)
+        .map_err(|error| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid".into(),
+                format!("{error:#}"),
+            )
+        })?;
+    Ok(Json(WebOpened { open_until }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupCode {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+/// A one-time code for setting the page's password: local access only.
+async fn setup_code(State(state): State<Arc<ApiState>>) -> ApiResult<SetupCode> {
+    let (code, expires_at) = crate::web::issue_setup_code(&state.host.config().data_dir)?;
+    Ok(Json(SetupCode { code, expires_at }))
+}
+
+/// Forgets the page's password, ending every session: local access only.
+async fn reset_password(State(state): State<Arc<ApiState>>) -> ApiResult<serde_json::Value> {
+    crate::web::reset_password(&state.host.config().data_dir)?;
+    Ok(Json(serde_json::json!({})))
 }

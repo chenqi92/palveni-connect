@@ -62,6 +62,85 @@ pub struct NodeConfig {
     /// enrollment fails unless the server presents exactly this key, so a
     /// man in the middle cannot slip in its own.
     pub server_key: Option<EndpointKey>,
+    /// The node's web page (off by default).
+    #[serde(default)]
+    pub web: WebConfig,
+}
+
+/// `[web]`: the node's management page.
+///
+/// ```toml
+/// [web]
+/// enabled = false               # off unless turned on here or opened for a
+///                               # while: palveni-node web open 1h
+/// listen = ["127.0.0.1:7272"]   # loopback or home-network addresses only;
+///                               # "lan" = every address, connections from
+///                               # outside the home network dropped
+/// hosts = ["nas.home.arpa"]     # host names the page may be opened by,
+///                               # besides IP addresses, localhost and *.local
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_listen")]
+    pub listen: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Also accept the shared address space 100.64.0.0/10 (some overlay
+    /// networks use it; so do some providers' NAT).
+    #[serde(default)]
+    pub allow_cgnat: bool,
+}
+
+fn default_listen() -> Vec<String> {
+    vec!["127.0.0.1:7272".to_owned()]
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: default_listen(),
+            hosts: Vec::new(),
+            allow_cgnat: false,
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+impl WebConfig {
+    /// Where to listen, checked: loopback or home-network addresses only.
+    pub fn listens(&self) -> anyhow::Result<Vec<crate::web::Listen>> {
+        self.listen
+            .iter()
+            .map(|entry| crate::web::Listen::parse(entry))
+            .collect()
+    }
+}
+
+impl WebConfig {
+    /// `PALVENI_NODE_WEB`: `off`, `lan`, `lan:PORT` or addresses separated by
+    /// commas (on); `PALVENI_NODE_WEB_HOSTS`: host names, by commas.
+    pub fn from_env(web: Option<String>, hosts: Option<String>) -> Self {
+        let mut config = Self::default();
+        if let Some(web) = web {
+            let web = web.trim();
+            if !web.eq_ignore_ascii_case("off") && !web.is_empty() {
+                config.enabled = true;
+                config.listen = web.split(',').map(|s| s.trim().to_owned()).collect();
+            }
+        }
+        if let Some(hosts) = hosts {
+            config.hosts = hosts
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        config
+    }
 }
 
 /// The node lock; off while `keys` is empty.
@@ -192,6 +271,7 @@ impl NodeConfig {
                 .map_err(|_| {
                     anyhow::anyhow!("PALVENI_NODE_SERVER_KEY must be 64 hex characters")
                 })?,
+            web: WebConfig::from_env(var("PALVENI_NODE_WEB"), var("PALVENI_NODE_WEB_HOSTS")),
         };
         config.validate()?;
         Ok(Some(config))
@@ -207,6 +287,10 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "cli")]
+        self.web
+            .listens()
+            .map_err(|error| anyhow::anyhow!("[web] listen: {error:#}"))?;
         if !secure_or_loopback(&self.control_url) {
             anyhow::bail!(
                 "control_url must be https:// (plain http:// only to a loopback address): the \

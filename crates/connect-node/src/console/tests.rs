@@ -171,9 +171,41 @@ fn the_log_scrolls_and_filters() {
     press(&mut app, KeyCode::Char('L'));
     assert_eq!(app.lang, Lang::Zh);
     press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Web);
+    press(&mut app, KeyCode::Tab);
     assert_eq!(app.tab, Tab::Overview);
     press(&mut app, KeyCode::Char('q'));
     assert!(app.quit);
+}
+
+#[test]
+fn the_web_page_opens_for_a_while_and_hands_out_a_setup_code() {
+    let mut app = app(DemoBackend::joined(), Lang::En);
+    press(&mut app, KeyCode::Char('5'));
+    assert!(screen(&mut app).contains("closed"));
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.message.as_ref().unwrap().0.contains("60 minutes")
+            || app.message.as_ref().unwrap().0.contains("59 minutes")
+    );
+    assert!(screen(&mut app).contains("127.0.0.1:7272"));
+    press(&mut app, KeyCode::Char('s'));
+    assert!(screen(&mut app).contains("7KQM-X2PD-HT"));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('P'));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.snapshot.as_ref().unwrap().status.web.password_set);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(
+        app.snapshot
+            .as_ref()
+            .unwrap()
+            .status
+            .web
+            .listening
+            .is_empty()
+    );
 }
 
 /// Writes the README pictures when `PALVENI_PALN_SVG_DIR` is set.
@@ -186,12 +218,13 @@ fn renders_svg_screenshots_when_asked() {
     std::fs::create_dir_all(&dir).unwrap();
     for (lang, suffix) in [(Lang::En, ""), (Lang::Zh, "-zh")] {
         type Shot = (&'static str, fn() -> DemoBackend, Tab, Option<char>);
-        let shots: [Shot; 5] = [
+        let shots: [Shot; 6] = [
             ("overview", DemoBackend::joined, Tab::Overview, None),
             ("services", DemoBackend::joined, Tab::Services, None),
             ("probe", DemoBackend::joined, Tab::Services, Some('p')),
             ("join", DemoBackend::waiting, Tab::Account, None),
             ("log", DemoBackend::joined, Tab::Logs, None),
+            ("web", DemoBackend::joined, Tab::Web, Some('s')),
         ];
         for (name, demo, tab, key) in shots {
             let mut app = app(demo(), lang);

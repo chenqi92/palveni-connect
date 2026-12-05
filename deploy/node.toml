@@ -7,6 +7,10 @@ data_dir = "/data"
 name = "home-nas"
 # port = 41641   # 固定 UDP 端口，便于在路由器上做端口转发（可选）
 
+# 服务也可以不写在这里：palveni-node service add 家里的音乐 --target 127.0.0.1:4533，
+# 或在 paln、网页管理里添加，存在数据目录的 services.json 里，运行中的节点几秒内生效。
+# 这里手写的服务只能改这个文件（Docker 里它是只读挂载的）。
+
 [[service]]
 id = "navidrome"
 name = "Navidrome"
@@ -28,3 +32,11 @@ target = "192.168.1.10:445"
 # [lock]
 # keys = ["<锁公钥，64 个十六进制字符>"]
 # revoked_devices = []
+
+# 网页管理：默认关。打开后只听本机或局域网地址，经隧道、中转都到不了；
+# 第一次打开要用一次性设置码设密码（paln 的「网页」页，或 palveni-node web setup-code）。
+# 也可以不改这里，用 palveni-node web open 1h 临时开放 1 或 4 小时。
+# [web]
+# enabled = true
+# listen = ["lan"]           # 本机所有地址，局域网以外来的连接直接断开；或 ["127.0.0.1:7272"]
+# hosts = ["nas.home.arpa"]  # 用 IP、localhost、*.local 以外的名字打开时列在这里

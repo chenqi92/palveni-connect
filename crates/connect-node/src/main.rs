@@ -14,10 +14,10 @@ use palveni_connect_node::enroll::{self, EnrollMethod, SavedNode};
 use palveni_connect_node::host::{HostConfig, HostStatus, NodeHost};
 use palveni_connect_node::local::{self, LocalClient, LocalError};
 use palveni_connect_node::lock::LockState;
-use palveni_connect_node::logs;
 use palveni_connect_node::services::{
     self, ListedService, ManagedService, NewService, ServicePatch, ServiceSource, Source,
 };
+use palveni_connect_node::{logs, webserver};
 use palveni_connect_proto::api::EnrollStarted;
 use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::lock::{
@@ -61,6 +61,14 @@ enum Command {
         /// Also log to this file (kept to 1 MiB, one older file).
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
+        /// Serve the web page to a NAS system's gateway on this Unix socket
+        /// (fnOS: ${TRIM_APPDEST}/app.sock); the gateway checks the NAS
+        /// sign-in and only administrators get in.
+        #[arg(long, value_name = "PATH")]
+        gateway_socket: Option<PathBuf>,
+        /// The path the gateway serves the page under.
+        #[arg(long, value_name = "PATH", default_value = "/app/palveninode")]
+        gateway_prefix: String,
     },
     /// Show this node's identity, account, services and lock.
     Status,
@@ -81,6 +89,34 @@ enum Command {
     /// lock keys are lost). A running node applies it within one sync.
     #[command(subcommand)]
     Lock(LockCommand),
+    /// The web page: off unless [web] enabled in node.toml, or opened here
+    /// for a while. Only on this machine and the home network.
+    #[command(subcommand)]
+    Web(WebCommand),
+}
+
+#[derive(Subcommand)]
+enum WebCommand {
+    /// Whether it is open, where, and whether a password is set.
+    Status,
+    /// Open it for a while: 1h or 4h (the most); it closes by itself.
+    Open {
+        #[arg(default_value = "1h")]
+        duration: String,
+    },
+    /// Close it now (pages opened by [web] enabled stay open).
+    Close,
+    /// A one-time code to set the password on the page (valid 24 hours).
+    SetupCode,
+    /// Set the password from standard input (one line), e.g. in an
+    /// installer.
+    SetPassword {
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Forget the password and sign everyone out; the page asks for a
+    /// setup code again.
+    ResetPassword,
 }
 
 #[derive(Subcommand)]
@@ -260,6 +296,8 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         Command::Run {
             lock_keys,
             log_file,
+            gateway_socket,
+            gateway_prefix,
         } => {
             // A list that does not parse must not leave the node unlocked.
             let lock_keys = match lock_keys.as_deref().map(str::trim) {
@@ -270,9 +308,18 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 }
                 _ => Vec::new(),
             };
-            run(config_path, config, identity, lock_keys, log_file).await
+            run(
+                config_path,
+                config,
+                identity,
+                lock_keys,
+                log_file,
+                gateway_socket.map(|socket| (socket, gateway_prefix)),
+            )
+            .await
         }
         Command::Lock(command) => lock(&config, command),
+        Command::Web(command) => web_command(&config, command),
         Command::Service(command) => service(config_path, &config, command).await,
         Command::Status => status(config_path, &config, &identity).await,
         Command::Console { .. } => Ok(()),
@@ -624,6 +671,92 @@ async fn service(
     Ok(())
 }
 
+fn parse_duration(text: &str) -> anyhow::Result<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let (number, unit) = text.split_at(text.trim_end_matches(char::is_alphabetic).len());
+    let number: u64 = number
+        .parse()
+        .context("give a duration such as 1h or 30m")?;
+    match unit {
+        "h" | "" => Ok(number * 3600),
+        "m" | "min" => Ok(number * 60),
+        _ => anyhow::bail!("give a duration such as 1h or 30m"),
+    }
+}
+
+/// `palveni-node web …`: works on the files in the data directory; a
+/// running node notices within a second.
+fn web_command(config: &NodeConfig, command: WebCommand) -> anyhow::Result<()> {
+    use palveni_connect_node::web;
+    let data_dir = &config.data_dir;
+    match command {
+        WebCommand::Status => {
+            let state = web::WebState::load(data_dir);
+            let auth = web::AuthFile::load(data_dir)?;
+            if config.web.enabled {
+                println!("web page:    always open ([web] enabled)");
+            } else if let Some(until) = state.open_now(unix_now()) {
+                println!(
+                    "web page:    open for {} more minutes",
+                    until.saturating_sub(unix_now()).div_ceil(60)
+                );
+            } else {
+                println!("web page:    closed");
+            }
+            println!("listen:      {}", config.web.listen.join(", "));
+            println!(
+                "password:    {}",
+                if auth.password_hash.is_some() {
+                    "set"
+                } else {
+                    "not set (the page asks for a setup code)"
+                }
+            );
+        }
+        WebCommand::Open { duration } => {
+            let until = web::open_for(data_dir, parse_duration(&duration)?)?;
+            if let Some(until) = until {
+                println!(
+                    "The web page is open for {} minutes, on {}; it closes by itself.",
+                    until.saturating_sub(unix_now()) / 60,
+                    config.web.listen.join(", ")
+                );
+            }
+            if web::AuthFile::load(data_dir)?.password_hash.is_none() {
+                let (code, _) = web::issue_setup_code(data_dir)?;
+                println!("No password yet: set one on the page with the setup code {code}");
+            }
+        }
+        WebCommand::Close => {
+            web::open_for(data_dir, 0)?;
+            println!("Closed.");
+            if config.web.enabled {
+                println!(
+                    "node.toml has [web] enabled = true: the page stays open until you change that."
+                );
+            }
+        }
+        WebCommand::SetupCode => {
+            let (code, _) = web::issue_setup_code(data_dir)?;
+            println!("Setup code (valid 24 hours, works once): {code}");
+        }
+        WebCommand::SetPassword { stdin } => {
+            if !stdin {
+                anyhow::bail!("pass the password on standard input with --stdin");
+            }
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            web::set_password(data_dir, line.trim_end_matches(['\r', '\n']))?;
+            println!("Password set.");
+        }
+        WebCommand::ResetPassword => {
+            web::reset_password(data_dir)?;
+            println!("Password forgotten and everyone signed out; the page asks for a setup code.");
+        }
+    }
+    Ok(())
+}
+
 /// Stops on Ctrl-C or SIGTERM.
 async fn stop_signal() {
     let terminate = async {
@@ -646,6 +779,7 @@ async fn run(
     identity: SecretIdentity,
     lock_keys: Vec<EndpointKey>,
     log_file: Option<PathBuf>,
+    gateway: Option<(PathBuf, String)>,
 ) -> anyhow::Result<()> {
     let logs = logs::init(log_file.as_deref())?;
     let data_dir = config.data_dir.clone();
@@ -674,6 +808,20 @@ async fn run(
         stop_signal().await;
         stop.cancel();
     });
+    tokio::spawn(webserver::supervise(
+        host.clone(),
+        shutdown.clone(),
+        gateway.is_some(),
+    ));
+    if let Some((socket, prefix)) = gateway {
+        let gateway_host = host.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(error) = webserver::serve_gateway(gateway_host, socket, prefix, stop).await {
+                tracing::error!(error = %format!("{error:#}"), "cannot serve the web page to the gateway");
+            }
+        });
+    }
     let result = host.run(shutdown.clone()).await;
     shutdown.cancel();
     let _ = server.await;

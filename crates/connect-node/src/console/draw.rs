@@ -87,6 +87,7 @@ impl App {
             Tab::Services => self.draw_services(frame, body),
             Tab::Account => self.draw_account(frame, body),
             Tab::Logs => self.draw_logs(frame, body),
+            Tab::Web => self.draw_web(frame, body),
         }
         self.draw_footer(frame, footer);
         if let Some(modal) = &self.modal {
@@ -180,6 +181,12 @@ impl App {
                 ("c", "show code", "显示代码"),
                 ("k", "enter key", "输入密钥"),
                 ("x", "stop", "停止"),
+            ],
+            Tab::Web => &[
+                ("o", "open for a while", "临时开放"),
+                ("x", "close", "关闭"),
+                ("s", "setup code", "设置码"),
+                ("P", "forget password", "清除密码"),
             ],
             Tab::Logs => &[
                 ("↑ ↓", "scroll", "滚动"),
@@ -678,6 +685,108 @@ impl App {
         );
     }
 
+    fn draw_web(&self, frame: &mut Frame<'_>, area: Rect) {
+        let lang = self.lang;
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let web = &snapshot.status.web;
+        let now = snapshot.status.now;
+        let row = |label: &str, value: Span<'static>| {
+            Line::from(vec![muted(format!("  {}", pad(label, 14))), value])
+        };
+        let state = if !web.listening.is_empty() {
+            bold(tr(lang, "open", "开放中"), GOOD)
+        } else if web.gateway {
+            bold(tr(lang, "through the NAS only", "只经 NAS 打开"), INFO)
+        } else {
+            bold(tr(lang, "closed", "关闭"), MUTED)
+        };
+        let how = if web.enabled {
+            tr(
+                lang,
+                "always ([web] enabled in node.toml)",
+                "一直开着（node.toml 里 [web] enabled）",
+            )
+            .to_owned()
+        } else if let Some(until) = web.open_until {
+            match lang {
+                Lang::En => format!("for {} more", duration(lang, until.saturating_sub(now))),
+                Lang::Zh => format!("还剩 {}", duration(lang, until.saturating_sub(now))),
+            }
+        } else {
+            tr(
+                lang,
+                "off by default; press o to open it for a while",
+                "默认关闭；按 o 临时开放",
+            )
+            .to_owned()
+        };
+        let mut lines = vec![
+            Line::raw(""),
+            row(tr(lang, "Page", "网页"), state),
+            row(
+                tr(lang, "When", "开放方式"),
+                Span::styled(how, Style::default().fg(TEXT)),
+            ),
+        ];
+        if !web.listening.is_empty() {
+            lines.push(row(
+                tr(lang, "Listening", "监听"),
+                Span::styled(web.listening.join("  "), Style::default().fg(TEXT)),
+            ));
+        }
+        if web.gateway {
+            lines.push(row(
+                tr(lang, "NAS gateway", "NAS 网关"),
+                Span::styled(
+                    tr(
+                        lang,
+                        "NAS sign-in, administrators only",
+                        "用 NAS 的登录，只有管理员能进",
+                    ),
+                    Style::default().fg(TEXT),
+                ),
+            ));
+        }
+        lines.push(row(
+            tr(lang, "Password", "密码"),
+            if web.password_set {
+                Span::styled(tr(lang, "set", "已设置"), Style::default().fg(GOOD))
+            } else {
+                Span::styled(
+                    tr(
+                        lang,
+                        "not set: press s for a setup code",
+                        "未设置：按 s 生成设置码",
+                    ),
+                    Style::default().fg(WARN),
+                )
+            },
+        ));
+        lines.push(Line::raw(""));
+        for text in [
+            tr(
+                lang,
+                "The page answers on this machine and the home network only, never through a tunnel or relay.",
+                "网页只在本机和家里的局域网能打开，不会经隧道或中转对外提供。",
+            ),
+            tr(
+                lang,
+                "Changing the node lock, leaving the account and opening the page are done here, not on the page.",
+                "改节点锁、退出账号、开关网页都在这里做，网页上不能做。",
+            ),
+        ] {
+            lines.push(Line::from(muted(format!("  {text}"))));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(panel(tr(lang, "Web page", "网页管理"))),
+            area,
+        );
+    }
+
     fn draw_logs(&self, frame: &mut Frame<'_>, area: Rect) {
         let lang = self.lang;
         let visible = self.visible_logs();
@@ -786,6 +895,91 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &Modal, lang: Lang) {
     let width = area.width.saturating_sub(4).min(90);
     let (title, lines, border) = match modal {
         Modal::Form(form) => form_dialog(form, lang),
+        Modal::WebOpen { choice } => {
+            let options = [
+                ("1", tr(lang, "Open for 1 hour", "开放 1 小时")),
+                ("4", tr(lang, "Open for 4 hours", "开放 4 小时")),
+                ("c", tr(lang, "Close now", "立即关闭")),
+            ];
+            let mut lines = vec![
+                Line::from(muted(tr(
+                    lang,
+                    "On the addresses in [web] listen (loopback or home network only); it closes by itself.",
+                    "监听 [web] listen 里的地址（只限本机或局域网），到点自动关闭。",
+                ))),
+                Line::raw(""),
+            ];
+            for (index, (cap, label)) in options.into_iter().enumerate() {
+                let active = index == *choice;
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if active { "▸ " } else { "  " },
+                        Style::default().fg(ACCENT),
+                    ),
+                    key(cap),
+                    Span::styled(
+                        format!(" {label}"),
+                        if active {
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(TEXT)
+                        },
+                    ),
+                ]));
+            }
+            (tr(lang, "Web page", "网页管理").to_owned(), lines, WARN)
+        }
+        Modal::ConfirmResetPassword => (
+            tr(lang, "Forget the password", "清除密码").to_owned(),
+            vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    tr(
+                        lang,
+                        "Everyone is signed out; the page asks for a setup code again.",
+                        "所有人都会退出登录；网页会重新要求输入设置码。",
+                    ),
+                    Style::default().fg(TEXT),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    key("y"),
+                    muted(format!(" {}    ", tr(lang, "forget", "清除"))),
+                    key("n"),
+                    muted(format!(" {}", tr(lang, "cancel", "取消"))),
+                ]),
+            ],
+            BAD,
+        ),
+        Modal::SetupCode { code, expires_at } => {
+            let mut lines = vec![Line::from(muted(tr(
+                lang,
+                "Enter it on the page with a new password. It works once and is valid for 24 hours.",
+                "在网页上和新密码一起输入。只能用一次，24 小时内有效。",
+            )))];
+            lines.extend(banner(code).into_iter().map(|line| {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(line.spans);
+                Line::from(spans)
+            }));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                bold(code.clone(), ACCENT),
+            ]));
+            lines.push(Line::from(muted(format!(
+                "  {}",
+                match lang {
+                    Lang::En => format!("until {} UTC", date(*expires_at)),
+                    Lang::Zh => format!("有效至 {} UTC", date(*expires_at)),
+                }
+            ))));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                key(tr(lang, "any key", "任意键")),
+                muted(format!(" {}", tr(lang, "close", "关闭"))),
+            ]));
+            (tr(lang, "Setup code", "设置码").to_owned(), lines, ACCENT)
+        }
         Modal::ConfirmRemove { name, .. } => (
             tr(lang, "Remove a service", "删除服务").to_owned(),
             vec![

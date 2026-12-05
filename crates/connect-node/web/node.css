@@ -1,0 +1,115 @@
+/* The home node's page: what it adds to the shared stylesheet (app.css). */
+
+.code-big {
+  font-family: var(--mono);
+  font-size: clamp(28px, 5vw, 46px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: var(--brand);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  line-height: 1.15;
+  margin: 6px 0 2px;
+  overflow-wrap: anywhere;
+}
+
+.code-big.short {
+  font-size: clamp(34px, 6vw, 58px);
+}
+
+.code-label {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 14px;
+}
+
+.code-box {
+  padding: 6px 2px 10px;
+}
+
+.log {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 64vh;
+  overflow: auto;
+  margin: 0;
+  padding: 4px 2px;
+}
+
+.log .warn {
+  color: var(--warn);
+}
+
+.log .error {
+  color: var(--bad);
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 18px;
+  font-size: 14px;
+}
+
+.kv dt {
+  color: var(--muted);
+}
+
+.kv dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.found {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+
+.found .list-row {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.field select {
+  width: 100%;
+}
+
+.inline-form {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+.inline-form .field {
+  flex: 1 1 260px;
+  margin: 0;
+}
+
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--muted);
+  margin: 4px 0 12px;
+}
+
+.code-note {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 12px 0 0;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}

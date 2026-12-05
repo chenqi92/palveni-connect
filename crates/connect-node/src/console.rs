@@ -54,9 +54,16 @@ enum Tab {
     Services,
     Account,
     Logs,
+    Web,
 }
 
-const TABS: [Tab; 4] = [Tab::Overview, Tab::Services, Tab::Account, Tab::Logs];
+const TABS: [Tab; 5] = [
+    Tab::Overview,
+    Tab::Services,
+    Tab::Account,
+    Tab::Logs,
+    Tab::Web,
+];
 
 impl Tab {
     fn title(self, lang: Lang) -> &'static str {
@@ -65,6 +72,7 @@ impl Tab {
             Self::Services => tr(lang, "Services", "服务"),
             Self::Account => tr(lang, "Account", "账号"),
             Self::Logs => tr(lang, "Log", "日志"),
+            Self::Web => tr(lang, "Web page", "网页"),
         }
     }
 
@@ -128,8 +136,24 @@ impl Form {
 #[derive(Debug, Clone)]
 enum Modal {
     Form(Form),
-    ConfirmRemove { id: String, name: String },
-    Probe { found: Vec<Found>, selected: usize },
+    ConfirmRemove {
+        id: String,
+        name: String,
+    },
+    /// Open the web page for 1 or 4 hours, or close it.
+    WebOpen {
+        choice: usize,
+    },
+    ConfirmResetPassword,
+    /// A setup code, shown once.
+    SetupCode {
+        code: String,
+        expires_at: u64,
+    },
+    Probe {
+        found: Vec<Found>,
+        selected: usize,
+    },
 }
 
 struct App {
@@ -233,7 +257,7 @@ impl App {
             KeyCode::BackTab | KeyCode::Left => {
                 self.tab = TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()];
             }
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='5') => {
                 let index = usize::from(c as u8 - b'1');
                 self.tab = TABS[index];
             }
@@ -247,6 +271,7 @@ impl App {
                 Tab::Services => self.on_services_key(key),
                 Tab::Account => self.on_account_key(key),
                 Tab::Logs => self.on_logs_key(key),
+                Tab::Web => self.on_web_key(key),
                 Tab::Overview => {}
             },
         }
@@ -374,6 +399,40 @@ impl App {
         }
     }
 
+    fn on_web_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('o') => self.modal = Some(Modal::WebOpen { choice: 0 }),
+            KeyCode::Char('x') => self.open_web(0),
+            KeyCode::Char('s') => match self.backend.web_setup_code() {
+                Ok((code, expires_at)) => self.modal = Some(Modal::SetupCode { code, expires_at }),
+                Err(error) => self.say(error, false),
+            },
+            KeyCode::Char('P') => self.modal = Some(Modal::ConfirmResetPassword),
+            _ => {}
+        }
+    }
+
+    fn open_web(&mut self, secs: u64) {
+        let lang = self.lang;
+        match self.backend.web_open(secs) {
+            Ok(Some(until)) => {
+                let minutes = until.saturating_sub(palveni_connect_proto::time::unix_now()) / 60;
+                self.say(
+                    match lang {
+                        Lang::En => format!(
+                            "The web page is open for {minutes} minutes; it closes by itself."
+                        ),
+                        Lang::Zh => format!("网页已开放 {minutes} 分钟，到点自动关闭。"),
+                    },
+                    true,
+                );
+            }
+            Ok(None) => self.say(tr(lang, "The web page is closed.", "网页已关闭。"), true),
+            Err(error) => self.say(error, false),
+        }
+        self.refresh();
+    }
+
     fn visible_logs(&self) -> Vec<&LogLine> {
         self.logs
             .iter()
@@ -385,6 +444,40 @@ impl App {
 
     fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) {
         match modal {
+            Modal::WebOpen { choice } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal = Some(Modal::WebOpen {
+                        choice: choice.saturating_sub(1),
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.modal = Some(Modal::WebOpen {
+                        choice: (choice + 1).min(2),
+                    });
+                }
+                KeyCode::Char('1') => self.open_web(3600),
+                KeyCode::Char('4') => self.open_web(4 * 3600),
+                KeyCode::Char('c') => self.open_web(0),
+                KeyCode::Enter => self.open_web([3600, 4 * 3600, 0][choice.min(2)]),
+                _ => {}
+            },
+            Modal::ConfirmResetPassword => {
+                if matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
+                    match self.backend.web_reset_password() {
+                        Ok(()) => self.say(
+                            tr(
+                                self.lang,
+                                "Password forgotten; everyone signed out. The page asks for a setup code.",
+                                "密码已清除，所有人已退出。网页会要求输入设置码。",
+                            ),
+                            true,
+                        ),
+                        Err(error) => self.say(error, false),
+                    }
+                    self.refresh();
+                }
+            }
+            Modal::SetupCode { .. } => {}
             Modal::ConfirmRemove { id, name } => match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => match self.backend.remove(&id) {
                     Ok(_) => {

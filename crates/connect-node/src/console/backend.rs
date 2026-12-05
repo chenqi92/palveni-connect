@@ -42,6 +42,11 @@ pub trait Backend {
     fn start_code(&mut self) -> Result<(), String>;
     fn cancel_code(&mut self);
     fn join_with_key(&mut self, key: &str) -> Result<String, String>;
+    /// Opens the web page for `secs` (0 closes it); until when.
+    fn web_open(&mut self, secs: u64) -> Result<Option<u64>, String>;
+    /// A one-time setup code for the web page's password.
+    fn web_setup_code(&mut self) -> Result<(String, u64), String>;
+    fn web_reset_password(&mut self) -> Result<(), String>;
 }
 
 fn segment(text: &str) -> String {
@@ -157,7 +162,15 @@ impl LiveBackend {
             network: NetworkSummary::default(),
             lock,
             services,
-            web: WebView::default(),
+            web: WebView {
+                enabled: config.web.enabled,
+                open_until: crate::web::WebState::load(&config.data_dir).open_now(unix_now()),
+                listening: Vec::new(),
+                password_set: crate::web::AuthFile::load(&config.data_dir)
+                    .map(|auth| auth.password_hash.is_some())
+                    .unwrap_or(false),
+                gateway: false,
+            },
             now: unix_now(),
         }
     }
@@ -358,6 +371,40 @@ impl Backend for LiveBackend {
             .block_on(enroll::join(&self.config, &identity, Some(key), |_| {}))
             .map(|saved| saved.credentials.owner_name)
             .map_err(|error| format!("{error:#}"))
+    }
+
+    fn web_open(&mut self, secs: u64) -> Result<Option<u64>, String> {
+        if self.live {
+            let opened: crate::api::WebOpened = self
+                .call(
+                    Method::POST,
+                    "/v1/web",
+                    Some(&serde_json::json!({ "openSecs": secs })),
+                )
+                .map_err(message)?;
+            return Ok(opened.open_until);
+        }
+        crate::web::open_for(&self.config.data_dir, secs).map_err(|error| format!("{error:#}"))
+    }
+
+    fn web_setup_code(&mut self) -> Result<(String, u64), String> {
+        if self.live {
+            let code: crate::api::SetupCode = self
+                .call::<(), _>(Method::POST, "/v1/web/setup-code", None)
+                .map_err(message)?;
+            return Ok((code.code, code.expires_at));
+        }
+        crate::web::issue_setup_code(&self.config.data_dir).map_err(|error| format!("{error:#}"))
+    }
+
+    fn web_reset_password(&mut self) -> Result<(), String> {
+        if self.live {
+            return self
+                .call::<(), serde_json::Value>(Method::POST, "/v1/web/reset-password", None)
+                .map(drop)
+                .map_err(message);
+        }
+        crate::web::reset_password(&self.config.data_dir).map_err(|error| format!("{error:#}"))
     }
 }
 
@@ -628,5 +675,25 @@ impl Backend for DemoBackend {
         } else {
             Err("the control server answered 404 (not_found): unknown key".into())
         }
+    }
+
+    fn web_open(&mut self, secs: u64) -> Result<Option<u64>, String> {
+        let web = &mut self.snapshot.status.web;
+        web.open_until = (secs > 0).then(|| unix_now() + secs);
+        web.listening = if secs > 0 {
+            vec!["127.0.0.1:7272".into()]
+        } else {
+            Vec::new()
+        };
+        Ok(web.open_until)
+    }
+
+    fn web_setup_code(&mut self) -> Result<(String, u64), String> {
+        Ok(("7KQM-X2PD-HT".into(), unix_now() + 86_400))
+    }
+
+    fn web_reset_password(&mut self) -> Result<(), String> {
+        self.snapshot.status.web.password_set = false;
+        Ok(())
     }
 }
