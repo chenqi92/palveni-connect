@@ -642,6 +642,18 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
      */
     func currentControlUrl()  -> String
     
+    /**
+     * Deletes the signed-in account on the server with everything that
+     * belongs to it: its devices (this install included), its nodes and
+     * their shares, the shares it holds, and its links to other services
+     * (signing in through one of them later starts a new, empty account).
+     * Then closes every tunnel of this client and forgets the session and
+     * the device id, as signing out does; the device secret and
+     * certificates stay. A `Server` error with status 409 means this is the
+     * server's last administrator; nothing is deleted then.
+     */
+    func deleteAccount() async throws 
+    
     func devicePublicKey()  -> String
     
     func devices() async throws  -> [ConnectDevice]
@@ -946,6 +958,32 @@ open func currentControlUrl() -> String  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Deletes the signed-in account on the server with everything that
+     * belongs to it: its devices (this install included), its nodes and
+     * their shares, the shares it holds, and its links to other services
+     * (signing in through one of them later starts a new, empty account).
+     * Then closes every tunnel of this client and forgets the session and
+     * the device id, as signing out does; the device secret and
+     * certificates stay. A `Server` error with status 409 means this is the
+     * server's last administrator; nothing is deleted then.
+     */
+open func deleteAccount()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_palveni_connect_ffi_fn_method_connectclient_delete_account(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_palveni_connect_ffi_rust_future_poll_void,
+            completeFunc: ffi_palveni_connect_ffi_rust_future_complete_void,
+            freeFunc: ffi_palveni_connect_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeConnectError_lift
+        )
 }
     
 open func devicePublicKey() -> String  {
@@ -3358,6 +3396,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_current_control_url() != 13029) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_delete_account() != 43935) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_device_public_key() != 35251) {
