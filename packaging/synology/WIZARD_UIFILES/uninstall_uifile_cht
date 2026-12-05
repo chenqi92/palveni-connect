@@ -1,0 +1,23 @@
+[
+  {
+    "step_title": "移除 Palveni Node",
+    "items": [
+      {
+        "type": "singleselect",
+        "desc": "要保留節點的身分、帳號和服務嗎？保留的話，重新安裝後仍是同一個節點。",
+        "subitems": [
+          {
+            "key": "wizard_keep_data",
+            "desc": "保留",
+            "defaultValue": true
+          },
+          {
+            "key": "wizard_delete_data",
+            "desc": "刪除（之後需重新加入帳號）",
+            "defaultValue": false
+          }
+        ]
+      }
+    ]
+  }
+]

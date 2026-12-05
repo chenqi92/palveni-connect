@@ -7,7 +7,10 @@
 #   3. images  connect、node 两个镜像，amd64、arm64 各在原生运行器上编译，先按摘要推到 GHCR
 #              （没有标签，发布前谁也拉不到）。
 #   4. node    家庭节点的安装包：Linux 静态二进制（x86_64、aarch64，各在原生运行器上编译），
-#              macOS 通用二进制（arm64 + x86_64，ad-hoc 签名，未经开发者签名和公证）。
+#              群晖 SPK（x86_64、armv8）、飞牛 fpk（x86、arm），macOS 通用二进制（arm64 + x86_64，
+#              ad-hoc 签名，未经开发者签名和公证）。SPK、fpk 用 tar 自己打，不需要群晖 toolkit 和
+#              飞牛 fnpack；打好后检查包结构，并在运行器上按 DSM、飞牛的方式跑一遍安装、启动和停止。
+#              都没签名：群晖手动安装时提示「未知发布者」，飞牛提示「未经验证应用」。
 #   5. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
 #              打标签 v<版本>，建 GitHub Release 并附上压缩包、节点安装包、SHA256SUMS，
 #              给每个文件生成构建来源证明（gh attestation verify 可查）。main 在构建期间有新提交时停下。
@@ -162,8 +165,12 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            synology: x86_64
+            fnos: x86
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            synology: armv8
+            fnos: arm
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
@@ -187,7 +194,15 @@ jobs:
           if ldd "$binary" 2>/dev/null | grep -q '=>'; then echo "::error::不是静态链接"; exit 1; fi
       - name: 打包
         run: |
-          scripts/package/tarball.sh "linux-${{ matrix.arch }}" "target/$TARGET/release/palveni-node" "$VERSION" dist
+          binary="target/$TARGET/release/palveni-node"
+          scripts/package/tarball.sh "linux-${{ matrix.arch }}" "$binary" "$VERSION" dist
+          scripts/package/spk.sh "${{ matrix.synology }}" "$binary" "$VERSION" dist
+          scripts/package/fpk.sh "${{ matrix.fnos }}" "$binary" "$VERSION" dist
+          scripts/package/check.sh dist/*
+      - name: 按 DSM、飞牛的方式安装、启动、停止
+        run: |
+          scripts/package/smoke.sh dist/*.spk
+          scripts/package/smoke.sh dist/*.fpk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node-linux-${{ matrix.arch }}
@@ -295,6 +310,9 @@ jobs:
           |---|---|
           | Linux x86_64 / aarch64 (static, any distribution) | palveni-node-$VERSION-linux-x86_64.tar.gz, palveni-node-$VERSION-linux-aarch64.tar.gz |
           | macOS 13+ (Apple silicon and Intel, not notarized: clear the quarantine first) | palveni-node-$VERSION-macos-universal.tar.gz |
+          | Synology DSM 7 (Package Center › Manual Install; unsigned, so DSM asks about the publisher) | PalveniNode-x86_64-*.spk (Intel/AMD), PalveniNode-armv8-*.spk (ARM 64-bit) |
+          | fnOS (App Center › Manual install; unsigned, so fnOS asks first) | palveninode_${VERSION}_x86.fpk, palveninode_${VERSION}_arm.fpk |
+          | UGREEN, other NAS with Docker | palveni/palveni-node:$VERSION with deploy/node-compose.yaml |
           | Docker | palveni/palveni-node:$VERSION |
 
           A node that has not joined an account now waits (and shows its code in paln) instead of exiting.

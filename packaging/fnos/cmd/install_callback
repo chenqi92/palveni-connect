@@ -1,0 +1,28 @@
+#!/bin/bash
+# After installing: node.toml from the wizard, and the one-time enrollment
+# key and lock keys for the first start. Run again, it keeps node.toml.
+. "$(dirname "$0")/common"
+umask 077
+mkdir -p "$DATA" || { say "无法创建 $DATA"; exit 1; }
+if [ ! -f "$CONF" ]; then
+  name="$(toml_text "${wizard_name:-}")"
+  [ -n "$name" ] || name="$(toml_text "$(hostname)")"
+  url="$(toml_text "${wizard_control_url:-https://connect.palveni.com}")"
+  key="$(toml_text "${wizard_server_key:-}")"
+  {
+    echo "# Palveni Node on fnOS. Add services from the desktop icon, with sudo paln"
+    echo "# over SSH, or: palveni-node service add <name> --target host:port"
+    echo "control_url = \"$url\""
+    if [ -n "$key" ]; then echo "server_key = \"$key\""; fi
+    echo "data_dir = \"$DATA\""
+    echo "name = \"$name\""
+    echo
+    echo "# The management page goes through fnOS's gateway (its sign-in, administrators"
+    echo "# only); no TCP port of its own."
+    echo "[web]"
+    echo "enabled = false"
+  } > "$CONF" || { say "无法写入 $CONF"; exit 1; }
+fi
+if [ -n "${wizard_enroll_key:-}" ]; then printf '%s\n' "$wizard_enroll_key" > "$DATA/enroll.key"; fi
+if [ -n "${wizard_lock_keys:-}" ]; then printf '%s\n' "$wizard_lock_keys" > "$DATA/lock-keys"; fi
+exit 0

@@ -1,0 +1,93 @@
+[
+  {
+    "step_title": "Palveni Node",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "The name your apps show for this node.",
+        "subitems": [
+          {
+            "key": "wizard_name",
+            "desc": "Node name",
+            "defaultValue": "",
+            "emptyText": "this NAS's host name",
+            "validator": { "allowBlank": true, "maxLength": 64 }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "The control server. Keep these two to use connect.palveni.com; for your own server, enter its address and its signing key (palveni-connect key).",
+        "subitems": [
+          {
+            "key": "wizard_control_url",
+            "desc": "Control server",
+            "defaultValue": "https://connect.palveni.com",
+            "validator": {
+              "allowBlank": false,
+              "regex": { "expr": "/^https:\\/\\/[^\\s\"\\\\]+$/", "errorText": "An https:// address" }
+            }
+          },
+          {
+            "key": "wizard_server_key",
+            "desc": "Signing key",
+            "defaultValue": "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e",
+            "validator": {
+              "allowBlank": true,
+              "regex": { "expr": "/^([0-9a-f]{64})?$/", "errorText": "64 hexadecimal characters" }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "Join your account",
+    "items": [
+      {
+        "type": "password",
+        "desc": "A one-time enrollment key created in the app (Settings > Palveni Connect > Add node > Enrollment key). Leave it empty to join with the code the node shows: open Palveni Node from the main menu after installing. The code cannot be shown here: the node asks the control server for it once it runs.",
+        "subitems": [
+          {
+            "key": "wizard_enroll_key",
+            "desc": "Enrollment key",
+            "validator": {
+              "allowBlank": true,
+              "regex": { "expr": "/^(pck_[A-Za-z0-9_-]+)?$/", "errorText": "Starts with pck_" }
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "Optional: lock public keys from the app, separated by commas. The node is locked from its first start: only your own devices get in.",
+        "subitems": [
+          {
+            "key": "wizard_lock_keys",
+            "desc": "Lock keys",
+            "validator": {
+              "allowBlank": true,
+              "regex": { "expr": "/^[0-9a-f, ]*$/", "errorText": "Hexadecimal keys separated by commas" }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "Management page",
+    "items": [
+      {
+        "type": "password",
+        "desc": "A password for the node's management page (at least 10 characters). The page opens from the DSM main menu, on the home network only (port 7272); it is never reachable through a tunnel or relay.",
+        "subitems": [
+          {
+            "key": "wizard_password",
+            "desc": "Password",
+            "validator": { "allowBlank": false, "minLength": 10 }
+          }
+        ]
+      }
+    ]
+  }
+]

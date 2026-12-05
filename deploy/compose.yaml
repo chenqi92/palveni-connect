@@ -44,6 +44,8 @@ services:
     security_opt: [no-new-privileges:true]
     profiles: [edge]
 
+  # 家庭节点。终端界面：docker compose exec node paln（或在主机上装 deploy/paln）。
+  # 没加入账号时节点常驻等待，用 paln 显示加入代码。只要节点（没有 node.toml）的写法见 node-compose.yaml。
   node:
     image: palveni/palveni-node:latest   # 或 ghcr.io/chenqi92/palveni-node；生产环境写固定版本号
     restart: unless-stopped

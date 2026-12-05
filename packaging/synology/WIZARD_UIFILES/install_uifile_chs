@@ -1,0 +1,111 @@
+[
+  {
+    "step_title": "Palveni Node",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "App 里显示的节点名称。",
+        "subitems": [
+          {
+            "key": "wizard_name",
+            "desc": "节点名称",
+            "defaultValue": "",
+            "emptyText": "默认用这台 NAS 的主机名",
+            "validator": {
+              "allowBlank": true,
+              "maxLength": 64
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "控制端。保持这两项不变即使用 connect.palveni.com；自建控制端时填它的地址和签名公钥（在控制端运行 palveni-connect key 得到）。",
+        "subitems": [
+          {
+            "key": "wizard_control_url",
+            "desc": "控制端地址",
+            "defaultValue": "https://connect.palveni.com",
+            "validator": {
+              "allowBlank": false,
+              "regex": {
+                "expr": "/^https:\\/\\/[^\\s\"\\\\]+$/",
+                "errorText": "请填 https:// 开头的地址"
+              }
+            }
+          },
+          {
+            "key": "wizard_server_key",
+            "desc": "签名公钥",
+            "defaultValue": "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^([0-9a-f]{64})?$/",
+                "errorText": "64 个十六进制字符"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "加入账号",
+    "items": [
+      {
+        "type": "password",
+        "desc": "在 App 里生成的一次性加入密钥（设置 › Palveni Connect › 添加节点 › 生成加入密钥）。不填也可以：装好后从主菜单打开 Palveni Node，按页面上的代码在 App 里加入。代码要节点运行后向控制端申请，所以这里显示不了。",
+        "subitems": [
+          {
+            "key": "wizard_enroll_key",
+            "desc": "加入密钥",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^(pck_[A-Za-z0-9_-]+)?$/",
+                "errorText": "以 pck_ 开头"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "可选：App 给出的锁公钥，多个用逗号分隔。节点从第一次启动就上锁，只有你自己的设备能进。",
+        "subitems": [
+          {
+            "key": "wizard_lock_keys",
+            "desc": "锁公钥",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^[0-9a-f, ]*$/",
+                "errorText": "十六进制公钥，用逗号分隔"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "管理页面",
+    "items": [
+      {
+        "type": "password",
+        "desc": "节点管理页面的密码（至少 10 个字符）。页面从 DSM 主菜单打开，只在局域网里能用（端口 7272），不会经隧道或中转对外提供。",
+        "subitems": [
+          {
+            "key": "wizard_password",
+            "desc": "密码",
+            "validator": {
+              "allowBlank": false,
+              "minLength": 10
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

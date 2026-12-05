@@ -1,0 +1,56 @@
+[
+  {
+    "stepTitle": "Palveni Node",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "家庭节点把这台 NAS 上的服务交给你自己的 App。装好后从桌面图标打开管理页面（用飞牛的管理员登录），在里面加入账号、添加服务。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_name",
+        "label": "节点名称（App 里显示，可不填）",
+        "initValue": "",
+        "rules": [{ "max": 64, "message": "最多 64 个字符" }]
+      },
+      {
+        "type": "text",
+        "field": "wizard_control_url",
+        "label": "控制端地址",
+        "initValue": "https://connect.palveni.com",
+        "rules": [
+          { "required": true, "message": "请填控制端地址" },
+          { "pattern": "^https://[^\\s\"\\\\]+$", "message": "请填 https:// 开头的地址" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_server_key",
+        "label": "控制端签名公钥（用 connect.palveni.com 时保持不变）",
+        "initValue": "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e",
+        "rules": [{ "pattern": "^([0-9a-f]{64})?$", "message": "64 个十六进制字符" }]
+      }
+    ]
+  },
+  {
+    "stepTitle": "加入账号",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "可以填在 App 里生成的一次性加入密钥（设置 › Palveni Connect › 添加节点 › 生成加入密钥）。不填也行：装好后打开管理页面的「账号」页，按显示的代码在 App 里加入。代码要节点运行后向控制端申请，所以这里显示不了。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_enroll_key",
+        "label": "加入密钥（可不填）",
+        "rules": [{ "pattern": "^(pck_[A-Za-z0-9_-]+)?$", "message": "以 pck_ 开头" }]
+      },
+      {
+        "type": "text",
+        "field": "wizard_lock_keys",
+        "label": "锁公钥（可不填，多个用逗号分隔；填了节点从第一次启动就上锁）",
+        "rules": [{ "pattern": "^[0-9a-f, ]*$", "message": "十六进制公钥，用逗号分隔" }]
+      }
+    ]
+  }
+]

@@ -1,0 +1,8 @@
+{
+  "port-config": {
+    "protocol-file": "ui/PalveniNode.sc"
+  },
+  "usr-local-linker": {
+    "bin": ["bin/paln", "bin/palveni-node"]
+  }
+}

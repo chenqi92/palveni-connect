@@ -1,0 +1,14 @@
+#!/bin/sh
+# paln on Synology DSM: the home node's terminal console. The node's files
+# belong to the package's own user, so run it with sudo.
+CONF=/var/packages/PalveniNode/var/node.toml
+BIN=/var/packages/PalveniNode/target/bin/palveni-node
+lang=""
+case "${LANG:-}${LC_ALL:-}" in *zh*) lang="--lang zh" ;; esac
+for arg in "$@"; do case "$arg" in --lang|--lang=*) lang="" ;; esac; done
+if [ "$(id -u)" != 0 ]; then
+  echo "paln: the node's files belong to the package; run: sudo paln" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086
+exec "$BIN" --config "$CONF" console $lang "$@"

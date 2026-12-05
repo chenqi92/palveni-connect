@@ -1,0 +1,39 @@
+# Palveni Connect 家庭节点：只有节点、不用写 node.toml 的 Docker Compose 模板。
+# 适合绿联 UGOS Pro 的 Docker「项目」、群晖 Container Manager、飞牛和其他装了 Docker 的 NAS。
+#
+#   1. 镜像版本号换成 Release 页面上的最新版本（不要用 latest）；
+#   2. 数据默认放在 Docker 卷 palveni-node-data 里。想放到 NAS 的某个文件夹：把 volumes 那一行改成
+#      <文件夹的绝对路径>:/data，再打开 user 那一行填你在 NAS 上的 UID:GID（终端里 id 命令可查），
+#      否则容器里的用户（1000）可能没有写权限；
+#   3. 部署后看容器日志：没加入账号时节点会等待，并打印网页管理的一次性设置码；
+#   4. 浏览器打开 http://<NAS 的局域网地址>:7272 ，用设置码设密码，在「账号」页显示代码后到 App 里加入，
+#      在「服务」页添加服务（也可以「探测本机服务」）。终端里也可以：docker exec -it palveni-node paln
+#
+# 网页管理只在本机和局域网能打开：别处来的连接直接断开，也不会经隧道或中转对外。
+# 不要在路由器上转发 7272 端口。
+services:
+  node:
+    image: palveni/palveni-node:0.2.7   # 或 ghcr.io/chenqi92/palveni-node:<版本>
+    container_name: palveni-node
+    restart: unless-stopped
+    # 直连打洞要用宿主机网络；转发的目标通常也在局域网里。网页管理端口 7272 随之在宿主机上。
+    network_mode: host
+    environment:
+      PALVENI_NODE_CONTROL_URL: https://connect.palveni.com
+      # connect.palveni.com 的签名公钥；自建控制端时换成 palveni-connect key 的输出。
+      PALVENI_NODE_SERVER_KEY: 80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e
+      PALVENI_NODE_NAME: home-nas
+      # 网页管理：lan = 本机所有局域网地址的 7272 端口；off 关闭。
+      PALVENI_NODE_WEB: lan
+      # 第一次启动用的一次性加入密钥（App 里生成，pck_ 开头）和锁公钥，可不填。
+      # PALVENI_NODE_ENROLL_KEY: pck_...
+      # PALVENI_NODE_LOCK_KEYS: <锁公钥>
+    # user: "1026:100"
+    volumes:
+      - palveni-node-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  palveni-node-data:

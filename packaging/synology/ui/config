@@ -1,0 +1,16 @@
+{
+  ".url": {
+    "com.palveni.node": {
+      "type": "url",
+      "title": "Palveni Node",
+      "desc": "Palveni Connect home node: status, joining an account, services",
+      "icon": "images/icon_{0}.png",
+      "protocol": "http",
+      "port": "7272",
+      "url": "/",
+      "allUsers": false,
+      "grantPrivilege": "local",
+      "advanceGrantPrivilege": true
+    }
+  }
+}

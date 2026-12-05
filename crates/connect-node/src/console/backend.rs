@@ -193,6 +193,14 @@ impl LiveBackend {
     }
 }
 
+/// After joining from the console as root (the node stopped), the node's
+/// key and credentials must stay readable by the node's own user.
+fn give_files_to_owner(config: &NodeConfig) {
+    for path in [config.key_path(), config.credentials_path()] {
+        services::give_to_owner(&path, &config.data_dir);
+    }
+}
+
 fn message(error: LocalError) -> String {
     error.to_string()
 }
@@ -331,6 +339,7 @@ impl Backend for LiveBackend {
             })
             .await;
             *code.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            give_files_to_owner(&config);
             if let Err(error) = result {
                 *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("{error:#}"));
             }
@@ -367,10 +376,13 @@ impl Backend for LiveBackend {
         }
         let identity = SecretIdentity::load_or_create(&self.config.key_path())
             .map_err(|error| error.to_string())?;
-        self.rt
+        let joined = self
+            .rt
             .block_on(enroll::join(&self.config, &identity, Some(key), |_| {}))
             .map(|saved| saved.credentials.owner_name)
-            .map_err(|error| format!("{error:#}"))
+            .map_err(|error| format!("{error:#}"));
+        give_files_to_owner(&self.config);
+        joined
     }
 
     fn web_open(&mut self, secs: u64) -> Result<Option<u64>, String> {

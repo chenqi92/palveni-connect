@@ -1,0 +1,21 @@
+#!/bin/sh
+# Shared by the package scripts. DSM sets SYNOPKG_PKGDEST (the installed
+# files) and SYNOPKG_PKGVAR (data kept across upgrades).
+DEST="${SYNOPKG_PKGDEST:-/var/packages/PalveniNode/target}"
+VAR="${SYNOPKG_PKGVAR:-/var/packages/PalveniNode/var}"
+BIN="$DEST/bin/palveni-node"
+CONF="$VAR/node.toml"
+DATA="$VAR/data"
+PIDFILE="$VAR/palveni-node.pid"
+LOG="$VAR/palveni-node.log"
+
+# Shown to the user when a step fails.
+say() {
+  if [ -n "${SYNOPKG_TEMP_LOGFILE:-}" ]; then echo "$1" > "$SYNOPKG_TEMP_LOGFILE"; fi
+  echo "$1" >&2
+}
+
+# A value for a TOML string: no quotes, backslashes or control characters.
+toml_text() {
+  printf '%s' "$1" | tr -d '"\\\000-\037' | cut -c1-200
+}

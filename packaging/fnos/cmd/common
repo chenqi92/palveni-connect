@@ -1,0 +1,22 @@
+#!/bin/bash
+# Shared by the lifecycle scripts. fnOS sets TRIM_APPDEST (the installed
+# files), TRIM_PKGVAR (data kept across restarts and upgrades) and
+# TRIM_TEMP_LOGFILE (a message the user sees when a step fails).
+DEST="${TRIM_APPDEST:-/var/apps/palveninode/target}"
+VAR="${TRIM_PKGVAR:-/var/apps/palveninode/var}"
+BIN="$DEST/bin/palveni-node"
+CONF="$VAR/node.toml"
+DATA="$VAR/data"
+PIDFILE="$VAR/palveni-node.pid"
+LOG="$VAR/palveni-node.log"
+SOCKET="$DEST/app.sock"
+PREFIX="/app/palveninode"
+
+say() {
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then echo "$1" > "$TRIM_TEMP_LOGFILE"; fi
+  echo "$1" >&2
+}
+
+toml_text() {
+  printf '%s' "$1" | tr -d '"\\\000-\037' | cut -c1-200
+}

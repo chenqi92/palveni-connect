@@ -1,0 +1,17 @@
+[
+  {
+    "stepTitle": "卸载 Palveni Node",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "默认保留节点的身份、账号和服务，重新安装后还是同一个节点。"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_delete_data",
+        "label": "同时删除节点的数据（之后要重新加入账号）",
+        "initValue": false
+      }
+    ]
+  }
+]

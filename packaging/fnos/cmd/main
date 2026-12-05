@@ -1,0 +1,46 @@
+#!/bin/bash
+# Start, stop and status. The management page is served to fnOS's gateway
+# on $TRIM_APPDEST/app.sock: fnOS checks its own sign-in, the node lets
+# administrators in. No TCP port is opened for it.
+. "$(dirname "$0")/common"
+
+running() {
+  [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
+case "$1" in
+  start)
+    running && exit 0
+    "$BIN" --config "$CONF" run --log-file "$LOG" \
+      --gateway-socket "$SOCKET" --gateway-prefix "$PREFIX" >/dev/null 2>&1 &
+    echo $! > "$PIDFILE"
+    # Up when the gateway socket is there (or the process is gone).
+    for _ in $(seq 1 20); do
+      [ -S "$SOCKET" ] && exit 0
+      running || break
+      sleep 0.5
+    done
+    if running; then exit 0; fi
+    say "Palveni Node 没能启动，详情见 $LOG。"
+    rm -f "$PIDFILE"
+    exit 1
+    ;;
+  stop)
+    if running; then
+      pid="$(cat "$PIDFILE")"
+      kill -TERM "$pid" 2>/dev/null
+      for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+      kill -KILL "$pid" 2>/dev/null
+    fi
+    rm -f "$PIDFILE" "$SOCKET"
+    exit 0
+    ;;
+  status)
+    running && exit 0
+    exit 3
+    ;;
+  *)
+    say "Unknown command: $1"
+    exit 1
+    ;;
+esac

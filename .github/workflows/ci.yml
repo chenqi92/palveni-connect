@@ -23,3 +23,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: 节点安装包的结构，以及按 DSM、飞牛的方式安装、启动、停止
+        run: |
+          cargo build --locked -p palveni-connect-node
+          # Without debug information: the packages only need a binary that runs.
+          strip -o /tmp/palveni-node target/debug/palveni-node
+          for package in "tarball linux-x86_64" "spk x86_64" "fpk x86"; do
+            set -- $package
+            scripts/package/$1.sh "$2" /tmp/palveni-node 0.0.0 dist
+          done
+          scripts/package/check.sh dist/*
+          scripts/package/smoke.sh dist/*.spk
+          scripts/package/smoke.sh dist/*.fpk

@@ -1,0 +1,111 @@
+[
+  {
+    "step_title": "Palveni Node",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "App 裡顯示的節點名稱。",
+        "subitems": [
+          {
+            "key": "wizard_name",
+            "desc": "節點名稱",
+            "defaultValue": "",
+            "emptyText": "預設使用這台 NAS 的主機名稱",
+            "validator": {
+              "allowBlank": true,
+              "maxLength": 64
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "控制端。保留這兩項即使用 connect.palveni.com；自架控制端時請填入它的位址和簽章公鑰（在控制端執行 palveni-connect key 取得）。",
+        "subitems": [
+          {
+            "key": "wizard_control_url",
+            "desc": "控制端位址",
+            "defaultValue": "https://connect.palveni.com",
+            "validator": {
+              "allowBlank": false,
+              "regex": {
+                "expr": "/^https:\\/\\/[^\\s\"\\\\]+$/",
+                "errorText": "請填入以 https:// 開頭的位址"
+              }
+            }
+          },
+          {
+            "key": "wizard_server_key",
+            "desc": "簽章公鑰",
+            "defaultValue": "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^([0-9a-f]{64})?$/",
+                "errorText": "64 個十六進位字元"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "加入帳號",
+    "items": [
+      {
+        "type": "password",
+        "desc": "在 App 中產生的一次性加入金鑰（設定 › Palveni Connect › 新增節點 › 產生加入金鑰）。也可以不填：安裝後從主選單開啟 Palveni Node，依頁面上的代碼在 App 中加入。代碼需在節點執行後向控制端申請，因此無法在這裡顯示。",
+        "subitems": [
+          {
+            "key": "wizard_enroll_key",
+            "desc": "加入金鑰",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^(pck_[A-Za-z0-9_-]+)?$/",
+                "errorText": "以 pck_ 開頭"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "選填：App 提供的鎖定公鑰，多個請以逗號分隔。節點從第一次啟動就上鎖，只有你自己的裝置能進入。",
+        "subitems": [
+          {
+            "key": "wizard_lock_keys",
+            "desc": "鎖定公鑰",
+            "validator": {
+              "allowBlank": true,
+              "regex": {
+                "expr": "/^[0-9a-f, ]*$/",
+                "errorText": "十六進位公鑰，以逗號分隔"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "step_title": "管理頁面",
+    "items": [
+      {
+        "type": "password",
+        "desc": "節點管理頁面的密碼（至少 10 個字元）。頁面從 DSM 主選單開啟，僅限區域網路使用（連接埠 7272），不會經由通道或中繼對外提供。",
+        "subitems": [
+          {
+            "key": "wizard_password",
+            "desc": "密碼",
+            "validator": {
+              "allowBlank": false,
+              "minLength": 10
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

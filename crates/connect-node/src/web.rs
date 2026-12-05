@@ -128,7 +128,9 @@ impl WebState {
 
     pub fn save(&self, data_dir: &Path) -> anyhow::Result<()> {
         write_private_file(&Self::path(data_dir), &serde_json::to_vec_pretty(self)?)
-            .context("cannot save the web page's state")
+            .context("cannot save the web page's state")?;
+        crate::services::give_to_owner(&Self::path(data_dir), data_dir);
+        Ok(())
     }
 
     pub fn open_now(&self, now: u64) -> Option<u64> {
@@ -181,7 +183,9 @@ impl AuthFile {
 
     pub fn save(&self, data_dir: &Path) -> anyhow::Result<()> {
         write_private_file(&Self::path(data_dir), &serde_json::to_vec_pretty(self)?)
-            .context("cannot save the web page's password")
+            .context("cannot save the web page's password")?;
+        crate::services::give_to_owner(&Self::path(data_dir), data_dir);
+        Ok(())
     }
 }
 

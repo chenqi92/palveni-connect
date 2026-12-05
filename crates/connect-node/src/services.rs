@@ -550,6 +550,22 @@ impl ServiceSource {
     }
 }
 
+/// Gives a file written in the data directory to the directory's owner.
+/// Run as root (`sudo paln` on a NAS, whose node runs as the package's own
+/// user), a file would otherwise end up owned by root and the node could
+/// not read it.
+pub fn give_to_owner(path: &Path, data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(dir), Ok(file)) = (std::fs::metadata(data_dir), std::fs::metadata(path))
+            && (dir.uid(), dir.gid()) != (file.uid(), file.gid())
+        {
+            let _ = std::os::unix::fs::lchown(path, Some(dir.uid()), Some(dir.gid()));
+        }
+    }
+}
+
 pub fn services_path(data_dir: &Path) -> PathBuf {
     data_dir.join("services.json")
 }
@@ -582,6 +598,8 @@ pub fn modify<T>(
     registry.file.revision += 1;
     registry.file.version = file_version();
     registry.file.save(&path)?;
+    give_to_owner(&path, data_dir);
+    give_to_owner(&lock_path, data_dir);
     drop(lock);
     Ok(Ok((value, registry)))
 }

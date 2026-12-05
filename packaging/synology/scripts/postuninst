@@ -1,0 +1,8 @@
+#!/bin/sh
+# Removing the package (not upgrading it): delete the node's data only when
+# the user chose to in the uninstall wizard.
+. "$(dirname "$0")/common"
+if [ "${SYNOPKG_PKG_STATUS:-}" = "UNINSTALL" ] && [ "${wizard_delete_data:-false}" = "true" ]; then
+  rm -rf "$DATA" "$CONF" "$LOG" "$LOG.1" "$PIDFILE"
+fi
+exit 0

@@ -1,0 +1,23 @@
+[
+  {
+    "step_title": "Remove Palveni Node",
+    "items": [
+      {
+        "type": "singleselect",
+        "desc": "Keep the node's identity, account and services? Keeping them lets a reinstall carry on as the same node.",
+        "subitems": [
+          {
+            "key": "wizard_keep_data",
+            "desc": "Keep them",
+            "defaultValue": true
+          },
+          {
+            "key": "wizard_delete_data",
+            "desc": "Delete them (the node must join an account again)",
+            "defaultValue": false
+          }
+        ]
+      }
+    ]
+  }
+]

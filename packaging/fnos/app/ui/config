@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "palveninode.main": {
+      "title": "Palveni Node",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/palveninode",
+      "gatewaySocket": "app.sock",
+      "url": "/app/palveninode/",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}

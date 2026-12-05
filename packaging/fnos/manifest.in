@@ -1,0 +1,14 @@
+appname=palveninode
+version=@VERSION@
+display_name=Palveni Node
+desc=Palveni Connect 的家庭节点：让你自己的 App 在外面也能打开这台 NAS 上的服务，网络允许时直连，端到端加密。从桌面图标打开管理页面（用飞牛的管理员登录），或 SSH 里运行 sudo paln。
+source=thirdparty
+platform=@PLATFORM@
+maintainer=Palveni
+maintainer_url=https://github.com/chenqi92/palveni-connect
+distributor=Palveni
+distributor_url=https://github.com/chenqi92/palveni-connect
+os_min_version=1.1.3100
+desktop_uidir=ui
+desktop_applaunchname=palveninode.main
+ctl_stop=true
