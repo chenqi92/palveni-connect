@@ -1,3 +1,4 @@
 /target
 /Docs/
 *.sqlite3*
+.openidea/

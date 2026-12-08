@@ -22,7 +22,7 @@ use palveni_connect_proto::api::{GrantReply, GrantRequest, NodeDial, RelayDirect
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, RefusalCode, close};
 use palveni_connect_proto::{EndpointKey, SecretIdentity, ServiceScope};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -90,6 +90,8 @@ pub struct Connector {
     /// Every tunnel opened here, shared or not, to tell whether the endpoint
     /// is still in use.
     tunnels: Arc<Mutex<Vec<Weak<TunnelShared>>>>,
+    /// Loopback service endpoints served here, re-checked on network/wake transitions.
+    endpoints: Arc<Mutex<Vec<Weak<EndpointState>>>>,
     relay_only: bool,
     _idle: Arc<AbortOnDrop>,
 }
@@ -283,6 +285,7 @@ impl Connector {
         transport.endpoint().await?;
         let shared: Arc<SharedTunnels> = Arc::default();
         let tunnels: Arc<Mutex<Vec<Weak<TunnelShared>>>> = Arc::default();
+        let endpoints: Arc<Mutex<Vec<Weak<EndpointState>>>> = Arc::default();
         let idle = tokio::spawn(watch_idle(
             Arc::downgrade(&transport),
             Arc::downgrade(&shared),
@@ -296,6 +299,7 @@ impl Connector {
             certificates: Arc::new(RwLock::new(Vec::new())),
             shared,
             tunnels,
+            endpoints,
             relay_only: options.relay_only,
             _idle: Arc::new(AbortOnDrop(idle)),
         })
@@ -331,7 +335,14 @@ impl Connector {
         service: &str,
         bind: SocketAddr,
     ) -> Result<ServiceEndpoint, ClientError> {
-        ServiceEndpoint::start(self.clone(), node_id, service, bind).await
+        let endpoint = ServiceEndpoint::start(self.clone(), node_id, service, bind).await?;
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        endpoints.retain(|existing| existing.strong_count() > 0);
+        endpoints.push(Arc::downgrade(&endpoint.state));
+        Ok(endpoint)
     }
 
     /// Device certificates from node owners (for locked nodes), presented
@@ -606,6 +617,17 @@ impl Connector {
     pub async fn network_changed(&self) {
         if let Some(endpoint) = self.transport.current().await {
             endpoint.network_change().await;
+        }
+        let live_endpoints: Vec<Arc<EndpointState>> = {
+            let mut endpoints = self
+                .endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            endpoints.retain(|entry| entry.strong_count() > 0);
+            endpoints.iter().filter_map(Weak::upgrade).collect()
+        };
+        for endpoint in live_endpoints {
+            let _ = endpoint.ensure_listening().await;
         }
     }
 
@@ -919,13 +941,29 @@ impl Tunnel {
         let cancel = self.shared.cancel.child_token();
         let (tunnel, service, stop) = (self.clone(), service.to_owned(), cancel.clone());
         let task = tokio::spawn(async move {
+            let mut consecutive_errors: usize = 0;
             loop {
                 let accepted = tokio::select! {
                     () = stop.cancelled() => break,
                     accepted = listener.accept() => accepted,
                 };
-                let Ok((mut tcp, peer)) = accepted else {
-                    continue;
+                let (mut tcp, peer) = match accepted {
+                    Ok(pair) => {
+                        consecutive_errors = 0;
+                        pair
+                    }
+                    Err(error) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if is_transient_accept_error(&error) && consecutive_errors < 8 {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        warn!(%service, %error, "forward listener failed");
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
                 };
                 let _ = tcp.set_nodelay(true);
                 let (tunnel, service) = (tunnel.clone(), service.clone());
@@ -1047,25 +1085,173 @@ async fn renew(
 /// the first connection arrives, unless [`ServiceEndpoint::warm_up`] is called.
 #[derive(Clone)]
 pub struct ServiceEndpoint {
-    local_addr: SocketAddr,
     state: Arc<EndpointState>,
     _task: Arc<AbortOnDrop>,
+}
+
+enum ListenerControl {
+    Rebind(tokio::sync::oneshot::Sender<Result<SocketAddr, ClientError>>),
+    #[cfg(test)]
+    SimulateDefunct(tokio::sync::oneshot::Sender<()>),
 }
 
 struct EndpointState {
     connector: Connector,
     node_id: String,
     service: String,
-    last_error: std::sync::Mutex<Option<String>>,
+    local_addr: Mutex<SocketAddr>,
+    ephemeral_port: bool,
+    probes: Mutex<std::collections::HashMap<SocketAddr, tokio::sync::oneshot::Sender<()>>>,
+    control_tx: tokio::sync::mpsc::Sender<ListenerControl>,
+    rebind_guard: tokio::sync::Mutex<()>,
+    last_error: Mutex<Option<String>>,
     stop: CancellationToken,
 }
 
+impl std::fmt::Debug for EndpointState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointState")
+            .field("node_id", &self.node_id)
+            .field("service", &self.service)
+            .field("local_addr", &self.local_addr())
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+async fn bind_loopback_once(
+    preferred: SocketAddr,
+    ephemeral_fallback: bool,
+) -> Result<(TcpListener, SocketAddr), ClientError> {
+    match TcpListener::bind(preferred).await {
+        Ok(listener) => {
+            let addr = listener.local_addr().map_err(ClientError::transport)?;
+            Ok((listener, addr))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            if ephemeral_fallback {
+                let fallback = SocketAddr::new(preferred.ip(), 0);
+                let listener = TcpListener::bind(fallback)
+                    .await
+                    .map_err(ClientError::transport)?;
+                let addr = listener.local_addr().map_err(ClientError::transport)?;
+                Ok((listener, addr))
+            } else {
+                Err(ClientError::PortInUse(preferred.port()))
+            }
+        }
+        Err(error) => Err(ClientError::transport(error)),
+    }
+}
+
+async fn rebind_loopback_with_backoff(
+    preferred: SocketAddr,
+    ephemeral_fallback: bool,
+    stop: &CancellationToken,
+) -> Option<(TcpListener, SocketAddr)> {
+    let mut backoff = Duration::from_millis(50);
+    loop {
+        if let Ok(bound) = bind_loopback_once(preferred, ephemeral_fallback).await {
+            return Some(bound);
+        }
+        tokio::select! {
+            () = stop.cancelled() => return None,
+            () = sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
+}
+
 impl EndpointState {
+    fn local_addr(&self) -> SocketAddr {
+        *self
+            .local_addr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_local_addr(&self, addr: SocketAddr) {
+        *self
+            .local_addr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = addr;
+    }
+
+    fn take_probe(&self, peer: &SocketAddr) -> Option<tokio::sync::oneshot::Sender<()>> {
+        self.probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(peer)
+    }
+
     fn remember(&self, error: &ClientError) {
         *self
             .last_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+            .unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+    }
+
+    /// Verifies the loopback listener still accepts TCP connections (iOS XNU
+    /// `sodefunct` can reclaim a listening socket silently during app
+    /// suspension) without opening a remote stream, rebinding it if dead.
+    async fn ensure_listening(&self) -> Result<(), ClientError> {
+        if self.stop.is_cancelled() {
+            return Err(ClientError::Closed("the endpoint was stopped".into()));
+        }
+        let _guard = self.rebind_guard.lock().await;
+        if self.probe_once().await.is_ok() {
+            return Ok(());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.control_tx
+            .send(ListenerControl::Rebind(tx))
+            .await
+            .map_err(|_| ClientError::Closed("the endpoint stopped".into()))?;
+        rx.await
+            .map_err(|_| ClientError::Closed("the endpoint stopped".into()))??;
+        Ok(())
+    }
+
+    async fn probe_once(&self) -> Result<(), ()> {
+        let addr = self.local_addr();
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .map_err(|_| ())?;
+        socket.bind(SocketAddr::new(addr.ip(), 0)).map_err(|_| ())?;
+        let peer = socket.local_addr().map_err(|_| ())?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, tx);
+        match timeout(Duration::from_millis(100), socket.connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let accepted = timeout(Duration::from_millis(100), rx).await;
+                if matches!(accepted, Ok(Ok(()))) {
+                    drop(stream);
+                    return Ok(());
+                }
+                self.take_probe(&peer);
+                drop(stream);
+                Err(())
+            }
+            _ => {
+                self.take_probe(&peer);
+                Err(())
+            }
+        }
     }
 
     /// Opens a stream, retrying once on a fresh tunnel if the shared one
@@ -1089,7 +1275,7 @@ impl EndpointState {
 impl std::fmt::Debug for ServiceEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceEndpoint")
-            .field("local_addr", &self.local_addr)
+            .field("local_addr", &self.local_addr())
             .field("node_id", &self.state.node_id)
             .field("service", &self.state.service)
             .finish_non_exhaustive()
@@ -1111,48 +1297,140 @@ impl ServiceEndpoint {
             }
         })?;
         let local_addr = listener.local_addr().map_err(ClientError::transport)?;
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(4);
         let state = Arc::new(EndpointState {
             connector,
             node_id: node_id.to_owned(),
             service: service.to_owned(),
-            last_error: std::sync::Mutex::new(None),
+            local_addr: Mutex::new(local_addr),
+            ephemeral_port: bind.port() == 0,
+            probes: Mutex::new(std::collections::HashMap::new()),
+            control_tx,
+            rebind_guard: tokio::sync::Mutex::new(()),
+            last_error: Mutex::new(None),
             stop: CancellationToken::new(),
         });
         let task_state = state.clone();
         let task = tokio::spawn(async move {
+            let mut listener = Some(listener);
+            let mut consecutive_errors: usize = 0;
             loop {
-                let accepted = tokio::select! {
-                    () = task_state.stop.cancelled() => break,
-                    accepted = listener.accept() => accepted,
-                };
-                let Ok((mut tcp, _)) = accepted else {
+                let Some(active) = listener.as_ref() else {
+                    let wanted = task_state.local_addr();
+                    let Some((rebound, actual)) = rebind_loopback_with_backoff(
+                        wanted,
+                        task_state.ephemeral_port,
+                        &task_state.stop,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    task_state.set_local_addr(actual);
+                    consecutive_errors = 0;
+                    listener = Some(rebound);
                     continue;
                 };
-                let _ = tcp.set_nodelay(true);
-                let state = task_state.clone();
-                tokio::spawn(async move {
-                    match state.open_stream().await {
-                        Ok((_activity, send, recv)) => {
-                            let mut quic = tokio::io::join(recv, send);
-                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut quic).await;
-                        }
-                        Err(error) => {
-                            warn!(node = %state.node_id, service = %state.service, %error, "cannot reach the service");
-                            state.remember(&error);
+                tokio::select! {
+                    () = task_state.stop.cancelled() => break,
+                    Some(cmd) = control_rx.recv() => {
+                        match cmd {
+                            ListenerControl::Rebind(reply) => {
+                                // Drop the defunct listener first so the kernel releases its port.
+                                listener = None;
+                                let wanted = task_state.local_addr();
+                                match bind_loopback_once(wanted, task_state.ephemeral_port).await {
+                                    Ok((rebound, actual)) => {
+                                        task_state.set_local_addr(actual);
+                                        consecutive_errors = 0;
+                                        listener = Some(rebound);
+                                        let _ = reply.send(Ok(actual));
+                                    }
+                                    Err(error) => {
+                                        let _ = reply.send(Err(error));
+                                    }
+                                }
+                            }
+                            #[cfg(test)]
+                            ListenerControl::SimulateDefunct(done) => {
+                                // Drop the listener without exiting the loop, mimicking XNU sodefunct
+                                // leaving the socket unable to accept until woken/rebound.
+                                drop(listener.take());
+                                let _ = done.send(());
+                                // Wait for explicit Rebind or stop rather than auto-rebinding immediately,
+                                // so tests can observe ECONNREFUSED and then trigger wake/warm_up recovery.
+                                tokio::select! {
+                                    () = task_state.stop.cancelled() => break,
+                                    Some(ListenerControl::Rebind(reply)) = control_rx.recv() => {
+                                        let wanted = task_state.local_addr();
+                                        match bind_loopback_once(wanted, task_state.ephemeral_port).await {
+                                            Ok((rebound, actual)) => {
+                                                task_state.set_local_addr(actual);
+                                                consecutive_errors = 0;
+                                                listener = Some(rebound);
+                                                let _ = reply.send(Ok(actual));
+                                            }
+                                            Err(error) => {
+                                                let _ = reply.send(Err(error));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                });
+                    accepted = active.accept() => {
+                        let (mut tcp, peer) = match accepted {
+                            Ok(pair) => {
+                                consecutive_errors = 0;
+                                pair
+                            }
+                            Err(error) => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if is_transient_accept_error(&error) && consecutive_errors < 8 {
+                                    tokio::task::yield_now().await;
+                                    continue;
+                                }
+                                warn!(
+                                    node = %task_state.node_id,
+                                    service = %task_state.service,
+                                    %error,
+                                    "loopback listener failed, rebinding"
+                                );
+                                listener = None;
+                                continue;
+                            }
+                        };
+                        if let Some(probe) = task_state.take_probe(&peer) {
+                            let _ = probe.send(());
+                            continue;
+                        }
+                        let _ = tcp.set_nodelay(true);
+                        let state = task_state.clone();
+                        tokio::spawn(async move {
+                            match state.open_stream().await {
+                                Ok((_activity, send, recv)) => {
+                                    let mut quic = tokio::io::join(recv, send);
+                                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut quic).await;
+                                }
+                                Err(error) => {
+                                    warn!(node = %state.node_id, service = %state.service, %error, "cannot reach the service");
+                                    state.remember(&error);
+                                }
+                            }
+                        });
+                    }
+                }
             }
         });
         Ok(Self {
-            local_addr,
             state,
             _task: Arc::new(AbortOnDrop(task)),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.state.local_addr()
     }
 
     pub fn node_id(&self) -> &str {
@@ -1164,8 +1442,14 @@ impl ServiceEndpoint {
     }
 
     /// Opens (or reuses) the tunnel now and checks the service answers,
-    /// instead of waiting for the first connection.
+    /// instead of waiting for the first connection. Also verifies and
+    /// restores the local loopback listener if the OS reclaimed it while
+    /// suspended.
     pub async fn warm_up(&self) -> Result<(), ClientError> {
+        if let Err(error) = self.state.ensure_listening().await {
+            self.state.remember(&error);
+            return Err(error);
+        }
         let result = self.state.open_stream().await.map(drop);
         if let Err(error) = &result {
             self.state.remember(error);
@@ -1203,5 +1487,73 @@ impl ServiceEndpoint {
     /// Stops listening; connections in flight finish.
     pub fn stop(&self) {
         self.state.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn service_endpoint_recovers_reclaimed_loopback_listener() {
+        let identity = SecretIdentity::generate().unwrap();
+        let api = ControlApi::new("http://127.0.0.1:9").unwrap();
+        let relays = RelayDirectory {
+            signal: Vec::new(),
+            data: Vec::new(),
+        };
+        let connector = Connector::bind(
+            &identity,
+            api,
+            "dev_test",
+            &relays,
+            ConnectorOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let endpoint = connector
+            .serve("node_test", "navidrome", "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let initial_addr = endpoint.local_addr();
+        assert!(endpoint.state.probe_once().await.is_ok());
+
+        // 1) Simulate iOS XNU sodefunct reclaiming the listening socket during suspension.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        endpoint
+            .state
+            .control_tx
+            .send(ListenerControl::SimulateDefunct(done_tx))
+            .await
+            .unwrap();
+        done_rx.await.unwrap();
+        assert!(tokio::net::TcpStream::connect(initial_addr).await.is_err());
+
+        // Wake notification (`network_changed`) restores the exact same loopback port.
+        connector.network_changed().await;
+        assert_eq!(endpoint.local_addr(), initial_addr);
+        assert!(endpoint.state.probe_once().await.is_ok());
+
+        // 2) Simulate suspension again while another socket steals `initial_addr`:
+        // an ephemeral endpoint seamlessly moves to a fresh free port.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        endpoint
+            .state
+            .control_tx
+            .send(ListenerControl::SimulateDefunct(done_tx))
+            .await
+            .unwrap();
+        done_rx.await.unwrap();
+        let occupier = TcpListener::bind(initial_addr).await.unwrap();
+
+        endpoint.state.ensure_listening().await.unwrap();
+        let moved_addr = endpoint.local_addr();
+        assert_ne!(moved_addr, initial_addr);
+        assert!(endpoint.state.probe_once().await.is_ok());
+
+        drop(occupier);
+        endpoint.stop();
+        connector.close().await;
     }
 }
