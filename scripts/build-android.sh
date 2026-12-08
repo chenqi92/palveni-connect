@@ -83,7 +83,10 @@ for abi in $ABIS; do
     rustflags="-C link-arg=-Wl,-z,max-page-size=16384"
   fi
 
+  # Keep ELF .symtab on target/$triple/release/*.so so uniffi-bindgen can read
+  # UNIFFI_META_* symbols directly; strip the packaged copy in jniLibs below.
   env \
+    "CARGO_PROFILE_RELEASE_STRIP=false" \
     "CC_${under}=$clang" \
     "AR_${under}=$AR" \
     "CARGO_TARGET_${upper}_LINKER=$clang" \
@@ -94,21 +97,18 @@ for abi in $ABIS; do
   mkdir -p "$JNI_DIR/$abi"
   cp "target/$triple/release/libpalveni_node_ffi.so" "$JNI_DIR/$abi/libpalveni_node_ffi.so"
   if [[ -x "$STRIP" ]]; then
-    "$STRIP" --strip-unneeded "$JNI_DIR/$abi/libpalveni_node_ffi.so"
+    "$STRIP" --strip-all "$JNI_DIR/$abi/libpalveni_node_ffi.so"
   fi
   echo "    $(du -h "$JNI_DIR/$abi/libpalveni_node_ffi.so" | cut -f1)  $JNI_DIR/$abi/libpalveni_node_ffi.so"
 done
 
-# Generate Kotlin UniFFI bindings from the host cdylib.
-host="$(rustc -vV | sed -n 's/^host: //p')"
-ext="so"
-if [[ "$host" == *apple-darwin* ]]; then ext="dylib"; fi
-echo "==> Generating UniFFI Kotlin bindings via host ($host)"
-cargo build --release --locked -p palveni-connect-node-ffi --lib --target "$host"
+# Generate Kotlin UniFFI bindings directly from the unstripped ELF cdylib.
+bindgen_lib="target/${triples[0]}/release/libpalveni_node_ffi.so"
+echo "==> Generating UniFFI Kotlin bindings from $bindgen_lib"
 mkdir -p "$KOTLIN_OUT"
 rm -rf "$KOTLIN_OUT/uniffi/palveni_node_ffi"
-cargo run --release --locked -p palveni-connect-node-ffi --features bindgen --bin uniffi-bindgen -- \
-  generate --library "target/$host/release/libpalveni_node_ffi.$ext" \
+cargo run --locked -p palveni-connect-node-ffi --features bindgen --bin uniffi-bindgen -- \
+  generate --library "$bindgen_lib" \
   --language kotlin --out-dir "$KOTLIN_OUT"
 
 echo "Generated Android libraries and Kotlin bindings cleanly."
