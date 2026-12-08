@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use palveni_connect_proto::api::{
     Challenge, EnrollPoll, EnrollPollResult, EnrollStart, EnrollStarted, EnrollWithKey, ErrorBody,
-    NodeCredentials, NodeSync, NodeSyncReply,
+    NodeCredentials, NodeSync, NodeSyncReply, ServerInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -54,6 +54,27 @@ impl ControlClient {
             request = request.bearer_auth(token);
         }
         let response = request.send().await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ControlError::Unauthorized);
+        }
+        if !status.is_success() {
+            let body = response.json::<ErrorBody>().await.ok();
+            return Err(ControlError::Status {
+                status: status.as_u16(),
+                code: body.as_ref().map(|b| b.error.clone()).unwrap_or_default(),
+                message: body.map(|b| b.message).unwrap_or_default(),
+            });
+        }
+        Ok(response.json().await?)
+    }
+
+    pub async fn info(&self) -> Result<ServerInfo, ControlError> {
+        let response = self
+            .http
+            .get(format!("{}/v1/info", self.base))
+            .send()
+            .await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ControlError::Unauthorized);

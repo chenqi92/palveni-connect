@@ -31,7 +31,7 @@ manifest.write_text(text)
 lock = root / "Cargo.lock"
 text = lock.read_text()
 text, count = re.subn(
-    r'(\[\[package\]\]\nname = "palveni-connect(?:-[a-z]+)?"\nversion = )"[^"]*"',
+    r'(\[\[package\]\]\nname = "palveni-connect(?:-[a-z0-9-]+)?"\nversion = )"[^"]*"',
     rf'\g<1>"{version}"',
     text,
 )

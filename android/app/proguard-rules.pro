@@ -1,0 +1,6 @@
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { *; }
+-keep class uniffi.palveni_node_ffi.** { *; }
+-keepclassmembers class uniffi.palveni_node_ffi.** { *; }
+-dontwarn java.awt.**
+-dontwarn javax.swing.**

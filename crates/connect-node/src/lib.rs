@@ -13,6 +13,13 @@ pub mod netinfo;
 pub mod node;
 pub mod services;
 
+#[cfg(feature = "host")]
+pub mod host;
+#[cfg(feature = "host")]
+pub mod logs;
+#[cfg(feature = "host")]
+pub mod probe;
+
 #[cfg(feature = "cli")]
 pub mod api;
 #[cfg(feature = "cli")]
@@ -20,13 +27,7 @@ pub mod autostart;
 #[cfg(feature = "cli")]
 pub mod console;
 #[cfg(feature = "cli")]
-pub mod host;
-#[cfg(feature = "cli")]
 pub mod local;
-#[cfg(feature = "cli")]
-pub mod logs;
-#[cfg(feature = "cli")]
-pub mod probe;
 #[cfg(feature = "cli")]
 pub mod web;
 #[cfg(feature = "cli")]

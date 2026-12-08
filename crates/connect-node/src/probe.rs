@@ -189,6 +189,49 @@ pub async fn probe() -> Vec<Found> {
     found
 }
 
+/// Probes common media and file service ports on a single host the user
+/// explicitly entered (for example a home NAS IP when the node runs on an
+/// Android device). Does not scan any other host on the network.
+pub async fn probe_host(host: &str) -> Result<Vec<Found>, String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains(':') && trimmed.parse::<IpAddr>().is_err()
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err("host must be an IP address or host name without port or path".to_owned());
+    }
+    let hosts: Vec<IpAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        vec![ip]
+    } else {
+        let resolved = timeout(HTTP_TIMEOUT, tokio::net::lookup_host((trimmed, 80u16)))
+            .await
+            .map_err(|_| format!("timed out resolving `{trimmed}`"))?
+            .map_err(|error| format!("cannot resolve `{trimmed}`: {error}"))?;
+        let mut unique = Vec::new();
+        for addr in resolved {
+            if !unique.contains(&addr.ip()) {
+                unique.push(addr.ip());
+            }
+        }
+        if unique.is_empty() {
+            return Err(format!("no addresses found for `{trimmed}`"));
+        }
+        unique
+    };
+    let tasks: Vec<_> = KNOWN
+        .iter()
+        .map(|known| tokio::spawn(probe_one(known, hosts.clone())))
+        .collect();
+    let mut found = Vec::new();
+    for task in tasks {
+        if let Ok(Some(service)) = task.await {
+            found.push(service);
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

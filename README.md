@@ -280,6 +280,7 @@ The home node, `palveni-node`, runs next to the services it offers: on a NAS, a 
 | UGREEN and other NAS with Docker | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272` (setup code in the container log), `docker exec -it palveni-node paln` |
 | Linux | `palveni-node-<version>-linux-<arch>.tar.gz` (static, any distribution) | `sudo paln`; the web page when opened |
 | macOS 13+ | `palveni-node-<version>-macos-universal.tar.gz` | `paln`, `http://127.0.0.1:7272` |
+| Android 8.0+ (spare phone / TV box) | `palveni-node-<version>-android.apk` | Built-in app UI (overview, services, account, logs, local node lock & keep-alive center) |
 | Docker on a server | `palveni/palveni-node`, [`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`, or [`deploy/paln`](deploy/paln) on the host |
 
 A node that has not joined an account waits for it (it used to exit): `paln` and the web page show the code to enter in the app, or take a one-time key (`pck_…`). With `PALVENI_NODE_ENROLL_KEY` it joins at its first start, as before.
@@ -329,6 +330,15 @@ paln
 ```
 
 `autostart enable` installs a launchd daemon (`/Library/LaunchDaemons/com.palveni.node.plist`) that runs the node as you, before anyone signs in. It writes `~/Library/Application Support/Palveni Node/node.toml` if there is none, with the web page on this Mac only (`http://127.0.0.1:7272`), and prints a setup code for it. A daemon rather than a launch agent: macOS lets launchd daemons reach the home network without asking, while an agent would need the Local Network permission. `--dry-run` shows what it would install; `autostart disable` removes it. Instead of `xattr`, you can try to run it once and allow it in System Settings › Privacy & Security.
+
+### Android
+
+If you do not have an always-on server or NAS, a plugged-in Android phone or TV box on your home Wi-Fi can act as a home node:
+
+1. Download and install `palveni-node-<version>-android.apk` from the release (`arm64-v8a` and `armeabi-v7a`).
+2. In **Settings**, keep the default `connect.palveni.com` or switch to **Self-hosted** to enter your own control URL and optional signing key (or fetch it from `/v1/info`).
+3. Start the node from **Overview**, join in **Account** (device code or one-time `pck_…` key), and add or probe services on your device or LAN host in **Services**.
+4. Open **Settings › Background Keep-Alive** to allow persistent notifications, disable battery optimizations (Doze whitelist), open vendor auto-start settings, lock the app in Recents, and keep the CPU wake lock, low-latency Wi-Fi lock and watchdog enabled. Dedicated spare devices can optionally enable **VPN keep-alive mode (zero traffic)** (off by default; conflicts with other VPN apps; if enabling Always-on VPN in system settings, do not enable Block connections without VPN) or **Dim Standby** mode on the Overview screen.
 
 ### `paln`
 

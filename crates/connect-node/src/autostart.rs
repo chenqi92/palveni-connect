@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub const LABEL: &str = "com.palveni.node";
 /// The control server the apps use by default, and its signing key.
-pub const DEFAULT_CONTROL_URL: &str = "https://connect.palveni.com";
-pub const DEFAULT_SERVER_KEY: &str =
-    "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e";
+pub use crate::config::{DEFAULT_CONTROL_URL, DEFAULT_SERVER_KEY};
 pub const PLIST: &str = "/Library/LaunchDaemons/com.palveni.node.plist";
 
 /// Where a user's node keeps its configuration and data on macOS.

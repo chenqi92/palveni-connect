@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use palveni_connect_proto::api::EnrollStarted;
 use palveni_connect_proto::enroll_code::EnrollCode;
-use palveni_connect_proto::lock::{check_key_count, fingerprint, parse_keys};
+use palveni_connect_proto::lock::{check_key_count, fingerprint, normalize_keys, parse_keys};
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
 use serde::{Deserialize, Serialize};
@@ -269,6 +269,44 @@ impl NodeHost {
         *lock(&self.inner.web) = view;
     }
 
+    /// Notifies a running node that the host's network interfaces or power
+    /// state changed, triggering an immediate relay/STUN refresh and sync.
+    pub fn notify_network_changed(&self) {
+        if let Some(node) = lock(&self.inner.node).as_ref() {
+            node.notify_network_changed();
+        }
+    }
+
+    /// Updates the local node lock keys on this device and syncs the change.
+    pub fn set_lock_keys(&self, keys: Vec<EndpointKey>) -> Result<LockView, HostError> {
+        let config = &self.inner.config;
+        let path = config.lock_path();
+        let stored = LockState::load(&path)?;
+        let (mut state, _) = LockState::reconcile(stored, &config.lock.keys, &[], None)?;
+        let keys = normalize_keys(keys);
+        check_key_count(&keys).map_err(|error| HostError::Internal(error.to_string()))?;
+        state.set_locally(keys);
+        state.save(&path)?;
+        if let Some(node) = lock(&self.inner.node).as_ref() {
+            node.sync_now();
+        }
+        Ok(self.lock_view())
+    }
+
+    /// Clears the local node lock and opens the 30-minute first-lock window.
+    pub fn reset_lock(&self) -> Result<LockView, HostError> {
+        let config = &self.inner.config;
+        let path = config.lock_path();
+        let stored = LockState::load(&path)?;
+        let (mut state, _) = LockState::reconcile(stored, &config.lock.keys, &[], None)?;
+        state.reset(unix_now());
+        state.save(&path)?;
+        if let Some(node) = lock(&self.inner.node).as_ref() {
+            node.sync_now();
+        }
+        Ok(self.lock_view())
+    }
+
     // ------------------------------------------------------------ running
 
     /// Runs until `shutdown`: waits to join an account if needed, then runs
@@ -297,6 +335,7 @@ impl NodeHost {
         lock_keys.extend(read_lock_keys_file(&config.data_dir)?);
         let options = NodeOptions {
             port: config.port,
+            bind: config.bind.clone(),
             lock: config.lock.clone(),
             initial_lock_keys: palveni_connect_proto::lock::normalize_keys(lock_keys),
             lock_file: Some(config.lock_path()),

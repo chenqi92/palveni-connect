@@ -5,6 +5,7 @@
 //! data_dir = "/var/lib/palveni-node"
 //! name = "home-nas"          # shown in the apps; defaults to the host name
 //! port = 41641               # optional fixed UDP port, for a router port forward
+//! bind = []                  # optional host IPs to bind for direct UDP paths
 //!
 //! [[service]]
 //! id = "navidrome"           # what apps ask for; letters, digits, '-', '_'
@@ -42,6 +43,10 @@ use palveni_connect_proto::{EndpointKey, is_valid_service_id};
 use serde::Deserialize;
 
 pub const MAX_SERVICES: usize = 64;
+/// The control server the apps use by default, and its signing key.
+pub const DEFAULT_CONTROL_URL: &str = "https://connect.palveni.com";
+pub const DEFAULT_SERVER_KEY: &str =
+    "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +59,11 @@ pub struct NodeConfig {
     /// UDP port for direct connections; 0 lets the system pick one.
     #[serde(default)]
     pub port: u16,
+    /// Optional concrete host IP addresses to bind for direct UDP paths
+    /// (instead of `0.0.0.0` / `[::]`). Useful on multi-homed hosts; when
+    /// empty, virtual container bridges are filtered automatically.
+    #[serde(default)]
+    pub bind: Vec<std::net::IpAddr>,
     #[serde(default, rename = "service")]
     pub services: Vec<ServiceConfig>,
     #[serde(default)]
@@ -263,6 +273,20 @@ impl NodeConfig {
                 .transpose()
                 .map_err(|_| anyhow::anyhow!("PALVENI_NODE_PORT must be a port number"))?
                 .unwrap_or(0),
+            bind: var("PALVENI_NODE_BIND")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            s.parse::<std::net::IpAddr>().map_err(|_| {
+                                anyhow::anyhow!("PALVENI_NODE_BIND: `{s}` is not an IP address")
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default(),
             services: Vec::new(),
             lock: LockConfig::default(),
             server_key: var("PALVENI_NODE_SERVER_KEY")
@@ -301,6 +325,13 @@ impl NodeConfig {
             && !(1..=64).contains(&name.chars().count())
         {
             anyhow::bail!("name must be 1 to 64 characters");
+        }
+        for &ip in &self.bind {
+            if ip.is_unspecified() || ip.is_multicast() {
+                anyhow::bail!(
+                    "bind address `{ip}` must be a concrete unicast host IP (leave bind empty for automatic selection)"
+                );
+            }
         }
         validate_services(&self.services)
     }
@@ -407,5 +438,23 @@ mod tests {
         let mut bad = config;
         bad.services[0].id = "Navi Drome".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn validates_explicit_bind_addresses() {
+        let text = r#"
+            control_url = "https://connect.example.com"
+            data_dir = "/var/lib/palveni-node"
+            bind = ["192.168.1.10", "2408:8000::10"]
+        "#;
+        let mut config: NodeConfig = toml::from_str(text).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.bind.len(), 2);
+
+        config.bind = vec!["0.0.0.0".parse().unwrap()];
+        assert!(config.validate().is_err());
+
+        config.bind = vec!["224.0.0.1".parse().unwrap()];
+        assert!(config.validate().is_err());
     }
 }

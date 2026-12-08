@@ -2,4 +2,6 @@ target/
 Docs/
 .git/
 deploy/
+android/
+.openidea/
 *.sqlite3*

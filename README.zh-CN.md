@@ -299,6 +299,7 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 | 绿联和其他装了 Docker 的 NAS | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272`（设置码在容器日志里），`docker exec -it palveni-node paln` |
 | Linux | `palveni-node-<版本>-linux-<架构>.tar.gz`（静态链接，各发行版通用） | `sudo paln`；打开时的网页 |
 | macOS 13+ | `palveni-node-<版本>-macos-universal.tar.gz` | `paln`、`http://127.0.0.1:7272` |
+| Android 8.0+（闲置手机 / 电视盒子） | `palveni-node-<版本>-android.apk` | 应用内图形界面（概览、服务、账号、日志、节点锁与后台保活中心） |
 | 服务器上的 Docker | `palveni/palveni-node`，[`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`，或在主机上装 [`deploy/paln`](deploy/paln) |
 
 还没加入账号的节点会常驻等待（以前是直接退出）：`paln` 和网页上能显示在 App 里输入的代码，也能填一次性密钥（`pck_…`）。设了 `PALVENI_NODE_ENROLL_KEY` 的，和以前一样在第一次启动时加入。
@@ -348,6 +349,15 @@ paln
 ```
 
 `autostart enable` 安装一个 launchd 守护进程（`/Library/LaunchDaemons/com.palveni.node.plist`），开机后不用登录就以你的身份运行节点。没有 node.toml 时，它在 `~/Library/Application Support/Palveni Node/` 下写一份，网页管理只在这台 Mac 上打开（`http://127.0.0.1:7272`），并打印设置码。用守护进程而不用 launch agent，是因为 macOS 允许 launchd 守护进程直接访问局域网，agent 却要本地网络权限。`--dry-run` 只显示要装的内容；`autostart disable` 卸掉。不想用 `xattr` 的话，也可以先运行一次，再到「系统设置 › 隐私与安全性」里允许。
+
+### Android
+
+没有服务器或 NAS 时，可以用一台插电连接家庭 Wi-Fi 的安卓手机或安卓电视盒子作为常驻家庭节点：
+
+1. 从 Release 下载并安装 `palveni-node-<版本>-android.apk`（内置 `arm64-v8a` 与 `armeabi-v7a`）。
+2. 在「设置」里选择默认的 `connect.palveni.com`，或切换到「自建控制端」填写自己的地址与签名公钥（支持一键拉取 `/v1/info` 公钥）。
+3. 在「概览」启动节点，到「账号」显示代码（或粘贴 `pck_…` 一次性密钥）完成绑定，再到「服务」添加或一键探测局域网主机（NAS、路由器、电脑）上的服务。
+4. 为避免息屏后被系统回收断联，请按「设置 › 后台保活中心」完成体检：允许常驻通知、忽略电池优化（Doze 白名单）、按厂商入口开启自启动与无限制省电、在最近任务锁定卡片，并保持默认的 CPU 唤醒锁、低延迟 Wi-Fi 锁与守护巡检开启；闲置专用机还可在保活中心按需开启「VPN 强保活模式（不接管流量）」（默认关闭，与 Clash/Tailscale 等其他 VPN 互斥；如在系统设置开启「始终开启的 VPN」，切勿勾选「阻止不使用 VPN 的连接」），或在「概览」启用暗屏值守模式。
 
 ### `paln`
 

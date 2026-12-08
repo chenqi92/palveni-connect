@@ -8,7 +8,8 @@
 #              （没有标签，发布前谁也拉不到）。
 #   4. node    家庭节点的安装包：Linux 静态二进制（x86_64、aarch64，各在原生运行器上编译），
 #              群晖 SPK（x86_64、armv8）、飞牛 fpk（x86、arm），macOS 通用二进制（arm64 + x86_64，
-#              ad-hoc 签名，未经开发者签名和公证）。SPK、fpk 用 tar 自己打，不需要群晖 toolkit 和
+#              ad-hoc 签名，未经开发者签名和公证），Android 节点 APK（arm64-v8a + armeabi-v7a，
+#              配置了 ANDROID_KEYSTORE_* Secret 时用正式签名，否则用测试签名）。SPK、fpk 用 tar 自己打，不需要群晖 toolkit 和
 #              飞牛 fnpack；打好后检查包结构，并在运行器上按 DSM、飞牛的方式跑一遍安装、启动和停止。
 #              都没签名：群晖手动安装时提示「未知发布者」，飞牛提示「未经验证应用」。
 #   5. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
@@ -239,9 +240,58 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  node-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/set-version.sh "$VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: node-android
+      - name: 编译 Android 原生库与 UniFFI Kotlin 绑定
+        run: scripts/build-android.sh
+      - name: 准备签名证书（可选）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/palveni-node-release.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/palveni-node-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64，APK 将使用调试签名；正式发版建议配置固定签名证书以支持覆盖升级"
+          fi
+      - name: 单元测试与打包 Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:-${JAVA_HOME_17_X64:-$JAVA_HOME}}"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          cd android
+          ./gradlew testDebugUnitTest assembleRelease -PpalveniVersion="$VERSION" --no-daemon
+          cd ..
+          mkdir -p dist
+          apk="dist/palveni-node-$VERSION-android.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+          unzip -l "$apk" | grep -q "lib/arm64-v8a/libpalveni_node_ffi.so"
+          unzip -l "$apk" | grep -q "lib/armeabi-v7a/libpalveni_node_ffi.so"
+          apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [[ -x "$apksigner" ]]; then "$apksigner" verify --print-certs "$apk"; fi
+          ls -lh "$apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-android
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
   release:
     if: ${{ !inputs.dry_run }}
-    needs: [check, apple, images, node-linux, node-macos]
+    needs: [check, apple, images, node-linux, node-macos, node-android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -312,6 +362,7 @@ jobs:
           | macOS 13+ (Apple silicon and Intel, not notarized: clear the quarantine first) | palveni-node-$VERSION-macos-universal.tar.gz |
           | Synology DSM 7 (Package Center › Manual Install; unsigned, so DSM asks about the publisher) | PalveniNode-x86_64-*.spk (Intel/AMD), PalveniNode-armv8-*.spk (ARM 64-bit) |
           | fnOS (App Center › Manual install; unsigned, so fnOS asks first) | palveninode_${VERSION}_x86.fpk, palveninode_${VERSION}_arm.fpk |
+          | Android 8.0+ (spare phone / TV box running as a home node; arm64-v8a + armeabi-v7a) | palveni-node-$VERSION-android.apk |
           | UGREEN, other NAS with Docker | palveni/palveni-node:$VERSION with deploy/node-compose.yaml |
           | Docker | palveni/palveni-node:$VERSION |
 

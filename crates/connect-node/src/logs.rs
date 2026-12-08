@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::Layer as _;
@@ -223,6 +223,35 @@ pub fn init(file: Option<&Path>) -> anyhow::Result<LogTail> {
         .with(file_layer)
         .try_init()?;
     Ok(tail)
+}
+
+/// Logging for embedded apps (such as Android) where a node host may be
+/// stopped and restarted multiple times within the same OS process.
+/// Installs the global subscriber once and reuses the shared [`LogTail`].
+pub fn init_shared(file: Option<&Path>) -> LogTail {
+    static SHARED_TAIL: OnceLock<LogTail> = OnceLock::new();
+    SHARED_TAIL
+        .get_or_init(|| {
+            let tail = LogTail::default();
+            let file_layer = file.and_then(|path| LogFile::open(path).ok()).map(|file| {
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(file)
+                    .with_filter(default_filter())
+                    .with_filter(not_private())
+            });
+            let tail_layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(tail.clone())
+                .with_filter(default_filter())
+                .with_filter(not_private());
+            let _ = tracing_subscriber::registry()
+                .with(tail_layer)
+                .with(file_layer)
+                .try_init();
+            tail
+        })
+        .clone()
 }
 
 /// Logging for one-shot commands: standard output only.

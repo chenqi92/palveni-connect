@@ -1,0 +1,36 @@
+[package]
+name = "palveni-connect-node-ffi"
+description = "UniFFI bindings for running the Palveni Connect home node inside mobile apps (Android)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[lib]
+name = "palveni_node_ffi"
+crate-type = ["lib", "cdylib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+palveni-connect-node = { workspace = true, default-features = false, features = ["host"] }
+palveni-connect-proto.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -2950,6 +2950,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "palveni-connect-node-ffi"
+version = "0.2.7"
+dependencies = [
+ "anyhow",
+ "palveni-connect-node",
+ "palveni-connect-proto",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uniffi",
+]
+
+[[package]]
 name = "palveni-connect-proto"
 version = "0.2.7"
 dependencies = [

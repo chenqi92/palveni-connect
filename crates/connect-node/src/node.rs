@@ -78,6 +78,12 @@ pub struct NodeOptions {
     pub max_streams: usize,
     /// Fixed UDP port for direct connections; 0 lets the system pick one.
     pub port: u16,
+    /// Optional explicit host IP addresses to bind for direct UDP paths;
+    /// empty lets the node filter virtual container bridges automatically.
+    pub bind: Vec<std::net::IpAddr>,
+    /// Optional explicit DNS servers (used on Android where the system
+    /// nameserver list is supplied from ConnectivityManager without JNI).
+    pub dns_servers: Vec<std::net::IpAddr>,
 }
 
 impl Default for NodeOptions {
@@ -100,6 +106,8 @@ impl Default for NodeOptions {
             max_pending_per_source: 8,
             max_streams: 2048,
             port: 0,
+            bind: Vec::new(),
+            dns_servers: Vec::new(),
         }
     }
 }
@@ -263,6 +271,8 @@ struct Shared {
     suspended: AtomicBool,
     tunnels: Mutex<HashMap<usize, Arc<Tunnel>>>,
     sync_requested: Notify,
+    network_refresh_requested: Notify,
+    last_network_refresh: Mutex<Option<Instant>>,
     status: watch::Sender<NodeStatus>,
     lock: Mutex<LockState>,
     lock_file: Option<PathBuf>,
@@ -281,6 +291,22 @@ impl Shared {
         unix_now()
             .checked_add_signed(self.clock_offset.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Asks the endpoint to re-probe STUN/relay paths (for example after an
+    /// upstream router PPPoE re-dial or a failed direct-path attempt),
+    /// throttled so repeated refusals cannot amplify probes.
+    fn request_network_refresh(&self) {
+        let mut last = self
+            .last_network_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_some_and(|prev| now.duration_since(prev) < NETWORK_REFRESH_COOLDOWN) {
+            return;
+        }
+        *last = Some(now);
+        self.network_refresh_requested.notify_one();
     }
 
     fn set_clock(&self, server_time: u64) {
@@ -826,6 +852,8 @@ impl Node {
             suspended: AtomicBool::new(false),
             tunnels: Mutex::new(HashMap::new()),
             sync_requested: Notify::new(),
+            network_refresh_requested: Notify::new(),
+            last_network_refresh: Mutex::new(None),
             status: status_tx,
             lock: Mutex::new(lock),
             lock_file,
@@ -892,6 +920,19 @@ impl Node {
         self.shared.sync_requested.notify_one();
     }
 
+    /// Tells the running endpoint that the host's network or power state
+    /// changed (for example Wi-Fi reconnect or leaving Android Doze), forcing
+    /// an immediate STUN/relay refresh and control-server sync.
+    pub fn notify_network_changed(&self) {
+        *self
+            .shared
+            .last_network_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.shared.network_refresh_requested.notify_one();
+        self.shared.sync_requested.notify_one();
+    }
+
     pub async fn shutdown(self) {
         self.cancel.cancel();
         let _ = self.task.await;
@@ -905,6 +946,8 @@ impl Node {
 /// How long a starting node waits for its home relay before it syncs
 /// anyway (without one, apps cannot reach it until it has a relay).
 const HOME_RELAY_WAIT: Duration = Duration::from_secs(10);
+const NETWORK_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const IDLE_NET_REPORT_REFRESH: Duration = Duration::from_secs(600);
 
 fn dial_info(endpoint: &Endpoint) -> DialInfo {
     DialInfo {
@@ -925,11 +968,11 @@ fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
         .collect()
 }
 
-async fn bind(
+fn base_endpoint_builder(
     identity: &SecretIdentity,
     relays: &[RelayUrl],
-    port: u16,
-) -> anyhow::Result<Endpoint> {
+    dns_servers: &[std::net::IpAddr],
+) -> iroh::endpoint::Builder {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&identity.secret_bytes()))
         .alpns(vec![wire::ALPN.to_vec()])
@@ -947,16 +990,94 @@ async fn bind(
         } else {
             RelayMode::custom(relays.iter().cloned())
         });
-    if port != 0 {
-        // IPv6 is optional: plenty of home networks still have none.
-        builder = builder
-            .clear_ip_transports()
-            .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?
-            .bind_addr_with_opts(
-                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
-                iroh::endpoint::BindOpts::default().set_is_required(false),
-            )?;
+    if !dns_servers.is_empty() {
+        let mut dns_builder = iroh::dns::DnsResolver::builder();
+        for &ip in dns_servers {
+            dns_builder = dns_builder.add_nameserver_config(iroh::dns::NameserverConfig::udp(ip));
+        }
+        builder = builder.dns_resolver(dns_builder.build());
     }
+    builder
+}
+
+fn apply_bind_targets(
+    mut builder: iroh::endpoint::Builder,
+    targets: &[crate::netinfo::BindTarget],
+    port: u16,
+) -> anyhow::Result<iroh::endpoint::Builder> {
+    builder = builder.clear_ip_transports();
+    for target in targets {
+        let opts = iroh::endpoint::BindOpts::default()
+            .set_prefix_len(target.prefix_len)
+            .set_is_default_route(target.is_default_route)
+            .set_is_required(target.is_required);
+        builder = builder.bind_addr_with_opts(std::net::SocketAddr::new(target.ip, port), opts)?;
+    }
+    Ok(builder)
+}
+
+fn apply_wildcard_port(
+    builder: iroh::endpoint::Builder,
+    port: u16,
+) -> anyhow::Result<iroh::endpoint::Builder> {
+    if port == 0 {
+        return Ok(builder);
+    }
+    // IPv6 is optional: plenty of home networks still have none.
+    Ok(builder
+        .clear_ip_transports()
+        .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?
+        .bind_addr_with_opts(
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+            iroh::endpoint::BindOpts::default().set_is_required(false),
+        )?)
+}
+
+async fn bind(
+    identity: &SecretIdentity,
+    relays: &[RelayUrl],
+    port: u16,
+    explicit_bind: &[std::net::IpAddr],
+    dns_servers: &[std::net::IpAddr],
+) -> anyhow::Result<Endpoint> {
+    if !explicit_bind.is_empty() {
+        let primary = crate::netinfo::primary_ips();
+        let targets = crate::netinfo::explicit_bind_targets(explicit_bind, &primary);
+        anyhow::ensure!(!targets.is_empty(), "no usable bind addresses configured");
+        let builder = apply_bind_targets(
+            base_endpoint_builder(identity, relays, dns_servers),
+            &targets,
+            port,
+        )?;
+        return Ok(builder.bind().await?);
+    }
+
+    if let Some((targets, skipped_virtual)) = crate::netinfo::auto_bind_targets() {
+        info!(
+            selected = targets.len(),
+            skipped_virtual,
+            "binding non-virtual host interfaces to keep direct candidates within QNT limits"
+        );
+        match apply_bind_targets(
+            base_endpoint_builder(identity, relays, dns_servers),
+            &targets,
+            port,
+        ) {
+            Ok(builder) => match builder.bind().await {
+                Ok(endpoint) => return Ok(endpoint),
+                Err(error) => warn!(
+                    %error,
+                    "filtered interface bind failed, falling back to wildcard socket"
+                ),
+            },
+            Err(error) => warn!(
+                %error,
+                "filtered interface configuration rejected, falling back to wildcard socket"
+            ),
+        }
+    }
+
+    let builder = apply_wildcard_port(base_endpoint_builder(identity, relays, dns_servers), port)?;
     Ok(builder.bind().await?)
 }
 
@@ -991,7 +1112,15 @@ async fn run(
         backoff = (backoff * 2).min(Duration::from_secs(60));
     };
     loop {
-        let endpoint = match bind(&identity, &parse_relays(&relays), shared.options.port).await {
+        let endpoint = match bind(
+            &identity,
+            &parse_relays(&relays),
+            shared.options.port,
+            &shared.options.bind,
+            &shared.options.dns_servers,
+        )
+        .await
+        {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 error!(%error, "cannot open the network endpoint, retrying");
@@ -1046,6 +1175,8 @@ async fn serve(
     // The home relay the control server last accepted; `None` before the
     // first sync.
     let mut published: Option<Option<String>> = None;
+    let mut sync_failed = false;
+    let mut last_report_at = Instant::now();
     let outcome = loop {
         tokio::select! {
             () = cancel.cancelled() => break Outcome::Shutdown,
@@ -1055,6 +1186,13 @@ async fn serve(
                 let home_relay = addr.relay_url.clone();
                 match shared.sync(control, addr).await {
                     Ok(reply) => {
+                        if std::mem::take(&mut sync_failed)
+                            || (!relays.is_empty()
+                                && shared.tunnel_count() == 0
+                                && last_report_at.elapsed() >= IDLE_NET_REPORT_REFRESH)
+                        {
+                            shared.request_network_refresh();
+                        }
                         published = Some(home_relay.clone());
                         if reply.relays.is_empty() != relays.is_empty() {
                             break Outcome::Rebind(reply.relays);
@@ -1080,6 +1218,7 @@ async fn serve(
                         next_sync = Instant::now() + shared.options.suspended_retry;
                     }
                     Err(error) => {
+                        sync_failed = true;
                         warn!(%error, "sync with the control server failed");
                         next_sync = Instant::now()
                             + shared.options.sync_every.min(Duration::from_secs(10));
@@ -1102,9 +1241,14 @@ async fn serve(
                 }
             }
             () = shared.sync_requested.notified() => next_sync = Instant::now(),
+            () = shared.network_refresh_requested.notified() => {
+                last_report_at = Instant::now();
+                endpoint.network_change().await;
+            }
             changed = reports.updated() => {
                 match changed {
                     Ok(Some(report)) => {
+                        last_report_at = Instant::now();
                         *shared.network.lock().unwrap_or_else(PoisonError::into_inner) =
                             NetworkSummary::from_report(&report, unix_now());
                     }
@@ -1553,6 +1697,9 @@ async fn handle_stream(
             }
         };
     if !claims.relay && !wait_for_direct(&tunnel.connection, shared.options.direct_grace).await {
+        // Refresh STUN / relay path state in case an upstream NAT or PPPoE
+        // lease rotated without changing the host's local interface.
+        shared.request_network_refresh();
         refuse_stream(
             &mut send,
             RefusalCode::DirectPathRequired,
@@ -1628,5 +1775,43 @@ async fn handle_stream(
                 debug!(%service, up, down, "stream finished");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_interface_targets_satisfy_iroh_builder_ordering() {
+        let identity = SecretIdentity::generate().unwrap();
+        let primary = [
+            "192.168.1.10".parse().unwrap(),
+            "2408:8000::10".parse().unwrap(),
+        ];
+        let targets = crate::netinfo::build_bind_targets(
+            &[
+                ("192.168.1.10".parse().unwrap(), 24),
+                ("192.168.2.10".parse().unwrap(), 24),
+                ("2408:8000::10".parse().unwrap(), 64),
+                ("fd00::2".parse().unwrap(), 64),
+            ],
+            &primary,
+            false,
+        );
+        assert_eq!(targets.len(), 4);
+        apply_bind_targets(base_endpoint_builder(&identity, &[], &[]), &targets, 0)
+            .expect("iroh EndpointBuilder must accept ordered multi-NIC bind targets");
+    }
+
+    #[tokio::test]
+    async fn explicit_loopback_bind_restricts_bound_sockets() {
+        let identity = SecretIdentity::generate().unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let endpoint = bind(&identity, &[], 0, &[loopback], &[]).await.unwrap();
+        let sockets = endpoint.bound_sockets();
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].ip(), loopback);
+        endpoint.close().await;
     }
 }
