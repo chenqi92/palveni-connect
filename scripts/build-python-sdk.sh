@@ -64,7 +64,7 @@ case "$uname_s" in
     ;;
   Linux)
     echo "==> Building palveni-connect-ffi (Linux $uname_m)"
-    cargo build --release --locked -p palveni-connect-ffi --lib
+    CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --locked -p palveni-connect-ffi --lib
     cp "target/release/libpalveni_connect_ffi.so" "$PKG_DIR/libpalveni_connect_ffi.so"
     if command -v strip >/dev/null 2>&1; then
       strip --strip-unneeded "$PKG_DIR/libpalveni_connect_ffi.so" || true
@@ -80,7 +80,7 @@ case "$uname_s" in
     TARGET="${WINDOWS_RUST_TARGET:-x86_64-pc-windows-msvc}"
     rustup target add "$TARGET" >/dev/null
     echo "==> Building palveni-connect-ffi ($TARGET)"
-    cargo build --release --locked -p palveni-connect-ffi --lib --target "$TARGET"
+    CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --locked -p palveni-connect-ffi --lib --target "$TARGET"
     cp "target/$TARGET/release/palveni_connect_ffi.dll" "$PKG_DIR/palveni_connect_ffi.dll"
     bindgen_lib="target/$TARGET/release/palveni_connect_ffi.dll"
     default_plat="win_amd64"
