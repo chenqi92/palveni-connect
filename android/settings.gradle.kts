@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "PalveniNode"
 include(":app")
+include(":connect-sdk")

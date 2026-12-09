@@ -1,4 +1,5 @@
 /target
+/dist
 /Docs/
 *.sqlite3*
 .openidea/

@@ -22,7 +22,8 @@ use palveni_connect_proto::api::{GrantReply, GrantRequest, NodeDial, RelayDirect
 use palveni_connect_proto::time::unix_now;
 use palveni_connect_proto::wire::{self, ClientFrame, NodeFrame, RefusalCode, close};
 use palveni_connect_proto::{EndpointKey, SecretIdentity, ServiceScope};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -42,7 +43,16 @@ const UNPUBLISHED_NODE_RETRIES: usize = 5;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long after opening a tunnel a stream refused for lack of a direct
 /// path is tried again once one appears (see [`Tunnel::open_stream`]).
-const DIRECT_SETTLE: Duration = Duration::from_secs(10);
+const DIRECT_SETTLE: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 64;
+const STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 << 20;
+const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 32 << 20;
+const CONNECTION_SEND_WINDOW_BYTES: u64 = 16 << 20;
+/// Sized to match 64 KiB UDP GSO send batches so one poll fills a batch.
+const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+/// Initial local TCP request bytes eligible to travel alongside `Open` so a
+/// client-speaks-first protocol saves one full tunnel RTT per new connection.
+const PREFETCH_MAX_BYTES: usize = 64 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Default)]
@@ -50,6 +60,9 @@ pub struct ConnectorOptions {
     /// Never use direct paths (for tests of the relay rules).
     pub relay_only: bool,
     pub idle: IdleLimits,
+    /// Optional explicit DNS servers (used on Android where `/etc/resolv.conf`
+    /// is absent and system nameservers come from `ConnectivityManager`).
+    pub dns_servers: Vec<std::net::IpAddr>,
 }
 
 /// When idle parts of a [`Connector`] are closed. They reopen on demand, at
@@ -102,6 +115,8 @@ struct Transport {
     secret: SecretKey,
     relays: Vec<RelayUrl>,
     relay_only: bool,
+    dns_servers: RwLock<Vec<std::net::IpAddr>>,
+    bound_physical_v4: Mutex<Option<Vec<std::net::Ipv4Addr>>>,
     endpoint: tokio::sync::Mutex<Option<Endpoint>>,
     /// The last time a tunnel was open or being opened.
     last_used: Mutex<Instant>,
@@ -132,17 +147,76 @@ impl Transport {
         {
             return Ok(endpoint.clone());
         }
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(self.secret.clone())
-            .relay_mode(if self.relays.is_empty() {
-                RelayMode::Disabled
-            } else {
-                RelayMode::custom(self.relays.clone())
-            });
-        if self.relay_only {
-            builder = builder.clear_ip_transports();
+        let make_base_builder = |dns: &[std::net::IpAddr]| {
+            let mut b = Endpoint::builder(presets::Minimal)
+                .secret_key(self.secret.clone())
+                .transport_config(
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .max_concurrent_uni_streams(VarInt::from_u32(0))
+                        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
+                        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
+                        .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
+                        .send_window(CONNECTION_SEND_WINDOW_BYTES)
+                        .build(),
+                )
+                .relay_mode(if self.relays.is_empty() {
+                    RelayMode::Disabled
+                } else {
+                    RelayMode::custom(self.relays.clone())
+                });
+            if self.relay_only {
+                b = b.clear_ip_transports();
+            }
+            if !dns.is_empty() {
+                let mut dns_builder = iroh::dns::DnsResolver::builder();
+                for &ip in dns {
+                    dns_builder =
+                        dns_builder.add_nameserver_config(iroh::dns::NameserverConfig::udp(ip));
+                }
+                b = b.dns_resolver(dns_builder.build());
+            }
+            b
+        };
+        let mut configured_dns = self
+            .dns_servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        #[cfg(target_os = "android")]
+        if configured_dns.is_empty() {
+            configured_dns = crate::netbind::fallback_public_dns();
         }
-        let endpoint = builder.bind().await.map_err(ClientError::transport)?;
+        let tun_plan = if self.relay_only {
+            None
+        } else {
+            crate::netbind::plan(&self.relays).await
+        };
+        if configured_dns.is_empty()
+            && let Some(ref plan) = tun_plan
+        {
+            configured_dns.clone_from(&plan.fallback_dns);
+        }
+        let mut recorded_physical: Option<Vec<std::net::Ipv4Addr>> = None;
+        let endpoint = if let Some(ref plan) = tun_plan
+            && !plan.physical_v4.is_empty()
+            && let Some(physical_builder) = crate::netbind::apply_physical_binds(
+                make_base_builder(&configured_dns),
+                &plan.physical_v4,
+            )
+            && let Ok(bound) = physical_builder.bind().await
+        {
+            recorded_physical = Some(plan.physical_v4.clone());
+            bound
+        } else {
+            make_base_builder(&configured_dns)
+                .bind()
+                .await
+                .map_err(ClientError::transport)?
+        };
+        *self
+            .bound_physical_v4
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = recorded_physical;
         self.touch();
         *slot = Some(endpoint.clone());
         Ok(endpoint)
@@ -156,9 +230,29 @@ impl Transport {
     /// Closes the endpoint; the next [`Transport::endpoint`] binds again.
     async fn release(&self) {
         let endpoint = self.endpoint.lock().await.take();
+        *self
+            .bound_physical_v4
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if let Some(endpoint) = endpoint {
             endpoint.close().await;
         }
+    }
+
+    async fn physical_binds_changed(&self) -> bool {
+        if self.relay_only {
+            return false;
+        }
+        let previous = self
+            .bound_physical_v4
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let next = crate::netbind::plan(&self.relays)
+            .await
+            .map(|plan| plan.physical_v4)
+            .filter(|v| !v.is_empty());
+        previous != next
     }
 
     /// Closes the endpoint if nothing has used it for `limit` and no tunnel
@@ -276,6 +370,8 @@ impl Connector {
             secret: SecretKey::from_bytes(&identity.secret_bytes()),
             relays: urls,
             relay_only: options.relay_only,
+            dns_servers: RwLock::new(options.dns_servers),
+            bound_physical_v4: Mutex::new(None),
             endpoint: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             opening: AtomicUsize::new(0),
@@ -303,6 +399,15 @@ impl Connector {
             relay_only: options.relay_only,
             _idle: Arc::new(AbortOnDrop(idle)),
         })
+    }
+
+    /// Updates the DNS servers used when binding or rebinding the QUIC endpoint.
+    pub fn set_dns_servers(&self, dns_servers: Vec<std::net::IpAddr>) {
+        *self
+            .transport
+            .dns_servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = dns_servers;
     }
 
     /// The live shared tunnel to a node, opening one (with every service the
@@ -449,8 +554,8 @@ impl Connector {
             services: services.clone(),
         };
         let _opening = Opening::new(&self.transport);
-        let endpoint = self.transport.endpoint().await?;
-        let mut reply = self.api.grant(node_id, &request).await?;
+        let (endpoint, mut reply) =
+            tokio::try_join!(self.transport.endpoint(), self.api.grant(node_id, &request))?;
         // A node that has just started may not have published its home relay
         // yet; without it (or an address the transport still remembers)
         // there is nothing to dial, so wait for it briefly.
@@ -616,7 +721,12 @@ impl Connector {
     /// Nothing to do while the endpoint is closed: the next one starts fresh.
     pub async fn network_changed(&self) {
         if let Some(endpoint) = self.transport.current().await {
-            endpoint.network_change().await;
+            if self.transport.physical_binds_changed().await {
+                self.close_tunnels().await;
+                self.transport.release().await;
+            } else {
+                endpoint.network_change().await;
+            }
         }
         let live_endpoints: Vec<Arc<EndpointState>> = {
             let mut endpoints = self
@@ -902,9 +1012,69 @@ impl Tunnel {
         }
     }
 
+    fn can_pipeline_open_data(&self) -> bool {
+        self.relay_allowed() || self.path().kind == PathKind::Direct
+    }
+
     async fn open_stream_once(
         &self,
         service: &str,
+    ) -> Result<(SendStream, RecvStream), ClientError> {
+        let mut prefetch = Vec::new();
+        let mut tcp_eof = false;
+        let mut sent_prefetch = false;
+        self.open_stream_pipelined(
+            service,
+            None,
+            &mut prefetch,
+            &mut tcp_eof,
+            &mut sent_prefetch,
+        )
+        .await
+    }
+
+    /// Opens a stream to `service`, opportunistically coalescing the initial
+    /// request bytes from `tcp` (or an already-drained `prefetch`) onto the
+    /// QUIC stream while waiting for [`NodeFrame::Opened`] when the tunnel is
+    /// already permitted to carry data.
+    async fn open_stream_for_tcp(
+        &self,
+        service: &str,
+        tcp: &TcpStream,
+        prefetch: &mut Vec<u8>,
+        tcp_eof: &mut bool,
+        sent_prefetch: &mut bool,
+    ) -> Result<(SendStream, RecvStream), ClientError> {
+        match self
+            .open_stream_pipelined(service, Some(tcp), prefetch, tcp_eof, sent_prefetch)
+            .await
+        {
+            Err(ClientError::Refused {
+                code: RefusalCode::DirectPathRequired,
+                message,
+            }) if self.may_still_go_direct() => {
+                if self.wait_for_direct().await {
+                    *sent_prefetch = false;
+                    self.open_stream_pipelined(service, Some(tcp), prefetch, tcp_eof, sent_prefetch)
+                        .await
+                } else {
+                    Err(ClientError::Refused {
+                        code: RefusalCode::DirectPathRequired,
+                        message,
+                    })
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn open_stream_pipelined(
+        &self,
+        service: &str,
+        tcp: Option<&TcpStream>,
+        prefetch: &mut Vec<u8>,
+        tcp_eof: &mut bool,
+        sent_prefetch: &mut bool,
     ) -> Result<(SendStream, RecvStream), ClientError> {
         self.shared.touch();
         let connection = &self.shared.connection;
@@ -915,13 +1085,81 @@ impl Tunnel {
         let open = ClientFrame::Open {
             service: service.to_owned(),
         };
-        wire::write_frame(&mut send, &open)
-            .await
-            .map_err(|error| closed_reason(connection, &error.to_string()))?;
-        let answer = timeout(OPEN_TIMEOUT, wire::read_frame::<_, NodeFrame>(&mut recv))
-            .await
-            .map_err(|_| ClientError::Timeout("the node did not open the stream"))?
-            .map_err(|error| closed_reason(connection, &error.to_string()))?;
+        let mut open_bytes =
+            wire::encode_frame(&open).map_err(|error| ClientError::Invalid(error.to_string()))?;
+
+        let can_pipeline = tcp.is_some() && self.can_pipeline_open_data();
+        if can_pipeline
+            && !*tcp_eof
+            && prefetch.len() < PREFETCH_MAX_BYTES
+            && let Some(stream) = tcp
+        {
+            *tcp_eof = drain_ready_tcp(stream, prefetch);
+        }
+
+        if can_pipeline && (!prefetch.is_empty() || *tcp_eof) {
+            open_bytes.extend_from_slice(prefetch);
+            *sent_prefetch = true;
+            send.write_all(&open_bytes)
+                .await
+                .map_err(|error| closed_reason(connection, &error.to_string()))?;
+            send.flush()
+                .await
+                .map_err(|error| closed_reason(connection, &error.to_string()))?;
+            if *tcp_eof {
+                let _ = send.finish();
+            }
+        } else {
+            send.write_all(&open_bytes)
+                .await
+                .map_err(|error| closed_reason(connection, &error.to_string()))?;
+            send.flush()
+                .await
+                .map_err(|error| closed_reason(connection, &error.to_string()))?;
+        }
+
+        let answer = timeout(OPEN_TIMEOUT, async {
+            let mut frame_fut = std::pin::pin!(wire::read_frame::<_, NodeFrame>(&mut recv));
+            loop {
+                if can_pipeline
+                    && !*sent_prefetch
+                    && !*tcp_eof
+                    && let Some(stream) = tcp
+                {
+                    tokio::select! {
+                        biased;
+                        res = &mut frame_fut => break res,
+                        ready = stream.readable() => {
+                            if ready.is_ok() {
+                                *tcp_eof = drain_ready_tcp(stream, prefetch);
+                                if !prefetch.is_empty() {
+                                    *sent_prefetch = true;
+                                    if let Err(err) = send.write_all(prefetch).await {
+                                        break Err(wire::FrameError::Io(err.into()));
+                                    }
+                                    if let Err(err) = send.flush().await {
+                                        break Err(wire::FrameError::Io(err));
+                                    }
+                                    if *tcp_eof {
+                                        let _ = send.finish();
+                                    }
+                                } else if *tcp_eof {
+                                    *sent_prefetch = true;
+                                    let _ = send.finish();
+                                }
+                            } else {
+                                *tcp_eof = true;
+                            }
+                        }
+                    }
+                } else {
+                    break frame_fut.await;
+                }
+            }
+        })
+        .await
+        .map_err(|_| ClientError::Timeout("the node did not open the stream"))?
+        .map_err(|error| closed_reason(connection, &error.to_string()))?;
         match answer {
             NodeFrame::Opened => Ok((send, recv)),
             NodeFrame::Refused { code, message } => Err(ClientError::Refused { code, message }),
@@ -968,12 +1206,28 @@ impl Tunnel {
                 let _ = tcp.set_nodelay(true);
                 let (tunnel, service) = (tunnel.clone(), service.clone());
                 tokio::spawn(async move {
-                    match tunnel.open_stream(&service).await {
+                    let mut prefetch = Vec::new();
+                    let mut tcp_eof = false;
+                    let mut sent_prefetch = false;
+                    match tunnel
+                        .open_stream_for_tcp(
+                            &service,
+                            &tcp,
+                            &mut prefetch,
+                            &mut tcp_eof,
+                            &mut sent_prefetch,
+                        )
+                        .await
+                    {
                         Ok((send, recv)) => {
                             let _activity = tunnel.activity();
-                            let mut quic = tokio::io::join(recv, send);
+                            let unsent = if sent_prefetch {
+                                &[][..]
+                            } else {
+                                prefetch.as_slice()
+                            };
                             if let Err(error) =
-                                tokio::io::copy_bidirectional(&mut tcp, &mut quic).await
+                                bridge_tcp_quic(&mut tcp, send, recv, unsent, tcp_eof).await
                             {
                                 debug!(%peer, %error, "forwarded connection ended");
                             }
@@ -1254,21 +1508,104 @@ impl EndpointState {
         }
     }
 
-    /// Opens a stream, retrying once on a fresh tunnel if the shared one
-    /// died. The tunnel counts as in use while the activity is held.
-    async fn open_stream(&self) -> Result<(StreamActivity, SendStream, RecvStream), ClientError> {
+    /// Opens a bare stream without local TCP payload (used by [`ServiceEndpoint::warm_up`]),
+    /// retrying once on a fresh tunnel if the shared one died.
+    async fn open_warm_up_stream(&self) -> Result<(), ClientError> {
         let tunnel = self.connector.tunnel(&self.node_id).await?;
-        let (tunnel, (send, recv)) = match tunnel.open_stream(&self.service).await {
-            Ok(stream) => (tunnel, stream),
+        match tunnel.open_stream(&self.service).await {
+            Ok(_) => Ok(()),
             Err(ClientError::Closed(_) | ClientError::Timeout(_)) => {
                 self.connector.drop_tunnel(&self.node_id).await;
                 let tunnel = self.connector.tunnel(&self.node_id).await?;
-                let stream = tunnel.open_stream(&self.service).await?;
+                tunnel.open_stream(&self.service).await.map(drop)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Opens a stream for an accepted local TCP connection, retrying once on a
+    /// fresh tunnel if the shared one died before non-idempotent payload bytes
+    /// could have reached the node.
+    async fn open_stream_for_tcp(
+        &self,
+        tcp: &TcpStream,
+        prefetch: &mut Vec<u8>,
+        tcp_eof: &mut bool,
+        sent_prefetch: &mut bool,
+    ) -> Result<(StreamActivity, SendStream, RecvStream), ClientError> {
+        let tunnel = self.connector.tunnel(&self.node_id).await?;
+        let (tunnel, (send, recv)) = match tunnel
+            .open_stream_for_tcp(&self.service, tcp, prefetch, tcp_eof, sent_prefetch)
+            .await
+        {
+            Ok(stream) => (tunnel, stream),
+            Err(error @ (ClientError::Closed(_) | ClientError::Timeout(_))) => {
+                self.connector.drop_tunnel(&self.node_id).await;
+                if *sent_prefetch && !is_safe_to_replay_prefetch(prefetch) {
+                    return Err(error);
+                }
+                *sent_prefetch = false;
+                let tunnel = self.connector.tunnel(&self.node_id).await?;
+                let stream = tunnel
+                    .open_stream_for_tcp(&self.service, tcp, prefetch, tcp_eof, sent_prefetch)
+                    .await?;
                 (tunnel, stream)
             }
             Err(error) => return Err(error),
         };
         Ok((tunnel.activity(), send, recv))
+    }
+}
+
+fn drain_ready_tcp(tcp: &TcpStream, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 16 * 1024];
+    while buf.len() < PREFETCH_MAX_BYTES {
+        let limit = (PREFETCH_MAX_BYTES - buf.len()).min(chunk.len());
+        match tcp.try_read(&mut chunk[..limit]) {
+            Ok(0) => return true,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn is_safe_to_replay_prefetch(prefetch: &[u8]) -> bool {
+    prefetch.is_empty()
+        || prefetch.starts_with(b"GET ")
+        || prefetch.starts_with(b"HEAD ")
+        || prefetch.starts_with(b"OPTIONS ")
+        || prefetch.starts_with(b"PROPFIND ")
+}
+
+async fn bridge_tcp_quic(
+    tcp: &mut TcpStream,
+    mut send: SendStream,
+    recv: RecvStream,
+    unsent_prefetch: &[u8],
+    tcp_eof: bool,
+) -> std::io::Result<()> {
+    if !unsent_prefetch.is_empty() {
+        send.write_all(unsent_prefetch).await?;
+        send.flush().await?;
+    }
+    if tcp_eof {
+        let _ = send.finish();
+        let mut reader = BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, recv);
+        tokio::io::copy_buf(&mut reader, tcp).await?;
+        let _ = tcp.shutdown().await;
+        Ok(())
+    } else {
+        let mut quic = tokio::io::join(recv, send);
+        tokio::io::copy_bidirectional_with_sizes(
+            tcp,
+            &mut quic,
+            STREAM_COPY_BUFFER_BYTES,
+            STREAM_COPY_BUFFER_BYTES,
+        )
+        .await
+        .map(drop)
     }
 }
 
@@ -1408,10 +1745,27 @@ impl ServiceEndpoint {
                         let _ = tcp.set_nodelay(true);
                         let state = task_state.clone();
                         tokio::spawn(async move {
-                            match state.open_stream().await {
+                            let mut prefetch = Vec::new();
+                            let mut tcp_eof = false;
+                            let mut sent_prefetch = false;
+                            match state
+                                .open_stream_for_tcp(
+                                    &tcp,
+                                    &mut prefetch,
+                                    &mut tcp_eof,
+                                    &mut sent_prefetch,
+                                )
+                                .await
+                            {
                                 Ok((_activity, send, recv)) => {
-                                    let mut quic = tokio::io::join(recv, send);
-                                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut quic).await;
+                                    let unsent = if sent_prefetch {
+                                        &[][..]
+                                    } else {
+                                        prefetch.as_slice()
+                                    };
+                                    let _ =
+                                        bridge_tcp_quic(&mut tcp, send, recv, unsent, tcp_eof)
+                                            .await;
                                 }
                                 Err(error) => {
                                     warn!(node = %state.node_id, service = %state.service, %error, "cannot reach the service");
@@ -1450,7 +1804,7 @@ impl ServiceEndpoint {
             self.state.remember(&error);
             return Err(error);
         }
-        let result = self.state.open_stream().await.map(drop);
+        let result = self.state.open_warm_up_stream().await;
         if let Err(error) = &result {
             self.state.remember(error);
         }

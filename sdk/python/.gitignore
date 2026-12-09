@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+palveni_connect/palveni_connect_ffi.py
+palveni_connect/*.so
+palveni_connect/*.dylib
+palveni_connect/*.dll

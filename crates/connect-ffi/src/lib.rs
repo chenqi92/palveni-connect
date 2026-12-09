@@ -435,6 +435,7 @@ pub struct ConnectClient {
     device_id: Mutex<Option<String>>,
     /// Shared with the connector, so changes reach tunnels opened later.
     certificates: Arc<RwLock<Vec<String>>>,
+    dns_servers: Arc<RwLock<Vec<std::net::IpAddr>>>,
     connector: tokio::sync::Mutex<Option<Connector>>,
 }
 
@@ -455,12 +456,20 @@ impl ConnectClient {
             .device_id()
             .ok_or_else(|| invalid("register this device first (register_device)"))?;
         let info = self.api.info().await?;
+        let dns_servers = self
+            .dns_servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let connector = Connector::bind(
             &self.identity,
             self.api.clone(),
             &device_id,
             &info.relays,
-            ConnectorOptions::default(),
+            ConnectorOptions {
+                dns_servers,
+                ..ConnectorOptions::default()
+            },
         )
         .await?
         .with_shared_certificates(self.certificates.clone());
@@ -480,6 +489,7 @@ impl ConnectClient {
             identity: identity(&device_secret)?,
             device_id: Mutex::new(None),
             certificates: Arc::new(RwLock::new(Vec::new())),
+            dns_servers: Arc::new(RwLock::new(Vec::new())),
             connector: tokio::sync::Mutex::new(None),
         }))
     }
@@ -499,6 +509,7 @@ impl ConnectClient {
             identity: identity(&device_secret)?,
             device_id: Mutex::new(None),
             certificates: Arc::new(RwLock::new(Vec::new())),
+            dns_servers: Arc::new(RwLock::new(Vec::new())),
             connector: tokio::sync::Mutex::new(None),
         }))
     }
@@ -537,6 +548,25 @@ impl ConnectClient {
             .certificates
             .write()
             .unwrap_or_else(PoisonError::into_inner) = certificates;
+    }
+
+    /// System DNS server IP addresses (supplied from `ConnectivityManager` on
+    /// Android so relay hostnames resolve through the active network's DNS).
+    pub fn set_dns_servers(&self, dns_servers: Vec<String>) {
+        let parsed: Vec<std::net::IpAddr> = dns_servers
+            .iter()
+            .filter_map(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+            .collect();
+        *self
+            .dns_servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = parsed.clone();
+        if let Ok(guard) = self.connector.try_lock()
+            && let Some(connector) = guard.as_ref()
+        {
+            connector.set_dns_servers(parsed);
+        }
     }
 
     pub async fn server_info(&self) -> Result<ConnectServerInfo, ConnectError> {

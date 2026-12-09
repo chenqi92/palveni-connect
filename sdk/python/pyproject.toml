@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "palveni-connect"
+version = "0.2.8"
+description = "Python client SDK for opening encrypted QUIC tunnels to Palveni Connect home nodes"
+readme = "README.md"
+license = {text = "MPL-2.0"}
+requires-python = ">=3.9"
+authors = [
+    {name = "chenqi92", email = "hi@kkape.com"}
+]
+keywords = ["palveni", "quic", "tunnel", "iroh", "p2p", "nat-traversal"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Internet",
+    "Topic :: System :: Networking",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/chenqi92/palveni-connect"
+Documentation = "https://github.com/chenqi92/palveni-connect#readme"
+Repository = "https://github.com/chenqi92/palveni-connect"
+Issues = "https://github.com/chenqi92/palveni-connect/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["palveni_connect*"]
+
+[tool.setuptools.package-data]
+palveni_connect = ["py.typed", "*.so", "*.dylib", "*.dll"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

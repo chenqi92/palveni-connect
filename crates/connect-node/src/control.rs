@@ -35,6 +35,8 @@ impl ControlClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .user_agent(concat!("palveni-node/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {

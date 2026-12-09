@@ -86,6 +86,14 @@
       control: 'Control server',
       dataDir: 'Data directory',
       version: 'Version',
+      checkUpdate: 'Check',
+      updateNow: 'Update to v{v}',
+      downloadPkg: 'Download v{v}',
+      upToDate: 'Up to date (v{v}).',
+      updateConfirmTitle: 'Update to v{v}?',
+      updateConfirmBody: 'Downloads the release package, verifies SHA256SUMS, replaces the binary and restarts the node.',
+      updatingToast: 'Downloading and verifying v{v}…',
+      updatedToast: 'Updated to v{v}; restarting node…',
       nodeKey: 'Node key',
       secTitle: 'Security',
       secE2e: 'Tunnels are end-to-end encrypted between your apps and this node.',
@@ -233,6 +241,14 @@
       control: '控制端',
       dataDir: '数据目录',
       version: '版本',
+      checkUpdate: '检查更新',
+      updateNow: '更新 v{v}',
+      downloadPkg: '下载 v{v}',
+      upToDate: '已是最新版本（v{v}）。',
+      updateConfirmTitle: '更新到 v{v}？',
+      updateConfirmBody: '下载发行包并校验 SHA256SUMS，原子替换程序后自动重启节点。',
+      updatingToast: '正在下载并校验 v{v}…',
+      updatedToast: '已更新到 v{v}，节点正在重启…',
       nodeKey: '节点公钥',
       secTitle: '安全',
       secE2e: '隧道在你的 App 和这个节点之间端到端加密。',
@@ -520,7 +536,9 @@
         homeRelay: relays[0][0], relays: relays.map(([url, rttMs, home]) => ({ url, rttMs, home })), tunnels: 3,
         network: { relays: [], udpV4: true, udpV6: true, mappingVaries: false, measuredAt: at(20) },
         lock: { locked: true, keys: ['7aa9-5f00-ab30-7937'], generation: 2, firstLockUntil: null },
-        services: 4, web: { enabled: true, openUntil: null, listening: ['0.0.0.0:7272', '[::]:7272'], passwordSet: true, gateway: false }, now: now(),
+        services: 4, web: { enabled: true, openUntil: null, listening: ['0.0.0.0:7272', '[::]:7272'], passwordSet: true, gateway: false },
+        update: { currentVersion: '0.2.7', latestVersion: null, updateAvailable: false, canSelfUpdate: true, installKind: 'standalone', manualCommand: null, assetUrl: null, pendingRestartVersion: null },
+        now: now(),
       },
       services: () => [
         ['navidrome', 'Navidrome', 'subsonic', '127.0.0.1:4533', 'config'],
@@ -557,6 +575,15 @@
     }
     if (path === 'v1/services' && method === 'GET') return DEMO.services();
     if (path === 'v1/services/probe') return DEMO.found;
+    if (path === 'v1/update/check') {
+      DEMO.status.update = Object.assign({}, DEMO.status.update, { latestVersion: '0.2.8', updateAvailable: true });
+      return DEMO.status.update;
+    }
+    if (path === 'v1/update/apply') {
+      DEMO.status.version = '0.2.8';
+      DEMO.status.update = Object.assign({}, DEMO.status.update, { currentVersion: '0.2.8', updateAvailable: false, pendingRestartVersion: '0.2.8' });
+      return DEMO.status.update;
+    }
     if (path.startsWith('v1/logs')) return DEMO.logs;
     return {};
   }
@@ -854,13 +881,53 @@
       const direct = net.mappingVaries === false ? pill(t('directEasy'), 'good')
         : net.mappingVaries === true ? pill(t('directHard'), 'warn') : pill(t('notMeasured'), '');
       const kv = (pairs) => h('dl', { class: 'kv' }, pairs.map(([label, value]) => [h('dt', null, label), h('dd', null, value)]));
+      const upd = status.update || {};
+      const verActions = [h('span', { class: 'mono' }, 'v' + status.version)];
+      if (upd.pendingRestartVersion) {
+        verActions.push(' ', pill('↻ v' + upd.pendingRestartVersion, 'good'));
+      } else if (upd.updateAvailable && upd.latestVersion) {
+        if (upd.canSelfUpdate) {
+          verActions.push(' ', h('button', {
+            class: 'btn small primary', type: 'button',
+            onclick: async () => {
+              if (!await confirmDialog(t('updateConfirmTitle', { v: upd.latestVersion }), t('updateConfirmBody'), false)) return;
+              toast(t('updatingToast', { v: upd.latestVersion }), true);
+              try {
+                const res = await api('POST', 'v1/update/apply', { restart: true });
+                toast(t('updatedToast', { v: res.pendingRestartVersion || upd.latestVersion }), true);
+                setTimeout(() => draw().catch(() => null), 1800);
+              } catch (err) { failed(err); }
+            },
+          }, t('updateNow', { v: upd.latestVersion })));
+        } else if (typeof upd.assetUrl === 'string' && upd.assetUrl.startsWith('https://')) {
+          verActions.push(' ', h('a', {
+            class: 'btn small primary', href: upd.assetUrl, target: '_blank', rel: 'noopener noreferrer',
+          }, t('downloadPkg', { v: upd.latestVersion })));
+        } else if (upd.manualCommand) {
+          verActions.push(' ', pill('v' + upd.latestVersion, 'accent'), ' ', h('code', { class: 'mono' }, upd.manualCommand));
+        } else {
+          verActions.push(' ', pill('→ v' + upd.latestVersion, 'accent'));
+        }
+      } else {
+        verActions.push(' ', h('button', {
+          class: 'btn small ghost', type: 'button',
+          onclick: async (ev) => {
+            ev.currentTarget.disabled = true;
+            try {
+              const res = await api('POST', 'v1/update/check', {});
+              if (!res.updateAvailable) toast(t('upToDate', { v: res.currentVersion || status.version }), true);
+              await draw();
+            } catch (err) { failed(err); }
+          },
+        }, t('checkUpdate')));
+      }
       const network = card(t('network'), 'globe', kv([
         [t('udp4'), pill(net.udpV4 ? t('yes') : t('no'), net.udpV4 ? 'good' : '')],
         [t('udp6'), pill(net.udpV6 ? t('yes') : t('no'), net.udpV6 ? 'good' : '')],
         [t('direct'), direct],
         [t('control'), h('span', { class: 'mono' }, shortUrl(status.controlUrl))],
         [t('dataDir'), h('span', { class: 'mono' }, status.dataDir)],
-        [t('version'), status.version],
+        [t('version'), h('div', { class: 'row-actions' }, verActions)],
       ]));
       const posture = [['lock', t('secE2e')], ['services', t('secOnly')], ['globe', t('secPage')], ['shield', t('secLock')]]
         .map(([glyph, text]) => h('div', { class: 'list-row' }, icon(glyph, 17), h('div', { class: 'grow' }, text)));

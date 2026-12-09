@@ -1,0 +1,331 @@
+# 构建并发布客户端 SDK：
+#   1. Android Client SDK (AAR)：arm64-v8a + armeabi-v7a + x86_64，支持发布至 Maven Central
+#      (Sonatype Central Portal，默认 groupId com.kkape，沿用 MAVEN_USERNAME / MAVEN_PASSWORD /
+#      GPG_PRIVATE_KEY / GPG_PASSPHRASE) 与 GitHub Packages。
+#   2. Python Client SDK (PyPI: palveni-connect)：构建 Linux (x86_64 / aarch64)、
+#      macOS (universal2: arm64 + x86_64)、Windows (win_amd64) 预编译 Wheel 及源码包 sdist，
+#      支持 PYPI_API_TOKEN 或 PyPI Trusted Publishing (OIDC) 幂等发布。
+name: SDK Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，留空则读取 Cargo.toml（例如 0.2.8，不带 v）"
+        required: false
+        type: string
+      publish_maven:
+        description: "发布 Android SDK 到 Maven Central 与 GitHub Packages"
+        required: false
+        type: boolean
+        default: false
+      publish_pypi:
+        description: "发布 Python SDK 到 PyPI"
+        required: false
+        type: boolean
+        default: false
+      attach_github_release:
+        description: "若对应标签 v<version> 已存在，将 SDK 产物附加到 GitHub Release"
+        required: false
+        type: boolean
+        default: true
+      maven_group_id:
+        description: "Maven groupId（默认 com.kkape）"
+        required: false
+        type: string
+        default: "com.kkape"
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to build/publish (e.g. 0.2.8)"
+        required: false
+        type: string
+      publish_maven:
+        type: boolean
+        required: false
+        default: false
+      publish_pypi:
+        type: boolean
+        required: false
+        default: false
+      maven_group_id:
+        type: string
+        required: false
+        default: "com.kkape"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      maven_group: ${{ steps.ver.outputs.maven_group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_GROUP: ${{ inputs.maven_group_id }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            v="$INPUT_VERSION"
+          else
+            v="$(python3 -I -c '
+          import pathlib, re
+          txt = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          print(re.search(r"\[workspace\.package\][^\[]*?\nversion\s*=\s*\"([^\"]+)\"", txt).group(1))
+          ')"
+          fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号格式必须为 1.2.3（不带 v），当前为: $v"
+            exit 1
+          fi
+          grp="${INPUT_GROUP:-com.kkape}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          echo "maven_group=$grp" >> "$GITHUB_OUTPUT"
+
+  build-android-sdk:
+    name: Build Android Client SDK
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MAVEN_GROUP_ID: ${{ needs.prepare.outputs.maven_group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/set-version.sh "$VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: android-client-sdk
+      - name: 编译 Android FFI 原生库与 Kotlin 绑定
+        run: scripts/build-android-sdk.sh
+      - name: 单元测试、打包 AAR 与生成 Maven Staging 目录
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:-${JAVA_HOME_17_X64:-$JAVA_HOME}}"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          cd android
+          ./gradlew :connect-sdk:testDebugUnitTest \
+            :connect-sdk:assembleRelease \
+            :connect-sdk:publishReleasePublicationToStagingRepository \
+            -PpalveniVersion="$VERSION" \
+            -PmavenGroupId="$MAVEN_GROUP_ID" \
+            --no-daemon
+          cd ..
+          mkdir -p dist/android-sdk
+          aar="dist/android-sdk/palveni-connect-android-$VERSION.aar"
+          cp android/connect-sdk/build/outputs/aar/connect-sdk-release.aar "$aar"
+          unzip -l "$aar" | grep -q "jni/arm64-v8a/libpalveni_connect_ffi.so"
+          unzip -l "$aar" | grep -q "jni/armeabi-v7a/libpalveni_connect_ffi.so"
+          unzip -l "$aar" | grep -q "jni/x86_64/libpalveni_connect_ffi.so"
+          python3 -I scripts/package/make-central-bundle.py \
+            android/connect-sdk/build/staging-deploy \
+            "dist/android-sdk/palveni-connect-android-$VERSION-central-bundle.zip"
+          ls -lh dist/android-sdk/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-sdk
+          path: |
+            dist/android-sdk/*
+            android/connect-sdk/build/staging-deploy/**
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-android-maven:
+    name: Publish Android SDK (Maven Central & GitHub Packages)
+    needs: [prepare, build-android-sdk]
+    if: ${{ inputs.publish_maven }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MAVEN_GROUP_ID: ${{ needs.prepare.outputs.maven_group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-sdk
+          path: /tmp/android-sdk
+      - name: 发布至 Sonatype Maven Central Portal
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$GPG_PRIVATE_KEY" ]]; then
+            echo "::error::发布 Maven Central 需要配置 GPG_PRIVATE_KEY 与 GPG_PASSPHRASE"
+            exit 1
+          fi
+          bundle="/tmp/android-sdk/dist/android-sdk/palveni-connect-android-$VERSION-central-bundle.zip"
+          python3 -I scripts/package/make-central-bundle.py \
+            /tmp/android-sdk/android/connect-sdk/build/staging-deploy \
+            "$bundle" \
+            --upload "palveni-connect-android-$VERSION"
+      - name: 发布至 GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          python3 -I - "/tmp/android-sdk/android/connect-sdk/build/staging-deploy" "$GITHUB_REPOSITORY" <<'PY'
+          import base64, os, pathlib, sys, urllib.error, urllib.request
+
+          root = pathlib.Path(sys.argv[1])
+          repo = sys.argv[2]
+          auth = base64.b64encode(
+              f"{os.environ['GITHUB_ACTOR']}:{os.environ['GITHUB_TOKEN']}".encode()
+          ).decode()
+
+          for path in sorted(root.rglob("*")):
+              if not path.is_file() or path.name.startswith("maven-metadata.xml"):
+                  continue
+              rel = path.relative_to(root).as_posix()
+              url = f"https://maven.pkg.github.com/{repo}/{rel}"
+              req = urllib.request.Request(
+                  url,
+                  data=path.read_bytes(),
+                  method="PUT",
+                  headers={"Authorization": f"Basic {auth}"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60):
+                      print(f"Published {rel}")
+              except urllib.error.HTTPError as err:
+                  if err.code == 409:
+                      print(f"Already exists on GitHub Packages: {rel}")
+                      continue
+                  raise
+          PY
+
+  build-python-wheels:
+    name: Build Python Wheel (${{ matrix.label }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            plat: manylinux_2_28_x86_64
+          - label: linux-aarch64
+            runner: ubuntu-24.04-arm
+            plat: manylinux_2_28_aarch64
+          - label: macos-universal2
+            runner: macos-15
+            plat: macosx_13_0_universal2
+          - label: windows-x86_64
+            runner: windows-2022
+            plat: win_amd64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: python-sdk-${{ matrix.label }}
+      - name: 编译原生库、运行单测并封装 Wheel
+        shell: bash
+        run: |
+          scripts/set-version.sh "$VERSION"
+          scripts/build-python-sdk.sh "$VERSION" dist/python "${{ matrix.plat }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheel-${{ matrix.label }}
+          path: dist/python/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  build-python-sdist:
+    name: Build Python Source Distribution
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+      - name: 构建源码包 sdist
+        run: |
+          scripts/set-version.sh "$VERSION"
+          python -m pip install --upgrade pip build
+          cd sdk/python
+          python -m build --sdist --outdir ../../dist/python
+          ls -lh ../../dist/python/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-sdist
+          path: dist/python/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-python-pypi:
+    name: Publish Python SDK to PyPI
+    needs: [prepare, build-python-wheels, build-python-sdist]
+    if: ${{ inputs.publish_pypi }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: python-*
+          path: dist/pypi
+          merge-multiple: true
+      - run: ls -lh dist/pypi/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/pypi/
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  attach-release:
+    name: Attach SDKs to GitHub Release
+    needs: [prepare, build-android-sdk, build-python-wheels, build-python-sdist]
+    if: ${{ inputs.attach_github_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-sdk
+          path: /tmp/android-sdk
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: python-*
+          path: /tmp/python-sdk
+          merge-multiple: true
+      - name: 上传至已存在的 GitHub Release（若存在）
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG 尚未创建，跳过附加（产物已保存在 Actions Artifacts 中）"
+            exit 0
+          fi
+          mkdir -p /tmp/sdk-assets
+          cp "/tmp/android-sdk/dist/android-sdk/palveni-connect-android-$VERSION.aar" /tmp/sdk-assets/
+          cp /tmp/python-sdk/* /tmp/sdk-assets/
+          ls -lh /tmp/sdk-assets/
+          gh release upload "$TAG" /tmp/sdk-assets/* --clobber --repo "$GITHUB_REPOSITORY"

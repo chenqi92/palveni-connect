@@ -34,13 +34,23 @@ impl Drop for Running {
     }
 }
 
+fn short_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pn");
+    #[cfg(unix)]
+    {
+        builder.tempdir_in("/tmp").unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        builder.tempdir().unwrap()
+    }
+}
+
 /// A node host with its control socket, not yet in any account.
 async fn start(world: &World) -> Running {
     // Unix socket paths are short: keep the directory near the root.
-    let dir = tempfile::Builder::new()
-        .prefix("pn")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_tempdir();
     let data_dir: PathBuf = dir.path().join("d");
     let config: NodeConfig = toml::from_str(&format!(
         "control_url = {:?}\ndata_dir = {:?}\nname = \"test-node\"\n",
@@ -60,10 +70,13 @@ async fn start(world: &World) -> Running {
     });
     let stop = CancellationToken::new();
     let control = local::bind_control(&data_dir).await.unwrap();
-    let router = api::routes(ApiState {
-        host: host.clone(),
-        access: Access::Local,
-    });
+    let router = local::protect(
+        &control,
+        api::routes(ApiState {
+            host: host.clone(),
+            access: Access::Local,
+        }),
+    );
     let serve = axum::serve(control, router).with_graceful_shutdown(stop.clone().cancelled_owned());
     tokio::spawn(async move { serve.await });
     let running = host.clone();
@@ -253,7 +266,7 @@ async fn a_service_pointing_at_the_management_page_is_refused_in_the_tunnel() {
 
 #[tokio::test]
 async fn nothing_answers_when_the_node_is_not_running() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = short_tempdir();
     let client = LocalClient::new(dir.path());
     assert!(matches!(
         client.get::<HostStatus>("/v1/status").await,
@@ -263,4 +276,89 @@ async fn nothing_answers_when_the_node_is_not_running() {
     let first = local::bind_control(dir.path()).await.unwrap();
     assert!(local::bind_control(dir.path()).await.is_err());
     drop(first);
+}
+
+#[tokio::test]
+async fn control_socket_checks_for_newer_release_over_api() {
+    use axum::{Json, Router, routing::get};
+    use palveni_connect_node::update::UpdateView;
+
+    let release_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let release_addr = release_listener.local_addr().unwrap();
+    let release_url = format!("http://{release_addr}/releases/latest");
+    let release_app = Router::new().route(
+        "/releases/latest",
+        get(move || async move {
+            Json(json!({
+                "tag_name": "v9.9.9",
+                "html_url": format!("http://{release_addr}/tag/v9.9.9"),
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "palveni-node-9.9.9-macos-universal.tar.gz",
+                        "browser_download_url": format!("http://{release_addr}/macos.tar.gz")
+                    },
+                    {
+                        "name": "palveni-node-9.9.9-linux-x86_64.tar.gz",
+                        "browser_download_url": format!("http://{release_addr}/linux.tar.gz")
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": format!("http://{release_addr}/SHA256SUMS")
+                    }
+                ]
+            }))
+        }),
+    );
+    let mock = tokio::spawn(async move {
+        let _ = axum::serve(release_listener, release_app).await;
+    });
+
+    let dir = short_tempdir();
+    let data_dir: PathBuf = dir.path().join("d");
+    let config: NodeConfig = toml::from_str(&format!(
+        "control_url = \"http://127.0.0.1:19999\"\ndata_dir = {data_dir:?}\n[update]\napi_url = {release_url:?}\n"
+    ))
+    .unwrap();
+    let identity = SecretIdentity::load_or_create(&config.key_path()).unwrap();
+    let host = NodeHost::new(HostConfig {
+        config_path: None,
+        config,
+        identity,
+        lock_keys: Vec::new(),
+        enroll_key: None,
+        options: fast_node_options(),
+        logs: LogTail::default(),
+    });
+    let stop = CancellationToken::new();
+    let control = local::bind_control(&data_dir).await.unwrap();
+    let router = local::protect(
+        &control,
+        api::routes(ApiState {
+            host: host.clone(),
+            access: Access::Local,
+        }),
+    );
+    let stop_srv = stop.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(control, router)
+            .with_graceful_shutdown(stop_srv.cancelled_owned())
+            .await;
+    });
+
+    let client = LocalClient::new(&data_dir);
+    let checked: UpdateView = client
+        .call::<(), _>(Method::POST, "/v1/update/check", None)
+        .await
+        .unwrap();
+    assert!(checked.update_available);
+    assert_eq!(checked.latest_version.as_deref(), Some("9.9.9"));
+
+    let status: HostStatus = client.get("/v1/status").await.unwrap();
+    assert!(status.update.update_available);
+    assert_eq!(status.update.latest_version.as_deref(), Some("9.9.9"));
+
+    stop.cancel();
+    mock.abort();
 }

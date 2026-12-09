@@ -97,6 +97,29 @@ enum Command {
     /// launchd daemon). Needs sudo.
     #[command(subcommand)]
     Autostart(AutostartCommand),
+    /// Check for a newer release, verify SHA256SUMS, update this binary in
+    /// place and restart the running node service.
+    Update {
+        /// Only check whether a newer release exists; change nothing.
+        #[arg(long)]
+        check: bool,
+        /// Install without asking for confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// If tunnels are currently open, wait until idle (up to 30 minutes)
+        /// before replacing and restarting.
+        #[arg(long)]
+        wait_idle: bool,
+        /// Print output only when an update is applied or an error occurs.
+        #[arg(long, short = 'q')]
+        quiet: bool,
+    },
+    /// Internal JSON-line stdio controller for desktop GUI frontends.
+    #[command(hide = true)]
+    DesktopStdio {
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -232,10 +255,14 @@ fn invoked_as_paln() -> bool {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .is_some_and(|name| name == "paln" || name.starts_with("paln."))
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower == "paln" || lower.starts_with("paln.")
+        })
 }
 
 fn main() -> anyhow::Result<()> {
+    palveni_connect_node::update::cleanup_stale_files();
     if invoked_as_paln() {
         let cli = PalnCli::parse();
         return open_console(cli.config, cli.lang.as_deref());
@@ -292,9 +319,30 @@ fn resolve_config(named: Option<PathBuf>) -> anyhow::Result<(Option<PathBuf>, No
 }
 
 async fn run_command(cli: Cli) -> anyhow::Result<()> {
+    if let Command::DesktopStdio { data_dir } = cli.command {
+        return palveni_connect_node::desktop::run_stdio(data_dir).await;
+    }
     if let Command::Autostart(command) = cli.command {
         logs::init_plain();
         return autostart(cli.config, command);
+    }
+    if let Command::Update {
+        check,
+        yes,
+        wait_idle,
+        quiet,
+    } = cli.command
+    {
+        logs::init_plain();
+        let resolved = resolve_config(cli.config).ok();
+        return update_command(
+            resolved.as_ref().map(|(_, cfg)| cfg),
+            check,
+            yes,
+            wait_idle,
+            quiet,
+        )
+        .await;
     }
     let (config_path, config) = resolve_config(cli.config)?;
     if !matches!(cli.command, Command::Run { .. }) {
@@ -355,7 +403,10 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         Command::Web(command) => web_command(&config, command),
         Command::Service(command) => service(config_path, &config, command).await,
         Command::Status => status(config_path, &config, &identity).await,
-        Command::Console { .. } | Command::Autostart(_) => Ok(()),
+        Command::Console { .. }
+        | Command::Autostart(_)
+        | Command::Update { .. }
+        | Command::DesktopStdio { .. } => Ok(()),
     }
 }
 
@@ -366,6 +417,16 @@ async fn status(
 ) -> anyhow::Result<()> {
     let client = LocalClient::new(&config.data_dir);
     let running: Option<HostStatus> = client.get("/v1/status").await.ok();
+    print!("version:     {}", env!("CARGO_PKG_VERSION"));
+    if let Some(latest) = running
+        .as_ref()
+        .filter(|st| st.update.update_available)
+        .and_then(|st| st.update.latest_version.as_deref())
+    {
+        println!(" (v{latest} available; run `palveni-node update`)");
+    } else {
+        println!();
+    }
     println!("node key:    {}", identity.public());
     match SavedNode::load(&config.credentials_path())? {
         Some(saved) => {
@@ -791,6 +852,7 @@ fn web_command(config: &NodeConfig, command: WebCommand) -> anyhow::Result<()> {
 }
 
 /// What a command prints, if it succeeds.
+#[cfg(target_os = "macos")]
 fn output_of(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -802,6 +864,7 @@ fn output_of(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+#[cfg(target_os = "macos")]
 fn run_checked(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let status = std::process::Command::new(program)
         .args(args)
@@ -814,6 +877,7 @@ fn run_checked(program: &str, args: &[&str]) -> anyhow::Result<()> {
 }
 
 /// Hands `path` (and what is under it) to `uid`:`gid`.
+#[cfg(target_os = "macos")]
 fn chown_tree(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
     std::os::unix::fs::lchown(path, Some(uid), Some(gid))
         .with_context(|| format!("cannot hand {} to the user", path.display()))?;
@@ -826,14 +890,18 @@ fn chown_tree(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
 }
 
 /// `palveni-node autostart …` (macOS).
+#[cfg(not(target_os = "macos"))]
+fn autostart(_config: Option<PathBuf>, _command: AutostartCommand) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "autostart is for macOS. On Linux, use the systemd unit that comes with the release \
+         (palveni-node.service); on Windows, enable Start at Login in Palveni Node."
+    )
+}
+
+/// `palveni-node autostart …` (macOS).
+#[cfg(target_os = "macos")]
 fn autostart(config: Option<PathBuf>, command: AutostartCommand) -> anyhow::Result<()> {
     use palveni_connect_node::autostart as daemon;
-    if !cfg!(target_os = "macos") {
-        anyhow::bail!(
-            "autostart is for macOS. On Linux, use the systemd unit that comes with the release \
-             (palveni-node.service); see the README."
-        );
-    }
     match command {
         AutostartCommand::Status => {
             if !Path::new(daemon::PLIST).exists() {
@@ -978,6 +1046,7 @@ fn autostart(config: Option<PathBuf>, command: AutostartCommand) -> anyhow::Resu
 }
 
 /// Stops on Ctrl-C or SIGTERM.
+#[cfg(unix)]
 async fn stop_signal() {
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -991,6 +1060,12 @@ async fn stop_signal() {
         _ = tokio::signal::ctrl_c() => {}
         () = terminate => {}
     }
+}
+
+/// Stops on Ctrl-C.
+#[cfg(not(unix))]
+async fn stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn run(
@@ -1014,12 +1089,16 @@ async fn run(
         logs,
         config,
     });
+    host.enable_auto_reexec();
     let shutdown = CancellationToken::new();
     let control = local::bind_control(&data_dir).await?;
-    let api = api::routes(ApiState {
-        host: host.clone(),
-        access: Access::Local,
-    });
+    let api = local::protect(
+        &control,
+        api::routes(ApiState {
+            host: host.clone(),
+            access: Access::Local,
+        }),
+    );
     let serve =
         axum::serve(control, api).with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let server = tokio::spawn(async move { serve.await });
@@ -1046,7 +1125,165 @@ async fn run(
     shutdown.cancel();
     let _ = server.await;
     remove_socket(&data_dir);
+    if result.is_ok() && host.take_restart_requested() {
+        tracing::info!("restarting palveni-node into updated binary");
+        palveni_connect_node::update::reexec_current_process()?;
+    }
     result
+}
+
+async fn update_command(
+    config: Option<&NodeConfig>,
+    check_only: bool,
+    assume_yes: bool,
+    wait_idle: bool,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    use palveni_connect_node::config::UpdateConfig;
+    use palveni_connect_node::update::{
+        InstallKind, ServiceRestart, can_replace_target, detect_install_kind, download_and_replace,
+        fetch_latest_release, is_newer_version, restart_running_service,
+    };
+    use std::io::IsTerminal as _;
+
+    let exe = std::env::current_exe().context("cannot determine current executable path")?;
+    let kind = detect_install_kind(Some(&exe));
+    let update_cfg = match config {
+        Some(cfg) => cfg.update.clone(),
+        None => UpdateConfig::from_env()?,
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let release = fetch_latest_release(&update_cfg.effective_api_url(), kind).await?;
+
+    if !is_newer_version(current, &release.version) {
+        if !quiet {
+            println!(
+                "palveni-node {current} is already up to date (latest: {}).",
+                release.version
+            );
+        }
+        return Ok(());
+    }
+
+    if !quiet || check_only {
+        println!(
+            "Update available: {current} -> {}{}",
+            release.version,
+            release
+                .asset_name
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default()
+        );
+    }
+    if check_only {
+        return Ok(());
+    }
+
+    match kind {
+        InstallKind::Container => {
+            anyhow::bail!(
+                "running inside a container; update the image on the host:\n    docker compose pull && docker compose up -d"
+            );
+        }
+        InstallKind::Synology => {
+            let url = release
+                .asset_url
+                .or(release.release_url)
+                .unwrap_or_default();
+            anyhow::bail!(
+                "installed via Synology Package Center; download the new .spk and upgrade via Manual Install:\n    {url}"
+            );
+        }
+        InstallKind::Fnos => {
+            let url = release
+                .asset_url
+                .or(release.release_url)
+                .unwrap_or_default();
+            anyhow::bail!(
+                "installed via fnOS App Center; download the new .fpk and upgrade via Manual Install:\n    {url}"
+            );
+        }
+        _ => {}
+    }
+
+    if !can_replace_target(kind, &exe) {
+        anyhow::bail!(
+            "no permission to replace {} — run with elevated privileges (e.g. `sudo palveni-node update`)",
+            exe.display()
+        );
+    }
+
+    if !assume_yes && std::io::stdin().is_terminal() {
+        eprint!(
+            "Install palveni-node {} over {}? [Y/n] ",
+            release.version,
+            exe.display()
+        );
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let trimmed = answer.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && trimmed != "y" && trimmed != "yes" {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    if wait_idle && let Some(cfg) = config {
+        let client = LocalClient::new(&cfg.data_dir);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+        while std::time::Instant::now() < deadline {
+            match client.get::<HostStatus>("/v1/status").await {
+                Ok(st) if st.tunnels > 0 => {
+                    if !quiet {
+                        println!("{} active tunnel(s); waiting for idle window…", st.tunnels);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    if !quiet {
+        println!(
+            "Downloading and verifying {} (SHA-256)…",
+            release.asset_name.as_deref().unwrap_or("release package")
+        );
+    }
+    download_and_replace(&release, kind, &exe).await?;
+
+    let restarted = match config {
+        Some(cfg) => restart_running_service(&cfg.data_dir).await?,
+        None => {
+            let scratch = std::env::temp_dir().join("palveni-no-data-dir");
+            restart_running_service(&scratch).await?
+        }
+    };
+    match restarted {
+        ServiceRestart::Systemd => {
+            println!(
+                "Updated palveni-node {current} -> {} and restarted palveni-node.service.",
+                release.version
+            );
+        }
+        ServiceRestart::Launchd => {
+            println!(
+                "Updated palveni-node {current} -> {} and restarted launchd daemon com.palveni.node.",
+                release.version
+            );
+        }
+        ServiceRestart::LocalDaemon => {
+            println!(
+                "Updated palveni-node {current} -> {} and signaled the running node to restart.",
+                release.version
+            );
+        }
+        ServiceRestart::NotRunning => {
+            println!("Updated palveni-node {current} -> {}.", release.version);
+        }
+    }
+    Ok(())
 }
 
 fn remove_socket(data_dir: &Path) {

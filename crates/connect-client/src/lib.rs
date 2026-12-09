@@ -13,6 +13,7 @@
 pub mod control;
 pub mod error;
 pub mod lock;
+mod netbind;
 pub mod tunnel;
 
 pub use control::ControlApi;

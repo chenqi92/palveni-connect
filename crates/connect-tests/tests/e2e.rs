@@ -1164,3 +1164,132 @@ async fn invite_codes_sign_people_up_and_channels_steer_the_data_relay() {
     again.login("alice", PASSWORD).await.unwrap();
     home.node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_streams_handle_half_close_server_first_and_dead_tunnel_replay() {
+    use palveni_connect_node::ServiceConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let world = World::start(both_relays()).await;
+    let alice = world.user("alice", false).await;
+
+    // 1) Client-speaks-first HTTP-like service that reads until client EOF
+    //    and answers with a 256 KiB payload (exercising 0-RTT open prefetch,
+    //    half-close propagation, and 64 KiB buffered copy).
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let payload_body: Vec<u8> = (0..(256 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let expected_body = payload_body.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = http_listener.accept().await {
+            let body = payload_body.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                socket.read_to_end(&mut req).await.unwrap();
+                assert!(req.starts_with(b"GET /media.flac HTTP/1.1\r\n"));
+                socket.write_all(&body).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    // 2) Server-speaks-first service: writes a greeting banner before the
+    //    client sends anything, verifying pipelined open never deadlocks.
+    let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_addr = banner_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = banner_listener.accept().await {
+            tokio::spawn(async move {
+                socket.write_all(b"220 READY\r\n").await.unwrap();
+                let mut cmd = [0u8; 4];
+                socket.read_exact(&mut cmd).await.unwrap();
+                assert_eq!(&cmd, b"QUIT");
+                socket.write_all(b"221 BYE\r\n").await.unwrap();
+            });
+        }
+    });
+
+    let services = vec![
+        ServiceConfig {
+            id: "media".into(),
+            name: Some("Media".into()),
+            kind: "http".into(),
+            target: http_addr.to_string(),
+        },
+        ServiceConfig {
+            id: "banner".into(),
+            name: Some("Banner".into()),
+            kind: "tcp".into(),
+            target: banner_addr.to_string(),
+        },
+    ];
+    let home = home_node(&world, &alice, services).await;
+    let phone = device(&alice, ConnectorOptions::default()).await;
+
+    let media_ep = phone
+        .connector
+        .serve(&home.id, "media", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let banner_ep = phone
+        .connector
+        .serve(&home.id, "banner", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+
+    within("warm up media endpoint", media_ep.warm_up())
+        .await
+        .unwrap();
+
+    // Immediate write + half-close over already-direct shared tunnel.
+    let download_once = |addr| async move {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /media.flac HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        received
+    };
+
+    let got = within(
+        "pipelined half-close GET",
+        download_once(media_ep.local_addr()),
+    )
+    .await;
+    assert_eq!(got, expected_body);
+
+    // Server-speaks-first round trip.
+    within("server-speaks-first", async {
+        let mut client = TcpStream::connect(banner_ep.local_addr()).await.unwrap();
+        let mut greeting = [0u8; 11];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"220 READY\r\n");
+        client.write_all(b"QUIT").await.unwrap();
+        let mut bye = [0u8; 9];
+        client.read_exact(&mut bye).await.unwrap();
+        assert_eq!(&bye, b"221 BYE\r\n");
+    })
+    .await;
+
+    // Simulate a dead shared tunnel without dropping it from the connector map:
+    // closing the underlying QUIC handle forces `open_stream_for_tcp` to hit
+    // `Closed` and replay the already-prefetched idempotent `GET` on a fresh tunnel.
+    let old_tunnel = phone.connector.tunnel(&home.id).await.unwrap();
+    old_tunnel.close();
+    let got_after_reconnect = within(
+        "idempotent GET replay after dead tunnel",
+        download_once(media_ep.local_addr()),
+    )
+    .await;
+    assert_eq!(got_after_reconnect, expected_body);
+
+    media_ep.stop();
+    banner_ep.stop();
+    home.node.shutdown().await;
+}

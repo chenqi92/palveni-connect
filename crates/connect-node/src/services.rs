@@ -555,6 +555,8 @@ impl ServiceSource {
 /// user), a file would otherwise end up owned by root and the node could
 /// not read it.
 pub fn give_to_owner(path: &Path, data_dir: &Path) {
+    #[cfg(not(unix))]
+    let _ = (path, data_dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;

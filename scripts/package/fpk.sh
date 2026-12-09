@@ -5,6 +5,7 @@
 # asks before installing it by hand ("手动安装").
 #   scripts/package/fpk.sh <x86|arm> <palveni-node binary> <version> <out dir>
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 platform="${1:?x86 or arm}"
 binary="${2:?palveni-node binary}"

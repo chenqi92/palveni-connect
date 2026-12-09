@@ -8,10 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Bytes;
-use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper::StatusCode;
 use palveni_connect_node::config::NodeConfig;
 use palveni_connect_node::host::{HostConfig, HostStatus, NodeHost};
 use palveni_connect_node::logs::LogTail;
@@ -33,11 +30,21 @@ impl Drop for Page {
     }
 }
 
+fn short_tempdir(prefix: &str) -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        builder.tempdir_in("/tmp").unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        builder.tempdir().unwrap()
+    }
+}
+
 async fn start(world: &World, web: &str, gateway: Option<&Path>) -> Page {
-    let dir = tempfile::Builder::new()
-        .prefix("pw")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_tempdir("pw");
     let data_dir = dir.path().join("d");
     let config: NodeConfig = toml::from_str(&format!(
         "control_url = {:?}\ndata_dir = {:?}\n[web]\n{web}\n",
@@ -283,12 +290,17 @@ async fn the_page_opens_for_a_while_and_closes_again() {
 }
 
 /// One request on a Unix socket, as a NAS gateway would send it.
+#[cfg(unix)]
 async fn gateway_request(
     socket: &Path,
     method: &str,
     path: &str,
     admin: Option<&str>,
 ) -> (StatusCode, String, hyper::HeaderMap) {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::Request;
+    use hyper::body::Bytes;
+    use hyper_util::rt::TokioIo;
     let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -322,13 +334,11 @@ async fn gateway_request(
     (status, String::from_utf8_lossy(&body).into_owned(), headers)
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nas_gateway_lets_administrators_in_without_a_password() {
     let world = World::start(both_relays()).await;
-    let dir = tempfile::Builder::new()
-        .prefix("pg")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = short_tempdir("pg");
     let socket = dir.path().join("app.sock");
     let page = start(&world, "", Some(&socket)).await;
     within("the gateway socket", async {

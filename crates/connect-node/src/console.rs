@@ -22,6 +22,7 @@ use crate::config::NodeConfig;
 use crate::logs::LogLine;
 use crate::probe::Found;
 use crate::services::{NewService, ServicePatch, Source};
+use crate::update::UpdateView;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 const KEPT_LOG_LINES: usize = 2000;
@@ -154,6 +155,7 @@ enum Modal {
         found: Vec<Found>,
         selected: usize,
     },
+    Update(UpdateView),
 }
 
 struct App {
@@ -272,8 +274,38 @@ impl App {
                 Tab::Account => self.on_account_key(key),
                 Tab::Logs => self.on_logs_key(key),
                 Tab::Web => self.on_web_key(key),
-                Tab::Overview => {}
+                Tab::Overview => self.on_overview_key(key),
             },
+        }
+    }
+
+    fn on_overview_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('u') {
+            match self.backend.check_update() {
+                Ok(view) => {
+                    self.refresh();
+                    if view.update_available {
+                        self.modal = Some(Modal::Update(view));
+                    } else if let Some(pending) = &view.pending_restart_version {
+                        self.say(
+                            match self.lang {
+                                Lang::En => format!("Updated to v{pending}; restart pending."),
+                                Lang::Zh => format!("已更新到 v{pending}，等待重启生效。"),
+                            },
+                            true,
+                        );
+                    } else {
+                        self.say(
+                            match self.lang {
+                                Lang::En => format!("Up to date (v{}).", view.current_version),
+                                Lang::Zh => format!("已是最新版本（v{}）。", view.current_version),
+                            },
+                            true,
+                        );
+                    }
+                }
+                Err(error) => self.say(error, false),
+            }
         }
     }
 
@@ -478,6 +510,29 @@ impl App {
                 }
             }
             Modal::SetupCode { .. } => {}
+            Modal::Update(view) => {
+                if view.can_self_update
+                    && matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter)
+                {
+                    match self.backend.apply_update() {
+                        Ok(applied) => {
+                            let ver = applied
+                                .pending_restart_version
+                                .or(applied.latest_version)
+                                .unwrap_or(applied.current_version);
+                            self.say(
+                                match self.lang {
+                                    Lang::En => format!("Updated to v{ver}; restarting service…"),
+                                    Lang::Zh => format!("已更新到 v{ver}，正在重启服务…"),
+                                },
+                                true,
+                            );
+                            self.refresh();
+                        }
+                        Err(error) => self.say(error, false),
+                    }
+                }
+            }
             Modal::ConfirmRemove { id, name } => match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => match self.backend.remove(&id) {
                     Ok(_) => {

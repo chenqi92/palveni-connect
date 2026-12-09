@@ -7,6 +7,7 @@
 //! a few seconds.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ use crate::services::{
     self, ListedService, ManagedService, NewService, ServiceError, ServicePatch, ServiceSource,
     Stamp,
 };
+use crate::update::{UpdateManager, UpdateView};
 
 /// How often a running node looks for changed service files.
 pub const SERVICE_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -152,6 +154,8 @@ pub struct HostStatus {
     pub lock: LockView,
     pub services: usize,
     pub web: WebView,
+    #[serde(default)]
+    pub update: UpdateView,
     pub now: u64,
 }
 
@@ -165,6 +169,8 @@ pub enum HostError {
     #[error("{0}")]
     Enroll(String),
     #[error("{0}")]
+    Update(String),
+    #[error("{0}")]
     Internal(String),
 }
 
@@ -174,6 +180,7 @@ impl HostError {
             Self::Service(error) => error.code(),
             Self::AlreadyJoined(_) => "already_joined",
             Self::Enroll(_) => "enroll_failed",
+            Self::Update(_) => "update_failed",
             Self::Internal(_) => "internal",
         }
     }
@@ -207,6 +214,10 @@ struct Inner {
     applied: Mutex<Stamp>,
     web: Mutex<WebView>,
     guarded_ports: Mutex<Vec<u16>>,
+    update: UpdateManager,
+    auto_reexec: AtomicBool,
+    restart_requested: AtomicBool,
+    restart_notify: Notify,
 }
 
 /// The node and its local management.
@@ -222,6 +233,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl NodeHost {
     pub fn new(config: HostConfig) -> Self {
         let source = ServiceSource::new(config.config_path.clone(), &config.config.data_dir);
+        let update = UpdateManager::new(config.config.update.clone());
         Self {
             inner: Arc::new(Inner {
                 config_path: config.config_path,
@@ -239,6 +251,10 @@ impl NodeHost {
                 applied: Mutex::new([None, None]),
                 web: Mutex::new(WebView::default()),
                 guarded_ports: Mutex::new(Vec::new()),
+                update,
+                auto_reexec: AtomicBool::new(false),
+                restart_requested: AtomicBool::new(false),
+                restart_notify: Notify::new(),
                 config: config.config,
             }),
         }
@@ -307,12 +323,128 @@ impl NodeHost {
         Ok(self.lock_view())
     }
 
+    // ------------------------------------------------------------ updates
+
+    pub fn update_view(&self) -> UpdateView {
+        self.inner.update.view()
+    }
+
+    pub fn set_auto_update(&self, auto: bool) {
+        self.inner.update.set_auto_update(auto);
+    }
+
+    pub async fn check_update(&self) -> Result<UpdateView, HostError> {
+        self.inner.update.check().await.map_err(HostError::Update)
+    }
+
+    pub async fn apply_update(&self) -> Result<UpdateView, HostError> {
+        self.inner.update.apply().await.map_err(HostError::Update)
+    }
+
+    /// Marks this host as a standalone daemon process that should self-restart
+    /// (`exec`) after an in-place update is applied.
+    pub fn enable_auto_reexec(&self) {
+        self.inner.auto_reexec.store(true, Ordering::SeqCst);
+    }
+
+    pub fn auto_reexec_enabled(&self) -> bool {
+        self.inner.auto_reexec.load(Ordering::SeqCst)
+    }
+
+    pub fn request_restart(&self) {
+        self.inner.restart_requested.store(true, Ordering::SeqCst);
+        self.inner.restart_notify.notify_waiters();
+    }
+
+    pub fn take_restart_requested(&self) -> bool {
+        self.inner.restart_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn active_tunnels(&self) -> usize {
+        lock(&self.inner.node)
+            .as_ref()
+            .map_or(0, |node| node.status().tunnels)
+    }
+
+    fn spawn_update_loop(&self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let host = self.clone();
+        tokio::spawn(async move {
+            let initial_cfg = host.inner.update.config();
+            if initial_cfg.check_hours == 0 && !initial_cfg.auto {
+                return;
+            }
+            // Wait 30s after startup so short offline tests make no external requests.
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            loop {
+                let cfg = host.inner.update.config();
+                if cfg.check_hours > 0 || cfg.auto {
+                    match host.inner.update.check().await {
+                        Ok(view)
+                            if view.update_available
+                                && view.auto_update
+                                && view.can_self_update =>
+                        {
+                            info!(
+                                current = %view.current_version,
+                                latest = %view.latest_version.as_deref().unwrap_or(""),
+                                "new release available; waiting for idle window to auto-update"
+                            );
+                            while host.active_tunnels() > 0 {
+                                tokio::select! {
+                                    () = stop.cancelled() => return,
+                                    () = tokio::time::sleep(Duration::from_secs(60)) => {}
+                                }
+                            }
+                            match host.inner.update.apply().await {
+                                Ok(applied) => {
+                                    if let Some(ver) = &applied.pending_restart_version {
+                                        info!(version = %ver, "verified update installed");
+                                        if host.auto_reexec_enabled() && host.active_tunnels() == 0
+                                        {
+                                            host.request_restart();
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "automatic update failed");
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "periodic update check failed");
+                        }
+                    }
+                }
+                let hours = host.inner.update.config().check_hours.max(1);
+                let wait = Duration::from_secs(hours.saturating_mul(3600));
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+        })
+    }
+
     // ------------------------------------------------------------ running
 
     /// Runs until `shutdown`: waits to join an account if needed, then runs
     /// the node and applies service changes.
     pub async fn run(&self, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let Some(saved) = self.until_joined(&shutdown).await? else {
+        let update_stop = shutdown.child_token();
+        let update_task = self.spawn_update_loop(update_stop.clone());
+        let outcome = self.run_inner(&shutdown).await;
+        update_stop.cancel();
+        update_task.abort();
+        outcome
+    }
+
+    async fn run_inner(&self, shutdown: &CancellationToken) -> anyhow::Result<()> {
+        let Some(saved) = self.until_joined(shutdown).await? else {
             return Ok(());
         };
         let config = &self.inner.config;
@@ -359,8 +491,12 @@ impl NodeHost {
         *lock(&self.inner.node) = Some(node);
         let mut ticks = tokio::time::interval(SERVICE_CHECK_EVERY);
         loop {
+            if self.inner.restart_requested.load(Ordering::SeqCst) {
+                break;
+            }
             tokio::select! {
                 () = shutdown.cancelled() => break,
+                () = self.inner.restart_notify.notified() => break,
                 _ = ticks.tick() => self.reload_services_if_changed(),
             }
         }
@@ -380,6 +516,9 @@ impl NodeHost {
         let config = &self.inner.config;
         let mut reminded: Option<std::time::Instant> = None;
         loop {
+            if self.inner.restart_requested.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
             if let Some(saved) = SavedNode::load(&config.credentials_path())? {
                 return Ok(Some(saved));
             }
@@ -411,6 +550,7 @@ impl NodeHost {
             // file; look for it now and then.
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(None),
+                () = self.inner.restart_notify.notified() => return Ok(None),
                 () = self.inner.joined.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
@@ -658,6 +798,7 @@ impl NodeHost {
             lock: self.lock_view(),
             services,
             web: lock(&self.inner.web).clone(),
+            update: self.inner.update.view(),
             now: unix_now(),
         }
     }

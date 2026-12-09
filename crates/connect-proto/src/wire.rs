@@ -147,11 +147,7 @@ pub enum FrameError {
     Json(#[from] serde_json::Error),
 }
 
-pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), FrameError>
-where
-    W: AsyncWrite + Unpin,
-    T: Serialize,
-{
+pub fn encode_frame<T: Serialize>(frame: &T) -> Result<Vec<u8>, FrameError> {
     let body = serde_json::to_vec(frame)?;
     let len = u32::try_from(body.len())
         .ok()
@@ -160,6 +156,15 @@ where
     let mut buffer = Vec::with_capacity(4 + body.len());
     buffer.extend_from_slice(&len.to_be_bytes());
     buffer.extend_from_slice(&body);
+    Ok(buffer)
+}
+
+pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let buffer = encode_frame(frame)?;
     writer.write_all(&buffer).await?;
     writer.flush().await?;
     Ok(())

@@ -4,6 +4,7 @@
 # it), scripts/, conf/, WIZARD_UIFILES/, LICENSE and the icons.
 #   scripts/package/spk.sh <x86_64|armv8> <palveni-node binary> <version> <out dir>
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 arch="${1:?x86_64 or armv8}"
 binary="${2:?palveni-node binary}"

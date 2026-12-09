@@ -38,5 +38,16 @@ text, count = re.subn(
 if count == 0:
     sys.exit("Cargo.lock: no workspace crates found")
 lock.write_text(text)
+
+for rel, pat in [
+    ("sdk/python/pyproject.toml", r'(^version\s*=\s*)"[^"]*"'),
+    ("sdk/python/palveni_connect/__init__.py", r'(^__version__\s*=\s*)"[^"]*"'),
+]:
+    target = root / rel
+    if target.exists():
+        txt = target.read_text(encoding="utf-8")
+        txt = re.sub(pat, rf'\g<1>"{version}"', txt, count=1, flags=re.MULTILINE)
+        target.write_text(txt, encoding="utf-8")
+
 print(f"version {version}: Cargo.toml and {count} crates in Cargo.lock")
 PY

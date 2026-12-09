@@ -95,7 +95,7 @@ impl Default for NodeOptions {
             first_lock_until: None,
             sync_every: Duration::from_secs(15),
             suspended_retry: Duration::from_secs(60),
-            direct_grace: Duration::from_secs(5),
+            direct_grace: Duration::from_secs(10),
             relay_cutoff: Duration::from_secs(15),
             handshake_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(10),
@@ -968,6 +968,13 @@ fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
         .collect()
 }
 
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 128;
+const STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 << 20;
+const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 32 << 20;
+const CONNECTION_SEND_WINDOW_BYTES: u64 = 32 << 20;
+/// Sized to match 64 KiB UDP GSO send batches so one poll fills a batch.
+const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+
 fn base_endpoint_builder(
     identity: &SecretIdentity,
     relays: &[RelayUrl],
@@ -980,9 +987,10 @@ fn base_endpoint_builder(
             iroh::endpoint::QuicTransportConfig::builder()
                 // Tunnels use bidirectional streams only.
                 .max_concurrent_uni_streams(VarInt::from_u32(0))
-                .max_concurrent_bidi_streams(VarInt::from_u32(64))
-                .stream_receive_window(VarInt::from_u32(4 << 20))
-                .receive_window(VarInt::from_u32(32 << 20))
+                .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
+                .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
+                .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
+                .send_window(CONNECTION_SEND_WINDOW_BYTES)
                 .build(),
         )
         .relay_mode(if relays.is_empty() {
@@ -1770,7 +1778,12 @@ async fn handle_stream(
             let _ = quic.writer_mut().reset(VarInt::from_u32(close::NORMAL));
             let _ = quic.reader_mut().stop(VarInt::from_u32(close::NORMAL));
         }
-        copied = tokio::io::copy_bidirectional(&mut quic, &mut tcp) => {
+        copied = tokio::io::copy_bidirectional_with_sizes(
+            &mut quic,
+            &mut tcp,
+            STREAM_COPY_BUFFER_BYTES,
+            STREAM_COPY_BUFFER_BYTES,
+        ) => {
             if let Ok((up, down)) = copied {
                 debug!(%service, up, down, "stream finished");
             }

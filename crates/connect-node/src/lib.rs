@@ -19,6 +19,8 @@ pub mod host;
 pub mod logs;
 #[cfg(feature = "host")]
 pub mod probe;
+#[cfg(feature = "host")]
+pub mod update;
 
 #[cfg(feature = "cli")]
 pub mod api;
@@ -26,6 +28,8 @@ pub mod api;
 pub mod autostart;
 #[cfg(feature = "cli")]
 pub mod console;
+#[cfg(feature = "cli")]
+pub mod desktop;
 #[cfg(feature = "cli")]
 pub mod local;
 #[cfg(feature = "cli")]

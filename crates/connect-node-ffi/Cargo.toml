@@ -9,7 +9,7 @@ license = "MPL-2.0"
 
 [lib]
 name = "palveni_node_ffi"
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
 bindgen = ["uniffi/cli"]

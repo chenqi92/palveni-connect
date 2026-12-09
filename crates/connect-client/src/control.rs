@@ -98,6 +98,8 @@ impl ControlApi {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(connect_timeout))
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .user_agent(concat!(
                 "palveni-connect-client/",
                 env!("CARGO_PKG_VERSION")

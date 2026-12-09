@@ -7,3 +7,6 @@ local.properties
 !gradle/wrapper/gradle-wrapper.jar
 app/src/main/jniLibs/
 app/src/main/java/uniffi/
+connect-sdk/build/
+connect-sdk/src/main/jniLibs/
+connect-sdk/src/main/java/uniffi/

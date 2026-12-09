@@ -9,9 +9,10 @@ license = "MPL-2.0"
 
 [features]
 default = ["cli"]
-# Embedded node host: NodeHost lifecycle, live log tail and service probing,
-# without CLI, TUI or HTTP web management dependencies (used by mobile apps).
-host = ["dep:tracing-subscriber"]
+# Embedded node host: NodeHost lifecycle, live log tail, service probing and
+# release version checking/self-update, without CLI, TUI or HTTP web management
+# dependencies (used by desktop & mobile apps).
+host = ["dep:tracing-subscriber", "dep:hex", "dep:sha2"]
 # The palveni-node program: its command line, `paln`, the control socket and
 # the web page. An app that embeds the node uses the library without them.
 cli = [

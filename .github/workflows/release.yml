@@ -7,10 +7,12 @@
 #   3. images  connect、node 两个镜像，amd64、arm64 各在原生运行器上编译，先按摘要推到 GHCR
 #              （没有标签，发布前谁也拉不到）。
 #   4. node    家庭节点的安装包：Linux 静态二进制（x86_64、aarch64，各在原生运行器上编译），
-#              群晖 SPK（x86_64、armv8）、飞牛 fpk（x86、arm），macOS 通用二进制（arm64 + x86_64，
-#              ad-hoc 签名，未经开发者签名和公证），Android 节点 APK（arm64-v8a + armeabi-v7a，
-#              配置了 ANDROID_KEYSTORE_* Secret 时用正式签名，否则用测试签名）。SPK、fpk 用 tar 自己打，不需要群晖 toolkit 和
-#              飞牛 fnpack；打好后检查包结构，并在运行器上按 DSM、飞牛的方式跑一遍安装、启动和停止。
+#              群晖 SPK（x86_64、armv8）、飞牛 fpk（x86、arm），macOS 桌面应用 DMG 与通用二进制
+#              （arm64 + x86_64，ad-hoc 签名，未经开发者签名和公证），Windows 桌面端安装包与便携包
+#              （x86_64，含系统托盘桌面程序 PalveniNode.exe 与命令行 palveni-node.exe / paln.exe），
+#              Android 节点 APK（arm64-v8a + armeabi-v7a，配置了 ANDROID_KEYSTORE_* Secret 时用正式签名，
+#              否则用测试签名）。SPK、fpk 用 tar 自己打，不需要群晖 toolkit 和飞牛 fnpack；打好后检查包结构，
+#              并在运行器上按 DSM、飞牛的方式跑一遍安装、启动和停止。
 #              都没签名：群晖手动安装时提示「未知发布者」，飞牛提示「未经验证应用」。
 #   5. release 把版本号、根目录 Package.swift（下载地址和校验和）和 Swift 绑定提交到 main，
 #              打标签 v<版本>，建 GitHub Release 并附上压缩包、节点安装包、SHA256SUMS，
@@ -216,7 +218,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/set-version.sh "$VERSION"
-      - name: 通用二进制
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: node-macos-universal
+      - name: 桌面应用 DMG 与通用命令行包
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -233,9 +238,35 @@ jobs:
           lipo -info target/universal/palveni-node
           target/universal/palveni-node --version
           scripts/package/tarball.sh macos-universal target/universal/palveni-node "$VERSION" dist
+          scripts/build-macos-app.sh "$VERSION" dist
+          "target/macos-app/Palveni Node.app/Contents/MacOS/PalveniNode" --smoke-test
+          ls -lh dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  node-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        run: scripts/set-version.sh "$VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: node-windows-x86_64
+      - name: 单元测试与构建 Windows 桌面端安装包
+        shell: bash
+        run: |
+          cargo test --locked -p palveni-connect-node --lib desktop
+          cargo test --locked -p palveni-connect-tests --test node_local
+          scripts/build-windows.sh "$VERSION" dist
+          ls -lh dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-windows
           path: dist/*
           if-no-files-found: error
           retention-days: 3
@@ -291,7 +322,7 @@ jobs:
 
   release:
     if: ${{ !inputs.dry_run }}
-    needs: [check, apple, images, node-linux, node-macos, node-android]
+    needs: [check, apple, images, node-linux, node-macos, node-windows, node-android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -326,7 +357,9 @@ jobs:
             apple/PalveniConnect/Sources/PalveniConnect/Generated/palveni_connect_ffi.swift
           git config user.name "${GITHUB_ACTOR}"
           git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock Package.swift apple/PalveniConnect/Sources/PalveniConnect/Generated
+          git add Cargo.toml Cargo.lock Package.swift \
+            apple/PalveniConnect/Sources/PalveniConnect/Generated \
+            sdk/python/pyproject.toml sdk/python/palveni_connect/__init__.py
           git commit -m "发布 $VERSION"
           git tag -a "v$VERSION" -m "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
@@ -359,7 +392,9 @@ jobs:
           | Where | File |
           |---|---|
           | Linux x86_64 / aarch64 (static, any distribution) | palveni-node-$VERSION-linux-x86_64.tar.gz, palveni-node-$VERSION-linux-aarch64.tar.gz |
-          | macOS 13+ (Apple silicon and Intel, not notarized: clear the quarantine first) | palveni-node-$VERSION-macos-universal.tar.gz |
+          | macOS 13+ Desktop App (Apple silicon and Intel, menu-bar & window GUI; not notarized: clear quarantine first) | palveni-node-$VERSION-macos-universal.dmg |
+          | macOS 13+ CLI & TUI (Apple silicon and Intel, standalone palveni-node / paln) | palveni-node-$VERSION-macos-universal.tar.gz |
+          | Windows 10/11 x86_64 (System-tray & window GUI + palveni-node.exe / paln.exe CLI) | palveni-node-$VERSION-windows-x86_64-setup.exe (installer), palveni-node-$VERSION-windows-x86_64.zip (portable) |
           | Synology DSM 7 (Package Center › Manual Install; unsigned, so DSM asks about the publisher) | PalveniNode-x86_64-*.spk (Intel/AMD), PalveniNode-armv8-*.spk (ARM 64-bit) |
           | fnOS (App Center › Manual install; unsigned, so fnOS asks first) | palveninode_${VERSION}_x86.fpk, palveninode_${VERSION}_arm.fpk |
           | Android 8.0+ (spare phone / TV box running as a home node; arm64-v8a + armeabi-v7a) | palveni-node-$VERSION-android.apk |

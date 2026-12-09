@@ -63,7 +63,7 @@ impl From<HostError> for ApiError {
             "not_found" => StatusCode::NOT_FOUND,
             "name_taken" | "id_taken" | "already_joined" | "in_node_toml" => StatusCode::CONFLICT,
             "internal" => StatusCode::INTERNAL_SERVER_ERROR,
-            "enroll_failed" => StatusCode::BAD_GATEWAY,
+            "enroll_failed" | "update_failed" => StatusCode::BAD_GATEWAY,
             _ => StatusCode::BAD_REQUEST,
         };
         Self(status, error.code().to_owned(), error.to_string())
@@ -92,10 +92,14 @@ pub fn routes(state: ApiState) -> Router {
         )
         .route("/v1/services/probe", post(probe))
         .route("/v1/enroll", post(enroll).delete(cancel_enroll))
+        .route("/v1/update", get(update_status))
+        .route("/v1/update/check", post(check_update))
+        .route("/v1/update/apply", post(apply_update))
         .route("/v1/logs", get(logs));
     router = if state.access == Access::Local {
         router
             .route("/v1/lock", get(lock_status).post(change_lock))
+            .route("/v1/update/restart", post(restart_node))
             .route("/v1/web", post(open_web))
             .route("/v1/web/setup-code", post(setup_code))
             .route("/v1/web/reset-password", post(reset_password))
@@ -280,4 +284,44 @@ async fn setup_code(State(state): State<Arc<ApiState>>) -> ApiResult<SetupCode> 
 async fn reset_password(State(state): State<Arc<ApiState>>) -> ApiResult<serde_json::Value> {
     crate::web::reset_password(&state.host.config().data_dir)?;
     Ok(Json(serde_json::json!({})))
+}
+
+async fn update_status(State(state): State<Arc<ApiState>>) -> ApiResult<crate::update::UpdateView> {
+    Ok(Json(state.host.update_view()))
+}
+
+async fn check_update(State(state): State<Arc<ApiState>>) -> ApiResult<crate::update::UpdateView> {
+    Ok(Json(state.host.check_update().await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUpdateRequest {
+    #[serde(default)]
+    pub restart: Option<bool>,
+}
+
+async fn apply_update(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<ApplyUpdateRequest>>,
+) -> ApiResult<crate::update::UpdateView> {
+    let restart = body.and_then(|b| b.0.restart).unwrap_or(true);
+    let view = state.host.apply_update().await?;
+    if restart && view.pending_restart_version.is_some() && state.host.auto_reexec_enabled() {
+        let host = state.host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            host.request_restart();
+        });
+    }
+    Ok(Json(view))
+}
+
+async fn restart_node(State(state): State<Arc<ApiState>>) -> ApiResult<serde_json::Value> {
+    let host = state.host.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        host.request_restart();
+    });
+    Ok(Json(serde_json::json!({ "restarting": true })))
 }

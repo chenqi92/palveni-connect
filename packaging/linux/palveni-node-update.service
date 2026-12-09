@@ -1,0 +1,17 @@
+# Unattended SHA-256-verified self-update for palveni-node.service.
+#
+#   sudo install -m 644 palveni-node-update.service palveni-node-update.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now palveni-node-update.timer
+#
+# Waits for active tunnels to become idle (up to 30 minutes) before replacing
+# /usr/local/bin/palveni-node and restarting palveni-node.service.
+[Unit]
+Description=Update Palveni Connect home node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PALVENI_NODE_CONFIG=/etc/palveni-node/node.toml
+ExecStart=/usr/local/bin/palveni-node update --yes --wait-idle --quiet

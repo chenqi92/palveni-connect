@@ -20,6 +20,7 @@ use crate::logs::LogLine;
 use crate::node::{NetworkSummary, RelayLatency};
 use crate::probe::Found;
 use crate::services::{self, ListedService, NewService, ServicePatch, ServiceSource, Source};
+use crate::update::{self, UpdateManager, UpdateView};
 
 /// What one refresh shows.
 #[derive(Debug, Clone)]
@@ -47,6 +48,8 @@ pub trait Backend {
     /// A one-time setup code for the web page's password.
     fn web_setup_code(&mut self) -> Result<(String, u64), String>;
     fn web_reset_password(&mut self) -> Result<(), String>;
+    fn check_update(&mut self) -> Result<UpdateView, String>;
+    fn apply_update(&mut self) -> Result<UpdateView, String>;
 }
 
 fn segment(text: &str) -> String {
@@ -72,10 +75,12 @@ pub struct LiveBackend {
     offline_code: Arc<Mutex<Option<ShownCode>>>,
     offline_error: Arc<Mutex<Option<String>>>,
     offline_task: Option<tokio::task::JoinHandle<()>>,
+    offline_updater: UpdateManager,
 }
 
 impl LiveBackend {
     pub fn new(rt: Handle, config_path: Option<PathBuf>, config: NodeConfig) -> Self {
+        let offline_updater = UpdateManager::new(config.update.clone());
         Self {
             rt,
             client: LocalClient::new(&config.data_dir),
@@ -85,6 +90,7 @@ impl LiveBackend {
             offline_code: Arc::default(),
             offline_error: Arc::default(),
             offline_task: None,
+            offline_updater,
         }
     }
 
@@ -171,6 +177,7 @@ impl LiveBackend {
                     .unwrap_or(false),
                 gateway: false,
             },
+            update: self.offline_updater.view(),
             now: unix_now(),
         }
     }
@@ -208,8 +215,12 @@ fn message(error: LocalError) -> String {
 impl Backend for LiveBackend {
     fn refresh(&mut self) -> Result<Snapshot, String> {
         match self.call::<(), HostStatus>(Method::GET, "/v1/status", None) {
-            Ok(status) => {
+            Ok(mut status) => {
                 self.live = true;
+                if !status.update.can_self_update && update::can_replace_current_exe() {
+                    status.update.can_self_update = true;
+                    status.update.manual_command = None;
+                }
                 let services = self
                     .call::<(), Vec<ListedService>>(Method::GET, "/v1/services", None)
                     .map_err(message)?;
@@ -418,6 +429,48 @@ impl Backend for LiveBackend {
         }
         crate::web::reset_password(&self.config.data_dir).map_err(|error| format!("{error:#}"))
     }
+
+    fn check_update(&mut self) -> Result<UpdateView, String> {
+        if self.live {
+            let mut view: UpdateView = self
+                .call::<(), _>(Method::POST, "/v1/update/check", None)
+                .map_err(message)?;
+            if !view.can_self_update && update::can_replace_current_exe() {
+                view.can_self_update = true;
+                view.manual_command = None;
+            }
+            return Ok(view);
+        }
+        self.rt.block_on(self.offline_updater.check())
+    }
+
+    fn apply_update(&mut self) -> Result<UpdateView, String> {
+        if self.live {
+            let daemon_view: Option<UpdateView> =
+                self.call::<(), _>(Method::GET, "/v1/update", None).ok();
+            if daemon_view.as_ref().is_some_and(|v| v.can_self_update) {
+                return self
+                    .call(
+                        Method::POST,
+                        "/v1/update/apply",
+                        Some(&serde_json::json!({ "restart": true })),
+                    )
+                    .map_err(message);
+            }
+        }
+        // Perform privileged replacement directly from `paln` (e.g. `sudo paln`
+        // when the systemd daemon itself runs under `ProtectSystem=strict`),
+        // then restart the active service if one is running.
+        let applied = self.rt.block_on(self.offline_updater.apply())?;
+        if applied.pending_restart_version.is_some() {
+            let data_dir = self.config.data_dir.clone();
+            let _ = self
+                .rt
+                .block_on(update::restart_running_service(&data_dir))
+                .map_err(|err| format!("{err:#}"))?;
+        }
+        Ok(applied)
+    }
 }
 
 /// Made-up data for the tests and the README pictures.
@@ -493,6 +546,7 @@ impl DemoBackend {
                 password_set: true,
                 gateway: false,
             },
+            update: UpdateView::default(),
             now,
         };
         let service =
@@ -707,5 +761,29 @@ impl Backend for DemoBackend {
     fn web_reset_password(&mut self) -> Result<(), String> {
         self.snapshot.status.web.password_set = false;
         Ok(())
+    }
+
+    fn check_update(&mut self) -> Result<UpdateView, String> {
+        let upd = &mut self.snapshot.status.update;
+        upd.last_checked_at = Some(unix_now());
+        if upd.latest_version.is_none() {
+            upd.latest_version = Some("9.9.9".into());
+            upd.update_available = true;
+            upd.can_self_update = true;
+            upd.asset_name = Some("palveni-node-9.9.9-linux-x86_64.tar.gz".into());
+        }
+        Ok(upd.clone())
+    }
+
+    fn apply_update(&mut self) -> Result<UpdateView, String> {
+        let upd = &mut self.snapshot.status.update;
+        let target = upd
+            .latest_version
+            .clone()
+            .unwrap_or_else(|| "9.9.9".to_owned());
+        upd.pending_restart_version = Some(target.clone());
+        upd.update_available = false;
+        self.snapshot.status.version = target;
+        Ok(upd.clone())
     }
 }

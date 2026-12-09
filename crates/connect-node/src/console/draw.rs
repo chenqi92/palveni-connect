@@ -107,12 +107,27 @@ impl App {
             return;
         };
         let key: String = snapshot.status.node_key.chars().take(12).collect();
-        let right = Line::from(vec![
+        let mut right_spans = vec![
             muted(format!("{} ", snapshot.status.name)),
             muted(format!("{} ", tr(self.lang, "· key", "· 公钥"))),
             Span::styled(format!("{key}…"), Style::default().fg(TEXT)),
-            muted(format!("  v{} ", snapshot.status.version)),
-        ]);
+        ];
+        if let Some(pending) = &snapshot.status.update.pending_restart_version {
+            right_spans.push(bold(
+                format!("  v{} ↻ v{pending} ", snapshot.status.version),
+                GOOD,
+            ));
+        } else if snapshot.status.update.update_available
+            && let Some(latest) = &snapshot.status.update.latest_version
+        {
+            right_spans.push(bold(
+                format!("  v{} → v{latest} ", snapshot.status.version),
+                ACCENT,
+            ));
+        } else {
+            right_spans.push(muted(format!("  v{} ", snapshot.status.version)));
+        }
+        let right = Line::from(right_spans);
         frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
     }
 
@@ -169,7 +184,13 @@ impl App {
             key("← →"),
             muted(format!(" {}  ", tr(lang, "pages", "切换"))),
         ];
+        let has_update = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.status.update.update_available);
         let extra: &[(&str, &str, &str)] = match self.tab {
+            Tab::Overview if has_update => &[("u", "update now", "立即更新")],
+            Tab::Overview => &[("u", "check update", "检查更新")],
             Tab::Services => &[
                 ("a", "add", "添加"),
                 ("p", "find on this machine", "探测本机"),
@@ -434,6 +455,16 @@ impl App {
             row(
                 tr(lang, "Data dir", "数据目录"),
                 Span::styled(status.data_dir.clone(), Style::default().fg(TEXT)),
+            ),
+            row(
+                tr(lang, "Version", "版本"),
+                if status.update.update_available
+                    && let Some(latest) = &status.update.latest_version
+                {
+                    bold(format!("v{} → v{latest} (u)", status.version), ACCENT)
+                } else {
+                    Span::styled(format!("v{}", status.version), Style::default().fg(TEXT))
+                },
             ),
         ];
         frame.render_widget(
@@ -1037,6 +1068,62 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &Modal, lang: Lang) {
             ]));
             (
                 tr(lang, "Services on this machine", "本机的服务").to_owned(),
+                lines,
+                ACCENT,
+            )
+        }
+        Modal::Update(view) => {
+            let latest = view
+                .latest_version
+                .as_deref()
+                .unwrap_or(&view.current_version);
+            let mut lines = vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("v{}", view.current_version),
+                        Style::default().fg(MUTED),
+                    ),
+                    muted("  →  "),
+                    bold(format!("v{latest}"), ACCENT),
+                ]),
+                Line::raw(""),
+            ];
+            if view.can_self_update {
+                if let Some(asset) = &view.asset_name {
+                    lines.push(Line::from(muted(format!("  {asset} · SHA-256"))));
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::from(vec![
+                    key("y"),
+                    muted(format!(
+                        " {}    ",
+                        tr(lang, "update & restart", "更新并重启")
+                    )),
+                    key("n"),
+                    muted(format!(" {}", tr(lang, "cancel", "取消"))),
+                ]));
+            } else {
+                if let Some(cmd) = &view.manual_command {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {cmd}"),
+                        Style::default().fg(TEXT),
+                    )));
+                } else if let Some(url) = view.asset_url.as_ref().or(view.release_url.as_ref()) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {url}"),
+                        Style::default().fg(TEXT),
+                    )));
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(vec![
+                    key(tr(lang, "any key", "任意键")),
+                    muted(format!(" {}", tr(lang, "close", "关闭"))),
+                ]));
+            }
+            (
+                tr(lang, "Update node", "节点更新").to_owned(),
                 lines,
                 ACCENT,
             )

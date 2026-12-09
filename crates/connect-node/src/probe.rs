@@ -91,6 +91,30 @@ const KNOWN: &[Known] = &[
         kind: "http",
         fingerprint: None,
     },
+    Known {
+        port: 5666,
+        name: "飞牛 fnOS",
+        kind: "http",
+        fingerprint: Some("/"),
+    },
+    Known {
+        port: 5667,
+        name: "飞牛 fnOS (HTTPS)",
+        kind: "https",
+        fingerprint: None,
+    },
+    Known {
+        port: 8005,
+        name: "飞牛影视",
+        kind: "http",
+        fingerprint: Some("/v"),
+    },
+    Known {
+        port: 58091,
+        name: "Songloft",
+        kind: "songloft",
+        fingerprint: Some("/"),
+    },
 ];
 
 /// A service found on this machine.
@@ -116,7 +140,13 @@ fn identify(known: &Known, body: &str) -> String {
         }
         8096 if lower.contains("\"productname\":\"emby") => "Emby".into(),
         8096 if lower.contains("jellyfin") => "Jellyfin".into(),
+        8096 if lower.contains("\"localaddresses\":") => "Emby".into(),
         8096 => "Jellyfin / Emby".into(),
+        5666 if lower.contains("飞牛") || lower.contains("fnos") || lower.contains("trim-logo") => {
+            "飞牛 fnOS".into()
+        }
+        8005 if lower.contains("飞牛影视") => "飞牛影视".into(),
+        58091 if lower.contains("songloft") => "Songloft".into(),
         _ => known.name.into(),
     }
 }
@@ -255,7 +285,23 @@ mod tests {
             identify(jellyfin, r#"{"ProductName":"Emby Server"}"#),
             "Emby"
         );
+        assert_eq!(
+            identify(
+                jellyfin,
+                r#"{"LocalAddresses":[],"RemoteAddresses":[],"ServerName":"keke","Version":"4.10.2.0"}"#
+            ),
+            "Emby"
+        );
         assert_eq!(identify(jellyfin, "<html>"), "Jellyfin / Emby");
+
+        let fnos = KNOWN.iter().find(|k| k.port == 5666).unwrap();
+        assert_eq!(identify(fnos, "<title>飞牛 fnOS</title>"), "飞牛 fnOS");
+
+        let fnvideo = KNOWN.iter().find(|k| k.port == 8005).unwrap();
+        assert_eq!(identify(fnvideo, "<title>飞牛影视</title>"), "飞牛影视");
+
+        let songloft = KNOWN.iter().find(|k| k.port == 58091).unwrap();
+        assert_eq!(identify(songloft, "<title>Songloft</title>"), "Songloft");
     }
 
     #[tokio::test]

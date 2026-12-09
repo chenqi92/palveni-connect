@@ -4,6 +4,7 @@
 # platform: linux-x86_64, linux-aarch64 or macos-universal.
 # Writes <out dir>/palveni-node-<version>-<platform>.tar.gz.
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 platform="${1:?platform}"
 binary="${2:?palveni-node binary}"
@@ -23,6 +24,8 @@ case "$platform" in
   linux-*)
     sed 's|^data_dir = .*|data_dir = "/var/lib/palveni-node"|' "$root/deploy/node.toml" > "$work/$name/node.toml"
     install -m 644 "$root/packaging/linux/palveni-node.service" "$work/$name/palveni-node.service"
+    install -m 644 "$root/packaging/linux/palveni-node-update.service" "$work/$name/palveni-node-update.service"
+    install -m 644 "$root/packaging/linux/palveni-node-update.timer" "$work/$name/palveni-node-update.timer"
     ;;
   macos-*)
     sed 's|^data_dir = .*|data_dir = "data"   # relative to where you start it; autostart uses ~/Library/Application Support/Palveni Node/data|' \

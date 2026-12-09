@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palveni_connect_node::config::{
-    DEFAULT_CONTROL_URL, DEFAULT_SERVER_KEY, LockConfig, NodeConfig, WebConfig,
+    DEFAULT_CONTROL_URL, DEFAULT_SERVER_KEY, LockConfig, NodeConfig, UpdateConfig, WebConfig,
 };
 use palveni_connect_node::control::ControlClient;
 use palveni_connect_node::enroll::{EnrollMethod, SavedNode};
@@ -23,6 +23,7 @@ use palveni_connect_node::logs::{self, LogLine, LogTail};
 use palveni_connect_node::node::{NetworkSummary, NodeOptions};
 use palveni_connect_node::probe::{self, Found};
 use palveni_connect_node::services::{ListedService, ManagedService, NewService, ServicePatch};
+use palveni_connect_node::update::{self, InstallKind, UpdateView};
 use palveni_connect_proto::lock::parse_keys;
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -59,6 +60,9 @@ impl From<HostError> for NodeFfiError {
                 reason: error.to_string(),
             },
             "enroll_failed" => Self::Enroll {
+                reason: error.to_string(),
+            },
+            "update_failed" => Self::Internal {
                 reason: error.to_string(),
             },
             "invalid" | "refused" | "too_many" => Self::Invalid {
@@ -198,6 +202,58 @@ impl From<LockView> for NodeLockInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NodeUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub install_kind: String,
+    pub can_self_update: bool,
+    pub auto_update: bool,
+    pub checking: bool,
+    pub applying: bool,
+    pub last_checked_at: Option<u64>,
+    pub last_error: Option<String>,
+    pub pending_restart_version: Option<String>,
+    pub manual_command: Option<String>,
+}
+
+impl From<UpdateView> for NodeUpdateInfo {
+    fn from(view: UpdateView) -> Self {
+        let kind = match view.install_kind {
+            InstallKind::Standalone => "standalone",
+            InstallKind::Systemd => "systemd",
+            InstallKind::Launchd => "launchd",
+            InstallKind::MacosApp => "macos_app",
+            InstallKind::WindowsApp => "windows_app",
+            InstallKind::Container => "container",
+            InstallKind::Synology => "synology",
+            InstallKind::Fnos => "fnos",
+            InstallKind::Android => "android",
+        };
+        Self {
+            current_version: view.current_version,
+            latest_version: view.latest_version,
+            update_available: view.update_available,
+            release_url: view.release_url,
+            asset_name: view.asset_name,
+            asset_url: view.asset_url,
+            install_kind: kind.to_owned(),
+            can_self_update: view.can_self_update,
+            auto_update: view.auto_update,
+            checking: view.checking,
+            applying: view.applying,
+            last_checked_at: view.last_checked_at,
+            last_error: view.last_error,
+            pending_restart_version: view.pending_restart_version,
+            manual_command: view.manual_command,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NodeStatusSnapshot {
     pub version: String,
     pub node_key: String,
@@ -220,6 +276,7 @@ pub struct NodeStatusSnapshot {
     pub network: NodeNetworkInfo,
     pub lock: NodeLockInfo,
     pub services_count: u32,
+    pub update: NodeUpdateInfo,
     pub now: u64,
     pub last_error: Option<String>,
 }
@@ -306,7 +363,8 @@ pub fn default_server_key() -> String {
 
 #[uniffi::export]
 pub fn validate_node_settings(settings: NodeSettingsInput) -> Result<(), NodeFfiError> {
-    let _ = build_node_config(Path::new("/tmp/palveni-node-validate"), &settings)?;
+    let scratch = std::env::temp_dir().join("palveni-node-validate");
+    let _ = build_node_config(&scratch, &settings)?;
     Ok(())
 }
 
@@ -385,6 +443,7 @@ fn build_node_config(
         lock: LockConfig::default(),
         server_key,
         web: WebConfig::default(),
+        update: UpdateConfig::default(),
     };
     config
         .validate()
@@ -430,6 +489,7 @@ fn build_host(
 struct ControllerState {
     host: NodeHost,
     settings: NodeSettingsInput,
+    auto_update: bool,
     shutdown: Option<CancellationToken>,
     run_task: Option<JoinHandle<()>>,
     last_error: Option<String>,
@@ -491,6 +551,7 @@ impl Drop for PalveniNodeController {
 impl PalveniNodeController {
     #[uniffi::constructor]
     pub fn new(data_dir: String, settings: NodeSettingsInput) -> Result<Arc<Self>, NodeFfiError> {
+        update::cleanup_stale_files();
         let data_dir = PathBuf::from(data_dir);
         std::fs::create_dir_all(&data_dir).map_err(|error| {
             internal(format!(
@@ -513,6 +574,7 @@ impl PalveniNodeController {
             state: Arc::new(Mutex::new(ControllerState {
                 host,
                 settings,
+                auto_update: false,
                 shutdown: None,
                 run_task: None,
                 last_error: None,
@@ -570,6 +632,7 @@ impl PalveniNodeController {
         let next_host = build_host(&self.data_dir, &settings, self.logs.clone())?;
         {
             let mut state = lock(&self.state);
+            next_host.set_auto_update(state.auto_update);
             state.host = next_host;
             state.settings = settings;
             state.last_error = None;
@@ -614,6 +677,7 @@ impl PalveniNodeController {
             network: status.network.into(),
             lock: status.lock.into(),
             services_count: u32::try_from(status.services).unwrap_or(u32::MAX),
+            update: status.update.into(),
             now: status.now,
             last_error,
         }
@@ -669,6 +733,7 @@ impl PalveniNodeController {
         let settings = lock(&self.state).settings.clone();
         let next_host = build_host(&self.data_dir, &settings, self.logs.clone())?;
         let mut state = lock(&self.state);
+        next_host.set_auto_update(state.auto_update);
         state.host = next_host;
         state.last_error = None;
         Ok(())
@@ -796,6 +861,39 @@ impl PalveniNodeController {
             .into_iter()
             .map(Into::into)
             .collect()
+    }
+
+    pub fn update_status(&self) -> NodeUpdateInfo {
+        self.current_host().update_view().into()
+    }
+
+    pub fn set_auto_update(&self, enabled: bool) {
+        let state = lock(&self.state);
+        state.host.set_auto_update(enabled);
+        drop(state);
+        lock(&self.state).auto_update = enabled;
+    }
+
+    pub async fn check_update(&self) -> Result<NodeUpdateInfo, NodeFfiError> {
+        let host = self.current_host();
+        let checked = self
+            .runtime
+            .spawn(async move { host.check_update().await })
+            .await
+            .map_err(|error| internal(format!("update check failed: {error}")))?
+            .map_err(NodeFfiError::from)?;
+        Ok(checked.into())
+    }
+
+    pub async fn apply_update(&self) -> Result<NodeUpdateInfo, NodeFfiError> {
+        let host = self.current_host();
+        let applied = self
+            .runtime
+            .spawn(async move { host.apply_update().await })
+            .await
+            .map_err(|error| internal(format!("update apply failed: {error}")))?
+            .map_err(NodeFfiError::from)?;
+        Ok(applied.into())
     }
 }
 

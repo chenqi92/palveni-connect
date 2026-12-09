@@ -208,6 +208,18 @@ fn the_web_page_opens_for_a_while_and_hands_out_a_setup_code() {
     );
 }
 
+#[test]
+fn overview_checks_and_applies_update_from_keyboard() {
+    let mut app = app(DemoBackend::joined(), Lang::Zh);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(matches!(app.modal, Some(Modal::Update(_))));
+    let shown = squeeze(&screen(&mut app));
+    assert!(shown.contains("v9.9.9"), "{shown}");
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.modal.is_none());
+    assert_eq!(app.snapshot.as_ref().unwrap().status.version, "9.9.9");
+}
+
 /// Writes the README pictures when `PALVENI_PALN_SVG_DIR` is set.
 #[test]
 fn renders_svg_screenshots_when_asked() {

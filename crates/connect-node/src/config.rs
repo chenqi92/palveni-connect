@@ -75,6 +75,84 @@ pub struct NodeConfig {
     /// The node's web page (off by default).
     #[serde(default)]
     pub web: WebConfig,
+    /// Release version checking and optional unattended self-update.
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// `[update]`: release checks and optional unattended idle self-update.
+///
+/// ```toml
+/// [update]
+/// auto = false          # when true, downloads, verifies SHA-256 and restarts when idle
+/// check_hours = 6       # periodic version check interval in hours (0 = manual only)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// Automatically apply verified updates and restart when `tunnels == 0`.
+    #[serde(default)]
+    pub auto: bool,
+    /// Background version check interval in hours (`0` disables background checks).
+    #[serde(default = "default_update_check_hours")]
+    pub check_hours: u64,
+    /// Optional custom GitHub Releases `latest` API URL (HTTPS, or loopback in tests).
+    #[serde(default)]
+    pub api_url: Option<String>,
+}
+
+fn default_update_check_hours() -> u64 {
+    6
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            check_hours: default_update_check_hours(),
+            api_url: None,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let mut cfg = Self::default();
+        if let Some(raw) = var("PALVENI_NODE_AUTO_UPDATE") {
+            cfg.auto = matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(raw) = var("PALVENI_NODE_UPDATE_CHECK_HOURS") {
+            cfg.check_hours = raw.parse().map_err(|_| {
+                anyhow::anyhow!("PALVENI_NODE_UPDATE_CHECK_HOURS must be an integer")
+            })?;
+        }
+        if let Some(url) = var("PALVENI_NODE_RELEASE_URL") {
+            cfg.api_url = Some(url);
+        }
+        Ok(cfg)
+    }
+
+    pub fn effective_api_url(&self) -> String {
+        if let Some(env_url) = std::env::var("PALVENI_NODE_RELEASE_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            return env_url;
+        }
+        self.api_url.clone().unwrap_or_else(|| {
+            "https://api.github.com/repos/chenqi92/palveni-connect/releases/latest".to_owned()
+        })
+    }
 }
 
 /// `[web]`: the node's management page.
@@ -296,6 +374,7 @@ impl NodeConfig {
                     anyhow::anyhow!("PALVENI_NODE_SERVER_KEY must be 64 hex characters")
                 })?,
             web: WebConfig::from_env(var("PALVENI_NODE_WEB"), var("PALVENI_NODE_WEB_HOSTS")),
+            update: UpdateConfig::from_env()?,
         };
         config.validate()?;
         Ok(Some(config))
@@ -333,6 +412,13 @@ impl NodeConfig {
                 );
             }
         }
+        if let Some(api_url) = &self.update.api_url
+            && !secure_or_loopback(api_url)
+        {
+            anyhow::bail!(
+                "[update] api_url must be https:// (plain http:// only to a loopback address)"
+            );
+        }
         validate_services(&self.services)
     }
 
@@ -363,6 +449,11 @@ pub fn default_config_paths() -> Vec<PathBuf> {
             paths.push(
                 PathBuf::from(home).join("Library/Application Support/Palveni Node/node.toml"),
             );
+        }
+    } else if cfg!(windows) {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
+        {
+            paths.push(PathBuf::from(base).join("Palveni Node").join("node.toml"));
         }
     } else {
         paths.push(PathBuf::from("/etc/palveni-node/node.toml"));
@@ -396,6 +487,8 @@ fn host_name() -> String {
                 .ok()
                 .map(|name| name.trim().to_owned())
         })
+        .filter(usable)
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
         .filter(usable)
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(usable)

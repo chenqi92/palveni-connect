@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(unix, test))]
 use axum::body::Body;
 use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
@@ -48,6 +49,7 @@ enum Mode {
     /// TCP: a password and sessions; `Host` must be one this page answers to.
     Tcp { hosts: Vec<String> },
     /// A NAS gateway that checked its own sign-in.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Gateway,
 }
 
@@ -430,6 +432,7 @@ fn page_router(host: NodeHost, auth: Arc<WebAuth>, mode: Mode) -> Router {
 /// The router for a gateway that forwards `<prefix>/…`: the prefix comes
 /// off before routing, and the bare prefix is sent to `<prefix>/` so the
 /// page's relative links work.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn strip_prefix(prefix: String) -> impl Fn(Request) -> Request + Clone {
     move |mut request: Request| {
         let path = request.uri().path();
@@ -455,6 +458,7 @@ fn strip_prefix(prefix: String) -> impl Fn(Request) -> Request + Clone {
 }
 
 /// Serves the page to a NAS gateway on `socket` until `shutdown`.
+#[cfg(unix)]
 pub async fn serve_gateway(
     host: NodeHost,
     socket: PathBuf,
@@ -487,6 +491,20 @@ pub async fn serve_gateway(
         .await?;
     let _ = std::fs::remove_file(&socket);
     Ok(())
+}
+
+/// NAS gateway Unix sockets are not supported on non-Unix platforms.
+#[cfg(not(unix))]
+pub async fn serve_gateway(
+    _host: NodeHost,
+    socket: PathBuf,
+    _prefix: String,
+    _shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "--gateway-socket ({}) is only supported on Unix platforms",
+        socket.display()
+    )
 }
 
 async fn serve_tcp(
