@@ -264,6 +264,10 @@ impl Transport {
             return false;
         }
         if let Some(endpoint) = slot.take() {
+            *self
+                .bound_physical_v4
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
             endpoint.close().await;
         }
         true
@@ -720,6 +724,7 @@ impl Connector {
     /// the background), so it re-checks paths now instead of after a timeout.
     /// Nothing to do while the endpoint is closed: the next one starts fresh.
     pub async fn network_changed(&self) {
+        self.api.reset_connections();
         if let Some(endpoint) = self.transport.current().await {
             if self.transport.physical_binds_changed().await {
                 self.close_tunnels().await;
@@ -1519,6 +1524,20 @@ impl EndpointState {
                 let tunnel = self.connector.tunnel(&self.node_id).await?;
                 tunnel.open_stream(&self.service).await.map(drop)
             }
+            Err(ClientError::Refused {
+                code: RefusalCode::DirectPathRequired,
+                ..
+            }) if tunnel.path().kind == PathKind::Direct => {
+                // `iroh` 1.6 leaves a new connection's validated IP path in Backup on
+                // the node when a zombie connection from our previous network only just
+                // closed (`RemoteStateActor` clears `selected_path` only once all
+                // connections from this EndpointId close). Closing this tunnel empties
+                // the node's connection set so the next tunnel selects the direct path.
+                self.connector.drop_tunnel(&self.node_id).await;
+                sleep(Duration::from_millis(60)).await;
+                let tunnel = self.connector.tunnel(&self.node_id).await?;
+                tunnel.open_stream(&self.service).await.map(drop)
+            }
             Err(error) => Err(error),
         }
     }
@@ -1544,6 +1563,21 @@ impl EndpointState {
                 if *sent_prefetch && !is_safe_to_replay_prefetch(prefetch) {
                     return Err(error);
                 }
+                *sent_prefetch = false;
+                let tunnel = self.connector.tunnel(&self.node_id).await?;
+                let stream = tunnel
+                    .open_stream_for_tcp(&self.service, tcp, prefetch, tcp_eof, sent_prefetch)
+                    .await?;
+                (tunnel, stream)
+            }
+            Err(ClientError::Refused {
+                code: RefusalCode::DirectPathRequired,
+                ..
+            }) if tunnel.path().kind == PathKind::Direct => {
+                // Node refused before connecting to the upstream TCP target because a
+                // zombie connection from our previous network pinned `selected_path`.
+                self.connector.drop_tunnel(&self.node_id).await;
+                sleep(Duration::from_millis(60)).await;
                 *sent_prefetch = false;
                 let tunnel = self.connector.tunnel(&self.node_id).await?;
                 let stream = tunnel

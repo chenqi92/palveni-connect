@@ -23,7 +23,7 @@ use crate::error::ClientError;
 /// HTTP client for one control server. Cheap to clone; clones share the session.
 #[derive(Debug, Clone)]
 pub struct ControlApi {
-    http: reqwest::Client,
+    http: Arc<RwLock<reqwest::Client>>,
     base: Arc<str>,
     /// Every address of this control server: `base` first, then alternates
     /// (for example an entry reachable from another network). Requests go to
@@ -68,6 +68,20 @@ pub fn secure_or_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn build_http_client(connect_timeout: u64) -> Result<reqwest::Client, ClientError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_timeout))
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .user_agent(concat!(
+            "palveni-connect-client/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(ClientError::transport)
+}
+
 impl ControlApi {
     pub fn new(base_url: &str) -> Result<Self, ClientError> {
         Self::with_alternates(base_url, &[])
@@ -95,24 +109,23 @@ impl ControlApi {
         }
         // With somewhere else to go, give up on an unreachable address sooner.
         let connect_timeout = if addresses.len() > 1 { 5 } else { 10 };
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(connect_timeout))
-            .timeout(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .user_agent(concat!(
-                "palveni-connect-client/",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .map_err(ClientError::transport)?;
+        let http = build_http_client(connect_timeout)?;
         Ok(Self {
-            http,
+            http: Arc::new(RwLock::new(http)),
             base: addresses[0].clone(),
             addresses: addresses.into(),
             active: Arc::new(AtomicUsize::new(0)),
             session: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Drops pooled HTTP keep-alive connections so requests after a network
+    /// switch open fresh sockets instead of stalling on a dead local IP.
+    pub fn reset_connections(&self) {
+        let connect_timeout = if self.addresses.len() > 1 { 5 } else { 10 };
+        if let Ok(fresh) = build_http_client(connect_timeout) {
+            *self.http.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        }
     }
 
     /// The address requests go to right now (it changes after a failover).
@@ -203,9 +216,13 @@ impl ControlApi {
         let mut attempt = 0;
         let response = loop {
             let index = (start + attempt) % count;
-            let mut request = self
+            let client = self
                 .http
-                .request(method.clone(), format!("{}{path}", self.addresses[index]));
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let mut request =
+                client.request(method.clone(), format!("{}{path}", self.addresses[index]));
             if let Some(token) = self.session_token() {
                 request = request.bearer_auth(token);
             }

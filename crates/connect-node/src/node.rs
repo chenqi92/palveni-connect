@@ -1498,16 +1498,47 @@ fn has_direct_path(connection: &Connection) -> bool {
         .any(|path| path.is_selected() && path.is_ip())
 }
 
-async fn wait_for_direct(connection: &Connection, grace: Duration) -> bool {
+fn has_backup_direct_path(connection: &Connection) -> bool {
+    connection
+        .paths()
+        .iter()
+        .any(|path| path.is_ip() && !path.is_selected())
+}
+
+async fn wait_for_direct(shared: &Arc<Shared>, tunnel: &Arc<Tunnel>, grace: Duration) -> bool {
     let deadline = Instant::now() + grace;
+    let mut evicted_at: Option<Instant> = None;
     loop {
-        if has_direct_path(connection) {
+        if has_direct_path(&tunnel.connection) {
             return true;
+        }
+        // `iroh` 1.6 selects one active path per remote EndpointId across all open
+        // connections and only clears `selected_path` when all connections close.
+        // When a client switches networks without its old socket delivering
+        // CONNECTION_CLOSE, the zombie connection keeps the dead IP path selected
+        // and leaves this newer connection's validated IP path in Backup. Evicting
+        // older connections and returning fast lets the client reopen a clean
+        // connection in < 1s instead of waiting out the full 10s grace window.
+        if let Some(since) = evicted_at {
+            if since.elapsed() >= Duration::from_millis(200) {
+                return false;
+            }
+        } else if has_backup_direct_path(&tunnel.connection) {
+            evicted_at = Some(Instant::now());
+            let current_id = tunnel.connection.stable_id();
+            for old in shared.tunnel_list() {
+                if old.client == tunnel.client
+                    && old.connection.stable_id() != current_id
+                    && old.opened <= tunnel.opened
+                {
+                    old.close(close::NORMAL, "replaced after client network change");
+                }
+            }
         }
         if Instant::now() >= deadline {
             return false;
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1704,7 +1735,7 @@ async fn handle_stream(
                 return;
             }
         };
-    if !claims.relay && !wait_for_direct(&tunnel.connection, shared.options.direct_grace).await {
+    if !claims.relay && !wait_for_direct(&shared, &tunnel, shared.options.direct_grace).await {
         // Refresh STUN / relay path state in case an upstream NAT or PPPoE
         // lease rotated without changing the host's local interface.
         shared.request_network_refresh();
