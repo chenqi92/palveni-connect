@@ -750,6 +750,12 @@ public protocol ConnectClientProtocol: AnyObject, Sendable {
     func setDeviceId(deviceId: String?) 
     
     /**
+     * System DNS server IP addresses (supplied from `ConnectivityManager` on
+     * Android so relay hostnames resolve through the active network's DNS).
+     */
+    func setDnsServers(dnsServers: [String]) 
+    
+    /**
      * Restores a session saved in the keychain (or clears it).
      */
     func setSession(token: String?) 
@@ -1330,6 +1336,19 @@ open func setDeviceId(deviceId: String?)  {try! rustCall() {
     uniffi_palveni_connect_ffi_fn_method_connectclient_set_device_id(
             self.uniffiCloneHandle(),
         FfiConverterOptionString.lower(deviceId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * System DNS server IP addresses (supplied from `ConnectivityManager` on
+     * Android so relay hostnames resolve through the active network's DNS).
+     */
+open func setDnsServers(dnsServers: [String])  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_palveni_connect_ffi_fn_method_connectclient_set_dns_servers(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(dnsServers),uniffiCallStatus
     )
 }
 }
@@ -3492,6 +3511,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_device_id() != 59394) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_dns_servers() != 34601) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_palveni_connect_ffi_checksum_method_connectclient_set_session() != 957) {

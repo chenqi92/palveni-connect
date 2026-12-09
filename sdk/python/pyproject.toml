@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "palveni-connect"
-version = "0.2.8"
+version = "0.2.9"
 description = "Python client SDK for opening encrypted QUIC tunnels to Palveni Connect home nodes"
 readme = "README.md"
 license = {text = "MPL-2.0"}
