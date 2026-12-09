@@ -91,6 +91,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/set-version.sh "$VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: apple-xcframework
       - name: XCFramework
         run: scripts/release-apple.sh "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -303,7 +306,7 @@ jobs:
             yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
           cd android
-          ./gradlew testDebugUnitTest assembleRelease -PpalveniVersion="$VERSION" --no-daemon
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease -PpalveniVersion="$VERSION" --no-daemon
           cd ..
           mkdir -p dist
           apk="dist/palveni-node-$VERSION-android.apk"
