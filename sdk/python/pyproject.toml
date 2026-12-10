@@ -7,7 +7,7 @@ name = "palveni-connect"
 version = "0.2.10"
 description = "Python client SDK for opening encrypted QUIC tunnels to Palveni Connect home nodes"
 readme = "README.md"
-license = {text = "MPL-2.0"}
+license = {text = "MIT"}
 requires-python = ">=3.9"
 authors = [
     {name = "chenqi92", email = "hi@kkape.com"}
@@ -16,7 +16,7 @@ keywords = ["palveni", "quic", "tunnel", "iroh", "p2p", "nat-traversal"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+    "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",

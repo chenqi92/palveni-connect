@@ -872,4 +872,4 @@ Docker Hub needs a repository secret `DOCKERHUB_TOKEN` (an access token that may
 
 ## License
 
-[MPL-2.0](LICENSE).
+[MIT](LICENSE).

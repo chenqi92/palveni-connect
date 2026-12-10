@@ -99,8 +99,8 @@ afterEvaluate {
 
                     licenses {
                         license {
-                            name.set("Mozilla Public License 2.0")
-                            url.set("https://www.mozilla.org/MPL/2.0/")
+                            name.set("MIT License")
+                            url.set("https://opensource.org/license/mit")
                         }
                     }
 

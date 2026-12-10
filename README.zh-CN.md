@@ -883,4 +883,4 @@ Docker Hub 需要在仓库里配置 Secret `DOCKERHUB_TOKEN`（有推送权限�
 
 ## 许可证
 
-[MPL-2.0](LICENSE)。
+[MIT](LICENSE)。
