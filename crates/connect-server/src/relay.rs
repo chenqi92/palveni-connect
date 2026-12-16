@@ -478,6 +478,10 @@ fn tls_server_config(files: &TlsFiles) -> anyhow::Result<rustls::ServerConfig> {
         .with_context(|| format!("invalid certificate {}", files.cert_path.display()))?;
     let key = PrivateKeyDer::from_pem_file(&files.key_path)
         .with_context(|| format!("invalid key {}", files.key_path.display()))?;
+    #[expect(
+        deprecated,
+        reason = "ring is intentionally used instead of aws-lc-rs for cross-platform static builds"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
