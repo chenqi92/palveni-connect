@@ -321,8 +321,24 @@ fn shares_limit_services_and_withdrawal_revokes_tunnels() {
         Err(Error::Forbidden(_))
     ));
 
+    let first_sync = world.sync_revocations(&node.token, 0);
+    assert!(first_sync.revocations.is_empty());
+
+    // Shortening an existing share still forces a reconnect with a new grant.
+    world.with(|c| {
+        let request = ShareRequest {
+            username: "bob".into(),
+            services: ServiceScope::only(["echo"]),
+            expires_at: Some(NOW + 60),
+        };
+        share_node(c, &alice, &node.device_id, &request, NOW).unwrap();
+    });
+    let changed = world.sync_revocations(&node.token, first_sync.revocation_cursor);
+    assert_eq!(changed.revocations.len(), 1);
+    assert_eq!(changed.revocations[0].client, bob_phone.endpoint_id);
+
     // Withdrawing the share revokes Bob's device on that node, and only there.
-    let cursor = world.sync_revocations(&node.token, 0).revocation_cursor;
+    let cursor = changed.revocation_cursor;
     world.with(|c| remove_share(c, &alice, &share.id, NOW).unwrap());
     let reply = world.sync_revocations(&node.token, cursor);
     let revoked: Vec<_> = reply.revocations.iter().map(|r| r.client).collect();

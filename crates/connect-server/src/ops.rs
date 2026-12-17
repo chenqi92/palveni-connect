@@ -621,9 +621,12 @@ pub fn share_node(
         request.expires_at,
         now,
     )?;
-    // Any change of scope or expiry closes the grantee's tunnels, so none
-    // keeps a wider grant from before (also after an expired share is renewed).
-    policy::revoke_user_on_node(&tx, &node.id, &grantee.id, now)?;
+    // Replacements (including renewals) must close tunnels with the old scope.
+    // A first share has no old grants. Revoking it would also reject grants
+    // issued in the same second as its creation.
+    if replacing {
+        policy::revoke_user_on_node(&tx, &node.id, &grantee.id, now)?;
+    }
     audit(&tx, now, Some(&owner.id), "share.upsert", &share.id)?;
     tx.commit()?;
     Ok(share.view(&grantee.username))
