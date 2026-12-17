@@ -203,10 +203,12 @@ pub fn record_sync(
     c: &Connection,
     id: &str,
     relay_url: Option<&str>,
+    backup: Option<&str>,
     services: &[ServiceInfo],
     now: u64,
 ) -> Result<()> {
-    c.execute(
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
         "UPDATE devices SET last_seen_at = ?2, relay_url = ?3, services_json = ?4 WHERE id = ?1",
         params![
             id,
@@ -215,7 +217,26 @@ pub fn record_sync(
             serde_json::to_string(services).map_err(Error::internal)?
         ],
     )?;
+    if let Some(url) = backup {
+        tx.execute(
+            "INSERT INTO node_backup_relays(node_id, url) VALUES (?1, ?2)
+                    ON CONFLICT(node_id) DO UPDATE SET url=excluded.url WHERE url<>excluded.url",
+            params![id, url],
+        )?;
+    } else {
+        tx.execute("DELETE FROM node_backup_relays WHERE node_id=?1", [id])?;
+    }
+    tx.commit()?;
     Ok(())
+}
+
+pub fn backup_relay(c: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT url FROM node_backup_relays WHERE node_id=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()?)
 }
 
 pub fn touch(c: &Connection, id: &str, now: u64) -> Result<()> {

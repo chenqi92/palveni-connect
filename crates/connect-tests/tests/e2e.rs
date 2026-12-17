@@ -1293,3 +1293,138 @@ async fn pipelined_streams_handle_half_close_server_first_and_dead_tunnel_replay
     banner_ep.stop();
     home.node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_signal_homes_survive_an_unreachable_first_path() {
+    use palveni_connect_client::{Connector, ControlApi};
+    let world = World::start(both_relays()).await;
+    let owner = world.user("alice", true).await;
+    let invite = owner
+        .admin_invite_edge(&EdgeInvite {
+            name: "second".into(),
+            region: None,
+        })
+        .await
+        .unwrap();
+    let edge = EdgeServer::start_with(
+        EdgeConfig {
+            data_dir: world.dir.path().join("backup"),
+            control_url: world.url(),
+            relay: RelaysConfig {
+                signal: Some(fixed_relay()),
+                ..RelaysConfig::default()
+            },
+        },
+        Some(invite.join_token),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    let home = home_node(&world, &owner, vec![echo_service().await]).await;
+    let identity = SecretIdentity::generate().unwrap();
+    let phone = owner
+        .register_device(&identity, "test", None)
+        .await
+        .unwrap();
+    let req = GrantRequest {
+        device_id: phone.id.clone(),
+        services: None,
+    };
+    let grant = within("two live homes", async {
+        loop {
+            let reply = owner.grant(&home.id, &req).await.unwrap();
+            if reply.node.backup_relay_url.is_some() {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_ne!(grant.node.relay_url, grant.node.backup_relay_url);
+    // Only the caller sees the outage. The node keeps both real relay
+    // connections, so simply refreshing the same grant cannot help.
+    let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled = format!("http://{}/", blocked.local_addr().unwrap());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (issuer, id) = (owner.clone(), home.id.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ControlApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let mock = tokio::spawn(async move {
+        let router = axum::Router::new().route(
+            "/v1/nodes/{id}/grants",
+            axum::routing::post(move || async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut fresh = issuer.grant(&id, &req).await.unwrap();
+                fresh.node.relay_url = Some(stalled);
+                axum::Json(fresh)
+            }),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+    let connector = Connector::bind(
+        &identity,
+        api,
+        &phone.id,
+        &owner.info().await.unwrap().relays,
+        ConnectorOptions {
+            relay_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let tunnel = within("standby signal", connector.open(&home.id, None))
+        .await
+        .unwrap();
+    assert!(!tunnel.relay_allowed());
+    assert_eq!(
+        refused(tunnel.open_stream("echo").await),
+        RefusalCode::DirectPathRequired
+    );
+    tunnel.close();
+    connector.close_tunnels().await;
+    // A fresh endpoint cannot rely on iroh's cached path to skip a stalled
+    // primary. The connector remembers the confirmed alternate for this node.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let second = within("preferred standby", connector.open(&home.id, None))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    second.close();
+    connector.close().await;
+    mock.abort();
+    home.node.shutdown().await;
+    edge.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_reads_switch_but_writes_and_permission_failures_do_not_replay() {
+    use axum::{Router, http::StatusCode};
+    use palveni_connect_client::ControlApi;
+    let world = World::start(both_relays()).await;
+    world.user("alice", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = format!("http://{}", listener.local_addr().unwrap());
+    let api = ControlApi::with_alternates(&primary, &[world.url()]).unwrap();
+    let router = Router::new()
+        .route(
+            "/v1/me",
+            axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
+        )
+        .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert!(matches!(
+        api.login("alice", PASSWORD).await,
+        Err(ClientError::Api { status: 503, .. })
+    ));
+    assert!(matches!(api.me().await, Err(ClientError::Unauthorized)));
+    assert_eq!(api.current_url(), primary);
+    assert_eq!(
+        api.info().await.unwrap().server_key,
+        world.server.server_key()
+    );
+    assert_eq!(api.current_url(), world.url().trim_end_matches('/'));
+    assert_eq!(api.base_url(), primary);
+    server.abort();
+}

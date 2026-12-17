@@ -21,6 +21,7 @@ pub mod grant;
 pub mod identity;
 pub mod lock;
 pub mod proof;
+pub mod routing;
 pub mod ticket;
 pub mod time;
 pub mod wire;

@@ -44,9 +44,7 @@ use serde::Deserialize;
 
 pub const MAX_SERVICES: usize = 64;
 /// The control server the apps use by default, and its signing key.
-pub const DEFAULT_CONTROL_URL: &str = "https://connect.palveni.com";
-pub const DEFAULT_SERVER_KEY: &str =
-    "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e";
+pub use palveni_connect_proto::routing::{DEFAULT_CONTROL_URL, DEFAULT_SERVER_KEY};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

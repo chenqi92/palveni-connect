@@ -939,21 +939,78 @@ impl Node {
     }
 }
 
-/// What the node tells the control server about where it is: only its home
-/// relay. Its own addresses (public and on the home network) stay out of
-/// the control server: apps learn them, end to end encrypted, from the node
-/// itself once connected through the relay, and move to a direct path.
 /// How long a starting node waits for its home relay before it syncs
 /// anyway (without one, apps cannot reach it until it has a relay).
 const HOME_RELAY_WAIT: Duration = Duration::from_secs(10);
 const NETWORK_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const IDLE_NET_REPORT_REFRESH: Duration = Duration::from_secs(600);
 
-fn dial_info(endpoint: &Endpoint) -> DialInfo {
+fn connected_relay(endpoint: &Endpoint) -> Option<String> {
+    endpoint
+        .home_relay_status()
+        .get()
+        .into_iter()
+        .find(|status| status.is_connected())
+        .map(|status| status.url().to_string())
+}
+
+/// Publish only connected homes. IP addresses stay inside the encrypted tunnel.
+fn dial_info(endpoint: &Endpoint, standby: Option<&Endpoint>) -> DialInfo {
+    let first = connected_relay(endpoint);
+    let second = standby
+        .and_then(connected_relay)
+        .filter(|url| Some(url) != first.as_ref());
+    let (relay_url, backup_relay_url) = if first.is_some() {
+        (first, second)
+    } else {
+        (second, None)
+    };
     DialInfo {
-        relay_url: endpoint.addr().relay_urls().next().map(ToString::to_string),
+        relay_url,
+        backup_relay_url,
         direct_addrs: Vec::new(),
     }
+}
+
+/// iroh keeps a single home per endpoint. Use an ephemeral UDP port for
+/// the second home, keeping the device key, bind restrictions and quotas.
+async fn bind_standby(
+    shared: &Shared,
+    identity: &SecretIdentity,
+    others: &[String],
+) -> Option<Endpoint> {
+    let opts = &shared.options;
+    if others.is_empty() {
+        return None;
+    }
+    match bind(
+        identity,
+        &parse_relays(others),
+        0,
+        &opts.bind,
+        &opts.dns_servers,
+    )
+    .await
+    {
+        Ok(ep) => Some(ep),
+        Err(error) => {
+            warn!(%error, "cannot open standby endpoint");
+            None
+        }
+    }
+}
+
+fn other_relays(primary: &Endpoint, entries: &[String]) -> Vec<String> {
+    let selected = primary.home_relay_status().get();
+    let Some(home) = selected.first() else {
+        return Vec::new();
+    };
+    let url = home.url().to_string();
+    entries
+        .iter()
+        .filter(|entry| **entry != url)
+        .cloned()
+        .collect()
 }
 
 fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
@@ -1144,7 +1201,15 @@ async fn run(
             relays = relays.len(),
             "node listening"
         );
-        let outcome = serve(&shared, &control, &endpoint, relays.clone(), &cancel).await;
+        let outcome = serve(
+            &shared,
+            &control,
+            &identity,
+            &endpoint,
+            relays.clone(),
+            &cancel,
+        )
+        .await;
         for tunnel in shared.tunnel_list() {
             tunnel.close(close::SHUTDOWN, "the node is restarting");
         }
@@ -1159,30 +1224,35 @@ async fn run(
 async fn serve(
     shared: &Arc<Shared>,
     control: &ControlClient,
+    identity: &SecretIdentity,
     endpoint: &Endpoint,
     mut relays: Vec<String>,
     cancel: &CancellationToken,
 ) -> Outcome {
+    let mut standby: Option<Endpoint> = None;
+    let mut standby_entries = Vec::new();
+    let (standby_tx, standby_rx) = watch::channel(None);
+    let mut standby_watch = standby.as_ref().map(Endpoint::home_relay_status);
+    let mut enabled = false;
     let accepting = cancel.child_token();
     let acceptor = tokio::spawn(accept_loop(
         shared.clone(),
         endpoint.clone(),
+        standby_rx,
         accepting.clone(),
     ));
     let _stop_acceptor = accepting.clone().drop_guard();
-    let mut addr_watch = endpoint.watch_addr();
+    let mut addr_watch = endpoint.home_relay_status();
     let mut reports = endpoint.net_report();
     // Until the home relay is known the node has nothing an app could dial,
     // so the first sync waits for it (briefly): a node reported online
     // without a relay would only fail the apps that try it right away.
-    let mut next_sync = if relays.is_empty() || dial_info(endpoint).relay_url.is_some() {
+    let mut next_sync = if relays.is_empty() || connected_relay(endpoint).is_some() {
         Instant::now()
     } else {
         Instant::now() + HOME_RELAY_WAIT
     };
-    // The home relay the control server last accepted; `None` before the
-    // first sync.
-    let mut published: Option<Option<String>> = None;
+    let mut published: Option<DialInfo> = None;
     let mut sync_failed = false;
     let mut last_report_at = Instant::now();
     let outcome = loop {
@@ -1190,9 +1260,9 @@ async fn serve(
             () = cancel.cancelled() => break Outcome::Shutdown,
             () = sleep_until(next_sync) => {
                 shared.reload_lock();
-                let addr = dial_info(endpoint);
+                let addr = dial_info(endpoint, standby.as_ref());
                 let home_relay = addr.relay_url.clone();
-                match shared.sync(control, addr).await {
+                match shared.sync(control, addr.clone()).await {
                     Ok(reply) => {
                         if std::mem::take(&mut sync_failed)
                             || (!relays.is_empty()
@@ -1201,12 +1271,22 @@ async fn serve(
                         {
                             shared.request_network_refresh();
                         }
-                        published = Some(home_relay.clone());
+                        published = Some(addr);
+                        enabled = reply.allow_backup_relay;
                         if reply.relays.is_empty() != relays.is_empty() {
                             break Outcome::Rebind(reply.relays);
                         }
                         apply_relays(endpoint, &relays, &reply.relays).await;
                         relays = reply.relays;
+                        if enabled && standby.is_none() {
+                            let candidates = other_relays(endpoint, &relays);
+                            if let Some(ep) = bind_standby(shared, identity, &candidates).await {
+                                standby_entries = candidates;
+                                standby_watch = Some(ep.home_relay_status());
+                                standby_tx.send_replace(Some(ep.clone()));
+                                standby = Some(ep);
+                            }
+                        }
                         let current = relays.clone();
                         let synced_at = unix_now();
                         shared.update_status(|status| {
@@ -1237,20 +1317,24 @@ async fn serve(
                 if changed.is_err() {
                     break Outcome::Shutdown;
                 }
-                // Only the home relay is published: sync soon when it first
-                // appears or changes, not on every flap of local addresses.
-                let current = dial_info(endpoint).relay_url;
-                let changed = match &published {
-                    None => current.is_some(),
-                    Some(last) => *last != current,
-                };
-                if changed {
+                if published.as_ref() != Some(&dial_info(endpoint, standby.as_ref())) {
+                    next_sync = next_sync.min(Instant::now() + Duration::from_secs(1));
+                }
+            }
+            () = async {
+                if let Some(watch) = standby_watch.as_mut() {
+                    let _ = watch.updated().await;
+                } else { std::future::pending::<()>().await; }
+            } => {
+                if published.as_ref() != Some(&dial_info(endpoint, standby.as_ref())) {
                     next_sync = next_sync.min(Instant::now() + Duration::from_secs(1));
                 }
             }
             () = shared.sync_requested.notified() => next_sync = Instant::now(),
             () = shared.network_refresh_requested.notified() => {
                 last_report_at = Instant::now();
+                control.network_changed();
+                if let Some(ep) = &standby { ep.network_change().await; }
                 endpoint.network_change().await;
             }
             changed = reports.updated() => {
@@ -1265,9 +1349,31 @@ async fn serve(
                 }
             }
         }
+        if let Some(ep) = &standby {
+            // Never compete with the primary for the same key on one relay.
+            // Removing a relay leaves already established direct streams intact.
+            let wanted = if !enabled {
+                Vec::new()
+            } else if endpoint.home_relay_status().get().is_empty() {
+                standby_entries
+                    .iter()
+                    .filter(|url| relays.contains(url))
+                    .cloned()
+                    .collect()
+            } else {
+                other_relays(endpoint, &relays)
+            };
+            if wanted != standby_entries {
+                apply_relays(ep, &standby_entries, &wanted).await;
+                standby_entries = wanted;
+            }
+        }
     };
     accepting.cancel();
     let _ = acceptor.await;
+    if let Some(ep) = standby {
+        ep.close().await;
+    }
     outcome
 }
 
@@ -1324,13 +1430,32 @@ fn source_key(incoming: &Incoming) -> String {
     }
 }
 
-async fn accept_loop(shared: Arc<Shared>, endpoint: Endpoint, cancel: CancellationToken) {
+async fn accept_loop(
+    shared: Arc<Shared>,
+    endpoint: Endpoint,
+    mut standby: watch::Receiver<Option<Endpoint>>,
+    cancel: CancellationToken,
+) {
     let handshakes = Arc::new(Semaphore::new(shared.options.max_pending_handshakes));
     let sources: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let streams = Arc::new(Semaphore::new(shared.options.max_streams));
     loop {
+        let secondary = standby.borrow_and_update().clone();
         let incoming = tokio::select! {
             () = cancel.cancelled() => break,
+            changed = standby.changed() => {
+                if changed.is_err() { break; }
+                continue;
+            }
+            incoming = async {
+                match secondary {
+                    Some(ref ep) => ep.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
             incoming = endpoint.accept() => match incoming {
                 Some(incoming) => incoming,
                 None => break,

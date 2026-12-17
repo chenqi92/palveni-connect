@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS devices (
     relay_url     TEXT
 );
 CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS node_backup_relays (
+    node_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    url TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS challenges (
     challenge  TEXT PRIMARY KEY,
     purpose    TEXT NOT NULL,

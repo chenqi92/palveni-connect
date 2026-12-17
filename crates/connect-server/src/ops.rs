@@ -463,9 +463,17 @@ pub fn node_sync(
             .chain(&current.data)
             .any(|relay| relay.url == *url)
     });
-    devices::record_sync(c, &node.id, relay_url, &sync.services, now)?;
+    let allow_backup_relay =
+        current.signal.len() > 1 && !policy::tunnel_may_use_relay(&settings, &current, owner);
+    let backup = sync.addr.backup_relay_url.as_deref().filter(|url| {
+        allow_backup_relay
+            && relay_url.is_some_and(|primary| primary != *url)
+            && current.signal.iter().any(|entry| entry.url == *url)
+    });
+    devices::record_sync(c, &node.id, relay_url, backup, &sync.services, now)?;
     let (revocations, cursor, more) = revocations::since(c, &node.id, sync.revocation_cursor)?;
     Ok(NodeSyncReply {
+        allow_backup_relay,
         relays: policy::home_relays(&settings, &current, owner),
         revocations,
         revocation_cursor: cursor,
@@ -557,6 +565,31 @@ pub fn issue_grant(
     };
     let grant = claims.sign(server_key).map_err(Error::internal)?;
     devices::touch(c, &device.id, now)?;
+    // Edges can disappear between heartbeats. Never return an address the
+    // operator has removed, even if a node has not synced again yet.
+    let primary = access
+        .node
+        .relay_url
+        .as_ref()
+        .filter(|url| {
+            current
+                .signal
+                .iter()
+                .chain(&current.data)
+                .any(|entry| entry.url == **url)
+        })
+        .cloned();
+    let backup = if !claims.relay {
+        devices::backup_relay(c, node_id)?
+            .filter(|url| current.signal.iter().any(|entry| entry.url == *url))
+    } else {
+        None
+    };
+    let (relay_url, backup_relay_url) = if primary.is_some() {
+        (primary, backup)
+    } else {
+        (backup, None)
+    };
     Ok(GrantReply {
         grant,
         expires_at: claims.exp,
@@ -564,7 +597,8 @@ pub fn issue_grant(
         // find a direct path between themselves once connected.
         node: NodeDial {
             endpoint_id: access.node.endpoint,
-            relay_url: access.node.relay_url.clone(),
+            relay_url,
+            backup_relay_url,
             direct_addrs: Vec::new(),
         },
         relay: claims.relay,

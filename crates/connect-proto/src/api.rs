@@ -288,6 +288,9 @@ pub struct NodeCredentials {
 #[serde(rename_all = "camelCase")]
 pub struct DialInfo {
     pub relay_url: Option<String>,
+    /// A second, connected signal relay, if supported at both ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_relay_url: Option<String>,
     #[serde(default)]
     pub direct_addrs: Vec<String>,
 }
@@ -324,6 +327,9 @@ pub struct NodeSyncReply {
     /// Relays the node may register with; it homes on the nearest one.
     /// Empty means the node is reachable by direct connections only.
     pub relays: Vec<String>,
+    /// Older servers cannot advertise a second home to callers.
+    #[serde(default)]
+    pub allow_backup_relay: bool,
     pub revocations: Vec<Revocation>,
     pub revocation_cursor: u64,
     /// More revocations are waiting past `revocation_cursor`: sync again
@@ -365,6 +371,9 @@ pub struct GrantRequest {
 pub struct NodeDial {
     pub endpoint_id: EndpointKey,
     pub relay_url: Option<String>,
+    /// A second, connected signal relay, if supported at both ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_relay_url: Option<String>,
     /// Always empty from current servers, which keep no node addresses;
     /// still sent because older apps require the field.
     #[serde(default)]
@@ -894,5 +903,35 @@ mod tests {
         }
         assert_eq!(DataRelayMode::parse(" ON "), Some(DataRelayMode::On));
         assert_eq!(DataRelayMode::parse("yes"), None);
+    }
+}
+
+#[cfg(test)]
+mod relay_compatibility {
+    use super::*;
+    #[test]
+    fn old_signaling_peers_need_no_standby_fields() {
+        let addr: DialInfo =
+            serde_json::from_str(r#"{"relayUrl":"https://one/","directAddrs":[]}"#)
+                .expect("old node");
+        assert!(addr.backup_relay_url.is_none());
+        let reply: NodeSyncReply = serde_json::from_str(
+            r#"{"relays":["https://one/"],"revocations":[],"revocationCursor":0,"serverTime":9}"#,
+        )
+        .expect("old server");
+        assert!(!reply.allow_backup_relay);
+        let dial: NodeDial = serde_json::from_value(serde_json::json!({
+            "endpointId": crate::routing::DEFAULT_SERVER_KEY,
+            "relayUrl": "https://one/",
+            "directAddrs": []
+        }))
+        .expect("old grant");
+        assert!(dial.backup_relay_url.is_none());
+        assert!(
+            serde_json::to_value(dial)
+                .expect("legacy shape")
+                .get("backupRelayUrl")
+                .is_none()
+        );
     }
 }

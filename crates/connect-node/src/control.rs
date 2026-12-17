@@ -1,5 +1,7 @@
 //! The node's calls to the control server.
 
+use palveni_connect_proto::routing::{READ_TIMEOUT, Routes};
+use std::sync::Arc;
 use std::time::Duration;
 
 use palveni_connect_proto::api::{
@@ -11,6 +13,8 @@ use serde::de::DeserializeOwned;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
+    #[error("no verified control entry is reachable")]
+    Unreachable,
     /// The node token was refused: the node was removed or its owner disabled.
     #[error("the control server does not accept this node")]
     Unauthorized,
@@ -27,13 +31,15 @@ pub enum ControlError {
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     http: reqwest::Client,
-    base: String,
+    routes: Arc<Routes>,
 }
 
 impl ControlClient {
     pub fn new(control_url: &str) -> Result<Self, ControlError> {
+        let routes = Routes::new(control_url, &[]);
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(if routes.multiple() { 5 } else { 10 }))
             .timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
@@ -41,8 +47,12 @@ impl ControlClient {
             .build()?;
         Ok(Self {
             http,
-            base: control_url.trim_end_matches('/').to_owned(),
+            routes: Arc::new(routes),
         })
+    }
+
+    pub(crate) fn network_changed(&self) {
+        self.routes.invalidate();
     }
 
     async fn post<B: Serialize, R: DeserializeOwned>(
@@ -51,45 +61,92 @@ impl ControlClient {
         body: &B,
         token: Option<&str>,
     ) -> Result<R, ControlError> {
-        let mut request = self.http.post(format!("{}{path}", self.base)).json(body);
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ControlError::Unauthorized);
-        }
-        if !status.is_success() {
-            let body = response.json::<ErrorBody>().await.ok();
-            return Err(ControlError::Status {
-                status: status.as_u16(),
-                code: body.as_ref().map(|b| b.error.clone()).unwrap_or_default(),
-                message: body.map(|b| b.message).unwrap_or_default(),
-            });
-        }
-        Ok(response.json().await?)
+        self.request(path, Some(body), token).await
     }
 
     pub async fn info(&self) -> Result<ServerInfo, ControlError> {
-        let response = self
-            .http
-            .get(format!("{}/v1/info", self.base))
-            .send()
-            .await?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(ControlError::Unauthorized);
+        self.request::<(), _>("/v1/info", None, None).await
+    }
+
+    async fn request<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        token: Option<&str>,
+    ) -> Result<R, ControlError> {
+        let probe = |url: String| {
+            let http = self.http.clone();
+            async move {
+                http.get(format!("{url}/v1/info"))
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?
+                    .json::<ServerInfo>()
+                    .await
+                    .ok()
+            }
+        };
+        let mut address = self
+            .routes
+            .select(probe)
+            .await
+            .ok_or(ControlError::Unreachable)?;
+        // Sync carries a snapshot and a revocation cursor. Repeating the same
+        // snapshot is safe, unlike claiming a one-time enrollment key.
+        let repeatable = body.is_none() || path == "/v1/node/sync";
+        let mut retry = self.routes.multiple();
+        loop {
+            let url = format!("{address}{path}");
+            let mut request = match body {
+                Some(body) => self.http.post(url).json(body),
+                None => self.http.get(url),
+            };
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if retry && repeatable {
+                request = request.timeout(READ_TIMEOUT);
+            }
+            let failure = match request.send().await {
+                Ok(response) if response.status().is_success() => match response.json().await {
+                    Ok(reply) => return Ok(reply),
+                    Err(error) if repeatable => ControlError::Transport(error),
+                    Err(error) => return Err(error.into()),
+                },
+                Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                    return Err(ControlError::Unauthorized);
+                }
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if !matches!(status,502..=504 | 520..=524) || !repeatable || !retry {
+                        if status >= 500 {
+                            self.routes.invalidate();
+                        }
+                        let body = response.json::<ErrorBody>().await.ok();
+                        return Err(ControlError::Status {
+                            status,
+                            code: body.as_ref().map(|b| b.error.clone()).unwrap_or_default(),
+                            message: body.map(|b| b.message).unwrap_or_default(),
+                        });
+                    }
+                    ControlError::Unreachable
+                }
+                Err(error) if error.is_connect() || repeatable => ControlError::Transport(error),
+                Err(error) => {
+                    self.routes.invalidate();
+                    return Err(error.into());
+                }
+            };
+            if retry && let Some(next) = self.routes.next(address, probe).await {
+                address = next;
+                retry = false;
+            } else {
+                self.routes.invalidate();
+                return Err(failure);
+            }
         }
-        if !status.is_success() {
-            let body = response.json::<ErrorBody>().await.ok();
-            return Err(ControlError::Status {
-                status: status.as_u16(),
-                code: body.as_ref().map(|b| b.error.clone()).unwrap_or_default(),
-                message: body.map(|b| b.message).unwrap_or_default(),
-            });
-        }
-        Ok(response.json().await?)
     }
 
     pub async fn enroll_challenge(&self) -> Result<Challenge, ControlError> {

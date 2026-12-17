@@ -88,6 +88,7 @@ impl World {
         });
         let sync = NodeSync {
             addr: DialInfo {
+                backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
                 direct_addrs: vec!["192.168.1.2:41641".into()],
             },
@@ -122,6 +123,7 @@ impl World {
             let (node, owner) = node_for_token(c, token).unwrap().unwrap();
             let sync = NodeSync {
                 addr: DialInfo {
+                    backup_relay_url: None,
                     relay_url: node.relay_url.clone(),
                     direct_addrs: Vec::new(),
                 },
@@ -267,6 +269,7 @@ fn node_addresses_are_never_stored() {
         let (node, owner) = node_for_token(c, &node.token).unwrap().unwrap();
         let sync = NodeSync {
             addr: DialInfo {
+                backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
                 direct_addrs: vec!["not an address".into(); 100],
             },
@@ -1053,6 +1056,7 @@ fn nodes_cannot_publish_foreign_relay_urls() {
         let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
         let sync = NodeSync {
             addr: DialInfo {
+                backup_relay_url: None,
                 relay_url: Some("https://attacker.example/".into()),
                 direct_addrs: vec![],
             },
@@ -1203,4 +1207,53 @@ fn identities_link_to_one_account_only() {
         })
         .unwrap();
     assert_eq!(session.user.id, alice.id);
+}
+
+#[test]
+fn backup_routes_are_unique_live_and_never_chosen_by_untrusted_nodes() {
+    let mut world = World::new();
+    let alice = world.user("alice");
+    let (_, creds) = world.node(&alice, 30);
+    let (_, phone) = world.client(&alice, 10);
+    let backup = "http://signal2.test";
+    world.relays.signal.push(relay_info(backup));
+    for url in [
+        "https://unknown.test/",
+        "http://signal.test",
+        "http://data.test",
+        backup,
+    ] {
+        world.with(|c| {
+            let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
+            let sync = NodeSync {
+                addr: DialInfo {
+                    relay_url: node.relay_url.clone(),
+                    backup_relay_url: Some(url.into()),
+                    direct_addrs: vec![],
+                },
+                services: node.services.clone(),
+                revocation_cursor: 0,
+            };
+            assert!(
+                node_sync(c, &world.relays, &node, &owner, &sync, NOW)
+                    .unwrap()
+                    .allow_backup_relay
+            );
+        });
+        let node = world
+            .grant(&alice, &creds.device_id, &phone.id, None)
+            .unwrap()
+            .node;
+        assert_eq!(
+            node.backup_relay_url.as_deref(),
+            (url == backup).then_some(backup)
+        );
+    }
+    world.relays.signal.remove(0);
+    let node = world
+        .grant(&alice, &creds.device_id, &phone.id, None)
+        .unwrap()
+        .node;
+    assert_eq!(node.relay_url.as_deref(), Some(backup));
+    assert!(node.backup_relay_url.is_none());
 }

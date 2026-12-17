@@ -36,6 +36,7 @@ use crate::lock::NodeLock;
 /// Per dial attempt; a failed first attempt is retried once with fresh
 /// addresses from a new grant (the node may have just moved).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const PRIMARY_HEAD_START: Duration = Duration::from_secs(4);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grant attempts, a second apart, while a node has not published a relay.
 const UNPUBLISHED_NODE_RETRIES: usize = 5;
@@ -106,7 +107,24 @@ pub struct Connector {
     /// Loopback service endpoints served here, re-checked on network/wake transitions.
     endpoints: Arc<Mutex<Vec<Weak<EndpointState>>>>,
     relay_only: bool,
+    // Only a hint; both addresses must still be present in a fresh grant.
+    recent_backup: Arc<Mutex<Option<RelayHint>>>,
     _idle: Arc<AbortOnDrop>,
+}
+
+#[derive(Debug)]
+struct RelayHint {
+    node: EndpointKey,
+    url: String,
+    since: Instant,
+}
+
+impl RelayHint {
+    fn applies(&self, node: &NodeDial) -> bool {
+        self.node == node.endpoint_id
+            && node.backup_relay_url.as_ref() == Some(&self.url)
+            && self.since.elapsed() < Duration::from_secs(300)
+    }
 }
 
 /// The QUIC endpoint, bound on demand and closed while idle. The device
@@ -401,6 +419,7 @@ impl Connector {
             tunnels,
             endpoints,
             relay_only: options.relay_only,
+            recent_backup: Arc::default(),
             _idle: Arc::new(AbortOnDrop(idle)),
         })
     }
@@ -575,12 +594,35 @@ impl Connector {
                 "the node has not published a relay yet; it may be starting or offline",
             ));
         }
-        let connection = match self.dial(&endpoint, &reply.node).await {
+        let original = reply.node.relay_url.clone();
+        if self
+            .recent_backup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|hint| hint.applies(&reply.node))
+        {
+            std::mem::swap(&mut reply.node.relay_url, &mut reply.node.backup_relay_url);
+        }
+        let primary = reply.node.relay_url.clone();
+        let budget = if reply.node.backup_relay_url.is_some() {
+            PRIMARY_HEAD_START
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let connection = match self.dial(&endpoint, &reply.node, budget).await {
             Ok(connection) => connection,
             Err(first) => {
                 debug!(node = node_id, error = %first, "dial failed, retrying with fresh addresses");
                 reply = self.api.grant(node_id, &request).await?;
-                self.dial(&endpoint, &reply.node).await?
+                // A fresh grant may already have promoted the other relay.
+                // Never invent a route from the general relay directory.
+                if reply.node.relay_url == primary
+                    && let Some(backup) = reply.node.backup_relay_url.take()
+                {
+                    reply.node.relay_url = Some(backup);
+                }
+                self.dial(&endpoint, &reply.node, CONNECT_TIMEOUT).await?
             }
         };
         let (mut send, mut recv) = connection
@@ -617,6 +659,30 @@ impl Connector {
                 )));
             }
         };
+        if let Some(url) = &reply.node.relay_url {
+            let mut hint = self
+                .recent_backup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if Some(url) != original.as_ref() {
+                if !hint.as_ref().is_some_and(|h| {
+                    h.node == reply.node.endpoint_id
+                        && h.url == *url
+                        && h.since.elapsed() < Duration::from_secs(300)
+                }) {
+                    *hint = Some(RelayHint {
+                        node: reply.node.endpoint_id,
+                        url: url.clone(),
+                        since: Instant::now(),
+                    });
+                }
+            } else if hint
+                .as_ref()
+                .is_some_and(|h| h.node == reply.node.endpoint_id)
+            {
+                *hint = None;
+            }
+        }
         let shared = Arc::new(TunnelShared {
             connection,
             node_id: node_id.to_owned(),
@@ -665,7 +731,12 @@ impl Connector {
     /// the transport still knows from an earlier connection (learned from
     /// the node itself, kept in memory only) are tried again right away, so
     /// a reconnect need not wait for a new round of hole punching.
-    async fn dial(&self, endpoint: &Endpoint, node: &NodeDial) -> Result<Connection, ClientError> {
+    async fn dial(
+        &self,
+        endpoint: &Endpoint,
+        node: &NodeDial,
+        budget: Duration,
+    ) -> Result<Connection, ClientError> {
         let id = EndpointId::from_bytes(node.endpoint_id.as_bytes())
             .map_err(|error| ClientError::Invalid(error.to_string()))?;
         let mut addr = EndpointAddr::new(id);
@@ -686,7 +757,7 @@ impl Connector {
             }
         }
 
-        timeout(CONNECT_TIMEOUT, endpoint.connect(addr, wire::ALPN))
+        timeout(budget, endpoint.connect(addr, wire::ALPN))
             .await
             .map_err(|_| ClientError::Timeout("cannot reach the node"))?
             .map_err(ClientError::transport)
@@ -725,6 +796,10 @@ impl Connector {
     /// Nothing to do while the endpoint is closed: the next one starts fresh.
     pub async fn network_changed(&self) {
         self.api.reset_connections();
+        *self
+            .recent_backup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if let Some(endpoint) = self.transport.current().await {
             if self.transport.physical_binds_changed().await {
                 self.close_tunnels().await;

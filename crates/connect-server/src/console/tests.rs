@@ -171,7 +171,7 @@ fn sample_store() -> Store {
                     None,
                     now - 20 * day,
                 )?;
-                devices::record_sync(c, &node.id, relay, &services, now - seen_ago)?;
+                devices::record_sync(c, &node.id, relay, None, &services, now - seen_ago)?;
                 first_node.get_or_insert(node.id);
             }
             // Most of them were issued a grant a few minutes ago.

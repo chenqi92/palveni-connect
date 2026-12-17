@@ -1,6 +1,6 @@
 //! The control server's account API, as the apps use it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use palveni_connect_proto::routing::{READ_TIMEOUT, Routes};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -24,12 +24,7 @@ use crate::error::ClientError;
 #[derive(Debug, Clone)]
 pub struct ControlApi {
     http: Arc<RwLock<reqwest::Client>>,
-    base: Arc<str>,
-    /// Every address of this control server: `base` first, then alternates
-    /// (for example an entry reachable from another network). Requests go to
-    /// the one that answered last and move on only when it cannot be reached.
-    addresses: Arc<[Arc<str>]>,
-    active: Arc<AtomicUsize>,
+    routes: Arc<Routes>,
     session: Arc<RwLock<Option<String>>>,
 }
 
@@ -70,6 +65,7 @@ pub fn secure_or_loopback(url: &str) -> bool {
 
 fn build_http_client(connect_timeout: u64) -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(connect_timeout))
         .timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
@@ -91,30 +87,22 @@ impl ControlApi {
     /// reached, at one of `alternates` (other entries to the same server,
     /// such as one reachable from a network where the main address is not).
     /// Only list addresses of the same server: the session goes to them too.
-    /// A request moves to the next address only when no connection could be
-    /// made (or, for reads, on a timeout), so nothing is sent twice; the
-    /// address that worked is used first from then on.
+    /// The official service uses its own pinned entry list.
+    /// Reads and short-lived grant requests may retry on transient failures.
+    /// For other writes only a failure to establish a connection is safe.
     pub fn with_alternates(base_url: &str, alternates: &[String]) -> Result<Self, ClientError> {
-        let mut addresses: Vec<Arc<str>> = Vec::with_capacity(1 + alternates.len());
         for url in std::iter::once(base_url).chain(alternates.iter().map(String::as_str)) {
             if !secure_or_loopback(url) {
                 return Err(ClientError::Invalid(
                     "the control server must be reached over https://".into(),
                 ));
             }
-            let url: Arc<str> = url.trim_end_matches('/').into();
-            if !addresses.contains(&url) {
-                addresses.push(url);
-            }
         }
-        // With somewhere else to go, give up on an unreachable address sooner.
-        let connect_timeout = if addresses.len() > 1 { 5 } else { 10 };
-        let http = build_http_client(connect_timeout)?;
+        let routes = Routes::new(base_url, alternates);
+        let http = build_http_client(if routes.multiple() { 5 } else { 10 })?;
         Ok(Self {
             http: Arc::new(RwLock::new(http)),
-            base: addresses[0].clone(),
-            addresses: addresses.into(),
-            active: Arc::new(AtomicUsize::new(0)),
+            routes: Arc::new(routes),
             session: Arc::new(RwLock::new(None)),
         })
     }
@@ -122,7 +110,8 @@ impl ControlApi {
     /// Drops pooled HTTP keep-alive connections so requests after a network
     /// switch open fresh sockets instead of stalling on a dead local IP.
     pub fn reset_connections(&self) {
-        let connect_timeout = if self.addresses.len() > 1 { 5 } else { 10 };
+        self.routes.invalidate();
+        let connect_timeout = if self.routes.multiple() { 5 } else { 10 };
         if let Ok(fresh) = build_http_client(connect_timeout) {
             *self.http.write().unwrap_or_else(PoisonError::into_inner) = fresh;
         }
@@ -130,7 +119,7 @@ impl ControlApi {
 
     /// The address requests go to right now (it changes after a failover).
     pub fn current_url(&self) -> &str {
-        &self.addresses[self.active.load(Ordering::Relaxed) % self.addresses.len()]
+        self.routes.current()
     }
 
     /// Several addresses of the same control server (for example on different
@@ -171,7 +160,7 @@ impl ControlApi {
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base
+        self.routes.base()
     }
 
     pub fn session_token(&self) -> Option<String> {
@@ -192,8 +181,8 @@ impl ControlApi {
         path: &str,
         body: Option<&B>,
     ) -> Result<R, ClientError> {
-        let response = self.send(method, path, body).await?;
-        response.json().await.map_err(ClientError::transport)
+        let bytes = self.send(method, path, body).await?;
+        serde_json::from_slice(&bytes).map_err(ClientError::transport)
     }
 
     async fn call_empty<B: Serialize>(
@@ -210,54 +199,101 @@ impl ControlApi {
         method: Method,
         path: &str,
         body: Option<&B>,
-    ) -> Result<reqwest::Response, ClientError> {
-        let start = self.active.load(Ordering::Relaxed);
-        let count = self.addresses.len();
-        let mut attempt = 0;
-        let response = loop {
-            let index = (start + attempt) % count;
-            let client = self
-                .http
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let mut request =
-                client.request(method.clone(), format!("{}{path}", self.addresses[index]));
-            if let Some(token) = self.session_token() {
+    ) -> Result<Vec<u8>, ClientError> {
+        let client = self
+            .http
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let probe = |url: String| {
+            let client = client.clone();
+            async move {
+                client
+                    .get(format!("{url}/v1/info"))
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?
+                    .json::<ServerInfo>()
+                    .await
+                    .ok()
+            }
+        };
+        let mut address = self.routes.select(probe).await.ok_or_else(|| {
+            ClientError::Transport("no verified control entry is reachable".into())
+        })?;
+        // A fresh dial grant does not consume a code or change permissions.
+        let repeatable = method == Method::GET
+            || (method == Method::POST
+                && path.starts_with("/v1/nodes/")
+                && path.ends_with("/grants"));
+        for remaining in (0..self.routes.attempts()).rev() {
+            let mut request = client.request(method.clone(), format!("{address}{path}"));
+            if path != "/v1/info"
+                && let Some(token) = self.session_token()
+            {
                 request = request.bearer_auth(token);
             }
             if let Some(body) = body {
                 request = request.json(body);
             }
-            match request.send().await {
-                Ok(response) => {
-                    self.active.store(index, Ordering::Relaxed);
-                    break response;
-                }
-                // Not reached at all (or a read that timed out): the next address.
-                Err(error)
-                    if attempt + 1 < count
-                        && (error.is_connect()
-                            || (error.is_timeout() && method == Method::GET)) =>
-                {
-                    attempt += 1;
-                }
-                Err(error) => return Err(ClientError::transport(error)),
+            if repeatable && remaining > 0 {
+                request = request.timeout(READ_TIMEOUT);
             }
-        };
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
+            let failure = match request.send().await {
+                Ok(response) if response.status().is_success() => match response.bytes().await {
+                    Ok(bytes) => {
+                        self.routes.answered(address);
+                        return Ok(bytes.to_vec());
+                    }
+                    Err(error) if repeatable => ClientError::transport(error),
+                    Err(error) => return Err(ClientError::transport(error)),
+                },
+                Ok(response) if matches!(response.status().as_u16(), 502..=504 | 520..=524) => {
+                    if !repeatable || remaining == 0 {
+                        self.routes.invalidate();
+                        return Err(Self::api_error(response).await);
+                    }
+                    ClientError::Api {
+                        status: response.status().as_u16(),
+                        code: String::new(),
+                        message: String::new(),
+                    }
+                }
+                Ok(response) => return Err(Self::api_error(response).await),
+                // Never replay a write if the server may already have received it.
+                Err(error) if error.is_connect() || (repeatable && !error.is_builder()) => {
+                    ClientError::transport(error)
+                }
+                Err(error) => {
+                    self.routes.invalidate();
+                    return Err(ClientError::transport(error));
+                }
+            };
+            if remaining > 0
+                && let Some(next) = self.routes.next(address, probe).await
+            {
+                address = next;
+            } else {
+                self.routes.invalidate();
+                return Err(failure);
+            }
         }
+        Err(ClientError::Transport("no control entry".into()))
+    }
+
+    async fn api_error(response: reqwest::Response) -> ClientError {
+        let status = response.status();
         let body = response.json::<ErrorBody>().await.ok();
         let message = body.as_ref().map(|b| b.message.clone()).unwrap_or_default();
         // Answers the app tells apart, whatever their status.
         match body.as_ref().map(|b| b.error.as_str()) {
-            Some("different_network") => return Err(ClientError::DifferentNetwork(message)),
-            Some("code_used") => return Err(ClientError::CodeUsed(message)),
+            Some("different_network") => return ClientError::DifferentNetwork(message),
+            Some("code_used") => return ClientError::CodeUsed(message),
             _ => {}
         }
-        Err(match status.as_u16() {
+        match status.as_u16() {
             401 => ClientError::Unauthorized,
             403 => ClientError::Forbidden(message),
             404 => ClientError::NotFound,
@@ -266,7 +302,7 @@ impl ControlApi {
                 code: body.map(|b| b.error).unwrap_or_default(),
                 message,
             },
-        })
+        }
     }
 
     pub async fn info(&self) -> Result<ServerInfo, ClientError> {

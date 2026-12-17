@@ -890,6 +890,8 @@ impl ConnectClient {
     pub async fn network_changed(&self) {
         if let Some(connector) = self.connector.lock().await.as_ref() {
             connector.network_changed().await;
+        } else {
+            self.api.reset_connections();
         }
     }
 }
