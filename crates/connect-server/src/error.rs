@@ -53,8 +53,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub(crate) fn conflict_on_unique(error: rusqlite::Error, message: &str) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(failure, _)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+            if failure.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || failure.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
         {
             Error::Conflict(message.to_owned())
         }
