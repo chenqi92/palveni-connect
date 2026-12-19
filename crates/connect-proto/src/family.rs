@@ -57,6 +57,20 @@ pub struct DeviceClaim {
     pub share_id: Option<String>,
 }
 
+/// The local administrator sees only claimed requests for this node.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeInvitation {
+    pub id: String,
+    pub device_key: EndpointKey,
+    pub device_name: String,
+    pub claimant: String,
+    pub app: Option<String>,
+    pub services: Vec<String>,
+    pub expires_at: u64,
+    pub access_until: Option<u64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInvite {

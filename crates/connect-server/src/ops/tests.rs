@@ -88,6 +88,7 @@ impl World {
         });
         let sync = NodeSync {
             relay_usage: None,
+            lock_keys: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
@@ -124,6 +125,7 @@ impl World {
             let (node, owner) = node_for_token(c, token).unwrap().unwrap();
             let sync = NodeSync {
                 relay_usage: None,
+                lock_keys: None,
                 addr: DialInfo {
                     backup_relay_url: None,
                     relay_url: node.relay_url.clone(),
@@ -271,6 +273,7 @@ fn node_addresses_are_never_stored() {
         let (node, owner) = node_for_token(c, &node.token).unwrap().unwrap();
         let sync = NodeSync {
             relay_usage: None,
+            lock_keys: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
@@ -1059,6 +1062,7 @@ fn nodes_cannot_publish_foreign_relay_urls() {
         let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
         let sync = NodeSync {
             relay_usage: None,
+            lock_keys: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("https://attacker.example/".into()),
@@ -1231,6 +1235,7 @@ fn backup_routes_are_unique_live_and_never_chosen_by_untrusted_nodes() {
             let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
             let sync = NodeSync {
                 relay_usage: None,
+                lock_keys: None,
                 addr: DialInfo {
                     relay_url: node.relay_url.clone(),
                     backup_relay_url: Some(url.into()),

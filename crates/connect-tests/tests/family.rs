@@ -1,5 +1,4 @@
-//! A node shared between independent app accounts, with its owner key
-//! kept on the original device.
+//! Device-specific access through the website or a locked node.
 #![allow(clippy::unwrap_used)]
 mod common;
 
@@ -11,9 +10,24 @@ use palveni_connect_client::{
 use palveni_connect_node::NodeOptions;
 use palveni_connect_proto::{
     ServiceScope,
-    family::{Approval, ClaimRequest, InviteKind, InviteRequest},
+    family::{Approval, ClaimRequest, InviteKind, InviteRequest, NodeInvitation},
     time::unix_now,
 };
+
+fn management(world: &World, owner: &str) -> palveni_connect_server::ops::family::Site {
+    world
+        .server
+        .store()
+        .call_blocking(|c| {
+            palveni_connect_server::store::family::bind(c, owner, "palveni", "test-owner")
+        })
+        .unwrap();
+    palveni_connect_server::ops::family::Site {
+        provider: "palveni".into(),
+        subject: "test-owner".into(),
+        actor: "test-website".into(),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn family_locked_node_needs_owner_approval_and_limited_device_certificate() {
@@ -74,15 +88,70 @@ async fn family_locked_node_needs_owner_approval_and_limited_device_certificate(
         )
         .unwrap()
     };
-    let too_wide = Approval {
-        certificate: Some(cert(ServiceScope::all())),
+    let owner_id = owner.me().await.unwrap().id;
+    let site = management(&world, &owner_id);
+    assert!(
+        world
+            .server
+            .store()
+            .call_blocking(|c| site.approve(c, &owner_id, &invite.id, unix_now()))
+            .is_err()
+    );
+    let endpoint = format!("{}/v1/node/family/invites", world.url());
+    let http = reqwest::Client::new();
+    let pending = http
+        .get(&endpoint)
+        .bearer_auth(&home.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<NodeInvitation>>()
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].device_key, phone.identity.public());
+    assert_eq!(pending[0].services, ["echo"]);
+    assert_eq!(pending[0].id, invite.id);
+    let submit = async |certificate: String| {
+        http.post(format!("{endpoint}/{}/approve", invite.id))
+            .bearer_auth(&home.token)
+            .json(&Approval {
+                certificate: Some(certificate),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status()
     };
-    assert!(owner.approve_invite(&invite.id, &too_wide).await.is_err());
-    let approve = Approval {
-        certificate: Some(cert(ServiceScope::only(["echo"]))),
-    };
-    owner.approve_invite(&invite.id, &approve).await.unwrap();
-    assert!(owner.approve_invite(&invite.id, &approve).await.is_err());
+    assert!(submit(cert(ServiceScope::all())).await.is_client_error());
+    let other_key = generate_lock_key().unwrap();
+    let wrong = certify_device(
+        &other_key,
+        phone.identity.public(),
+        "guest",
+        ServiceScope::only(["echo"]),
+        vec![home.key],
+        unix_now(),
+        Some(expires),
+    )
+    .unwrap();
+    assert!(submit(wrong).await.is_client_error());
+    let good = cert(ServiceScope::only(["echo"]));
+    assert!(
+        owner
+            .approve_invite(
+                &invite.id,
+                &Approval {
+                    certificate: Some(good.clone())
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(submit(good.clone()).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(submit(good).await, reqwest::StatusCode::NOT_FOUND);
     let nodes = guest.nodes().await.unwrap();
     assert_eq!(nodes[0].services.len(), 1);
     assert_eq!(nodes[0].services[0].id, "echo");
@@ -147,6 +216,8 @@ async fn family_approval_is_device_specific_even_without_a_node_lock() {
     .await;
     let phone = device(&member, ConnectorOptions::default()).await;
     let tablet = device(&member, ConnectorOptions::default()).await;
+    let owner_id = owner.me().await.unwrap().id;
+    let site = management(&world, &owner_id);
     let approve = async |id: &str, service: &str, until: Option<u64>| {
         let invite = owner
             .invite(&InviteRequest {
@@ -164,9 +235,10 @@ async fn family_approval_is_device_specific_even_without_a_node_lock() {
             })
             .await
             .unwrap();
-        owner
-            .approve_invite(&invite.id, &Approval { certificate: None })
-            .await
+        world
+            .server
+            .store()
+            .call_blocking(|c| site.approve(c, &owner_id, &invite.id, unix_now()))
             .unwrap();
     };
     let grant = async |id: &str| {

@@ -471,6 +471,10 @@ pub fn node_sync(
     now: u64,
 ) -> Result<NodeSyncReply> {
     validate_sync(sync)?;
+    // Older nodes have no lock report. An omitted field cannot clear a known lock.
+    if let Some(keys) = &sync.lock_keys {
+        crate::store::family::record_lock(c, &node.id, keys)?;
+    }
     let relay_quota = crate::quota::report(c, &node.id, &owner.id, sync.relay_usage.as_ref(), now)?;
     let settings = settings::load(c)?;
     let current = current_relays(c, relays, &settings, now)?;

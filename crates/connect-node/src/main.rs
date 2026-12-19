@@ -1,6 +1,8 @@
 //! `palveni-node`: the home node. Started as `paln`, it opens the terminal
 //! console (`palveni-node console`).
 
+mod sharing;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -89,6 +91,9 @@ enum Command {
     /// lock keys are lost). A running node applies it within one sync.
     #[command(subcommand)]
     Lock(LockCommand),
+    /// Review claimed requests for this node and approve them locally.
+    #[command(subcommand)]
+    Sharing(sharing::Command),
     /// The web page: off unless [web] enabled in node.toml, or opened here
     /// for a while. Only on this machine and the home network.
     #[command(subcommand)]
@@ -348,6 +353,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
     if !matches!(cli.command, Command::Run { .. }) {
         logs::init_plain();
     }
+    if let Command::Sharing(command) = cli.command {
+        return sharing::run(config_path, &config, command).await;
+    }
     let identity = SecretIdentity::load_or_create(&config.key_path())
         .with_context(|| format!("cannot load the node key {}", config.key_path().display()))?;
     match cli.command {
@@ -404,6 +412,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         Command::Service(command) => service(config_path, &config, command).await,
         Command::Status => status(config_path, &config, &identity).await,
         Command::Console { .. }
+        | Command::Sharing(_)
         | Command::Autostart(_)
         | Command::Update { .. }
         | Command::DesktopStdio { .. } => Ok(()),

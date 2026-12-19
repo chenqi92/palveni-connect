@@ -1,5 +1,5 @@
 //! Website requests use the configured subject, never a Connect login.
-//! Only the owner's App can approve, including invitations created here.
+//! Locked nodes require a certificate from the node administrator.
 use super::{ApiJson, AppResult, InternalState, ServiceCaller, Shared, identity_path};
 use crate::error::Error;
 use crate::ops::{
@@ -30,6 +30,7 @@ pub fn routes() -> Router<Arc<InternalState>> {
                 .route("/{account}/enroll", post(enroll))
                 .route("/{account}/invites", post(create))
                 .route("/{account}/invites/{id}", delete(cancel))
+                .route("/{account}/invites/{id}/approve", post(approve))
                 .route("/{account}/shares/{id}", delete(revoke)),
         )
         .route(
@@ -130,6 +131,25 @@ async fn create(
         })
         .await?;
     Ok(Json(code))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {}
+
+async fn approve(
+    State(state): Shared,
+    caller: ServiceCaller,
+    Path((p, s, account, id)): ResourcePath,
+    ApiJson(_): ApiJson<Confirmation>,
+) -> AppResult<StatusCode> {
+    let site = site(&state, caller, p, s)?;
+    state
+        .store
+        .call(move |c| site.approve(c, &account, &id, unix_now()))
+        .await?;
+    state.access_changed.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel(

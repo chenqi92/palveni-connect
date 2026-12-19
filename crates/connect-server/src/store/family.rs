@@ -1,12 +1,12 @@
 //! An App owner may delegate household management to one website identity.
 //! This never adds a login to external_identities or transfers ownership.
 use super::shares::Share;
-use palveni_connect_proto::ServiceScope;
 use palveni_connect_proto::cert::MAX_CERTIFICATES;
 use palveni_connect_proto::enroll_code::EnrollCode;
 use palveni_connect_proto::family::{
     DeviceClaim, InviteCode, InviteKind, InviteRequest, PendingInvite,
 };
+use palveni_connect_proto::{EndpointKey, ServiceScope};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{AuditActor, audit_by, new_id, secret_hash};
@@ -23,6 +23,10 @@ pub fn init(c: &Connection) -> Result<()> {
             provider TEXT NOT NULL, subject TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS family_site_identity ON family_sites(provider,subject);
+        CREATE TABLE IF NOT EXISTS family_node_locks (
+            node TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            public_keys TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS family_invites (
             id TEXT PRIMARY KEY, code_hash TEXT UNIQUE,
             owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -53,6 +57,30 @@ pub fn init(c: &Connection) -> Result<()> {
     ",
     )?;
     Ok(())
+}
+
+pub fn record_lock(c: &Connection, node: &str, keys: &[EndpointKey]) -> Result<()> {
+    if keys.len() > palveni_connect_proto::lock::MAX_LOCK_KEYS {
+        return Err(Error::invalid("too many node lock keys"));
+    }
+    c.execute(
+        "INSERT INTO family_node_locks(node,public_keys) VALUES(?,?)
+         ON CONFLICT(node) DO UPDATE SET public_keys=excluded.public_keys
+         WHERE public_keys<>excluded.public_keys",
+        params![node, serde_json::to_string(keys).map_err(Error::internal)?],
+    )?;
+    Ok(())
+}
+
+pub fn lock_keys(c: &Connection, node: &str) -> Result<Option<Vec<EndpointKey>>> {
+    c.query_row(
+        "SELECT public_keys FROM family_node_locks WHERE node=?",
+        [node],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|s| serde_json::from_str(&s).map_err(Error::internal))
+    .transpose()
 }
 
 fn code_hash(code: &str) -> Result<String> {

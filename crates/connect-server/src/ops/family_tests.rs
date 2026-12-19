@@ -3,9 +3,7 @@ use super::{family, identities, issue_session_grant};
 use crate::error::Error;
 use crate::store::{AuditActor, devices, products, users};
 use palveni_connect_proto::api::GrantRequest;
-use palveni_connect_proto::family::{
-    Approval, ClaimRequest, DeviceClaim, InviteKind, InviteRequest,
-};
+use palveni_connect_proto::family::{ClaimRequest, DeviceClaim, InviteKind, InviteRequest};
 
 #[test]
 fn device_receipts_follow_only_the_claim_that_created_the_active_grant() {
@@ -55,8 +53,7 @@ fn device_receipts_follow_only_the_claim_that_created_the_active_grant() {
                 .claims
                 .is_empty()
         );
-        let approval = Approval { certificate: None };
-        family::approve(c, &owner, &first, &approval, NOW).unwrap();
+        family::approve_member(c, &owner, &first, None, AuditActor::Service("site"), NOW).unwrap();
         let share = family::get(c, &guest, Some(&phone.id), NOW)
             .unwrap()
             .received[0]
@@ -71,7 +68,15 @@ fn device_receipts_follow_only_the_claim_that_created_the_active_grant() {
         family::cancel(c, &owner, actor, &cancelled, NOW).unwrap();
         assert_eq!(receipts(c, NOW), [active]);
         let renewal = request(c);
-        family::approve(c, &owner, &renewal, &approval, NOW + 1).unwrap();
+        family::approve_member(
+            c,
+            &owner,
+            &renewal,
+            None,
+            AuditActor::Service("site"),
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             receipts(c, NOW + 2),
             [DeviceClaim {
@@ -140,10 +145,29 @@ fn expired_cancelled_and_stale_invitations_never_grant_new_services() {
         let fresh = family::create(c, &owner, actor, &make, NOW).unwrap();
         request.code = fresh.code;
         family::claim(c, &guest, &request, NOW).unwrap();
-        let approval = Approval { certificate: None };
-        assert!(family::approve(c, &owner, &fresh.id, &approval, NOW + 60).is_err());
+        assert!(
+            family::approve_member(
+                c,
+                &owner,
+                &fresh.id,
+                None,
+                AuditActor::Service("site"),
+                NOW + 60
+            )
+            .is_err()
+        );
         devices::record_sync(c, &node.device_id, None, None, &[], NOW + 2).unwrap();
-        assert!(family::approve(c, &owner, &fresh.id, &approval, NOW + 3).is_err());
+        assert!(
+            family::approve_member(
+                c,
+                &owner,
+                &fresh.id,
+                None,
+                AuditActor::Service("site"),
+                NOW + 3
+            )
+            .is_err()
+        );
         assert!(
             family::get(c, &guest, None, NOW + 4)
                 .unwrap()
@@ -211,7 +235,8 @@ fn scoped_products_are_checked_for_each_renewal_including_guests_and_legacy_sess
                 .as_deref(),
             Some("primuse")
         );
-        family::approve(c, &owner, &claim.id, &Approval { certificate: None }, NOW).unwrap();
+        family::approve_member(c, &owner, &claim.id, None, AuditActor::Service("site"), NOW)
+            .unwrap();
         let until = NOW + 120;
         products::set(
             c,

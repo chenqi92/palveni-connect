@@ -448,21 +448,7 @@ impl NodeHost {
             return Ok(());
         };
         let config = &self.inner.config;
-        if let Some(expected) = config.server_key
-            && saved.credentials.server_key != expected
-        {
-            anyhow::bail!(
-                "this node pinned the signing key {} at enrollment, but node.toml names {expected}",
-                saved.credentials.server_key
-            );
-        }
-        if saved.control_url.trim_end_matches('/') != config.control_url.trim_end_matches('/') {
-            anyhow::bail!(
-                "this node enrolled with {} but the configuration names {}",
-                saved.control_url,
-                config.control_url
-            );
-        }
+        saved.check_config(config)?;
         let mut lock_keys = self.inner.lock_keys.clone();
         lock_keys.extend(read_lock_keys_file(&config.data_dir)?);
         let options = NodeOptions {

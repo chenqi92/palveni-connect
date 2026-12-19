@@ -316,6 +316,9 @@ pub struct NodeSync {
     /// the server requests metering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_usage: Option<RelayUsage>,
+    /// Some([]) means the node is unlocked. Legacy nodes omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_keys: Option<Vec<EndpointKey>>,
 }
 
 /// Cumulative across tunnels and relays for this node, so a lost sync

@@ -1,12 +1,12 @@
 //! Claiming a code only requests access. Approval rechecks both accounts,
 //! the device, current service list and the exact scope the owner selected.
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use palveni_connect_proto::ServiceScope;
 use palveni_connect_proto::api::{DeviceKind, ServiceInfo, ShareView};
-use palveni_connect_proto::cert::{DeviceCertificate, verify_certificate};
+use palveni_connect_proto::cert::verify_certificate;
 use palveni_connect_proto::family::{
-    Approval, Claim, ClaimRequest, Family, InviteCode, InviteKind, InviteRequest, PendingInvite,
+    Approval, Claim, ClaimRequest, Family, InviteCode, InviteKind, InviteRequest, NodeInvitation,
+    PendingInvite,
 };
-use palveni_connect_proto::{EndpointKey, ServiceScope};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -118,33 +118,15 @@ pub fn unlink(c: &Connection, owner: &User, actor: AuditActor<'_>, now: u64) -> 
     audit_by(c, now, actor, "family.unlink", &owner.id)
 }
 
-// Only the node can establish trust in the signer's key. Here we reject
-// malformed or overly broad certificates before handing them to a device.
-fn check_certificate(
-    token: &str,
-    device: &EndpointKey,
-    node: &EndpointKey,
-    scope: &ServiceScope,
-    until: Option<u64>,
-    now: u64,
-) -> Result<()> {
-    let invalid = || Error::invalid("certificate does not match the invitation");
-    if token.len() > 4096 {
-        return Err(invalid());
-    }
-    let raw = URL_SAFE_NO_PAD
-        .decode(token.split('.').nth(1).ok_or_else(invalid)?)
-        .map_err(|_| invalid())?;
-    let payload: DeviceCertificate = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-    let cert = verify_certificate(token, &[payload.signer]).map_err(|_| invalid())?;
-    cert.check(device, node, now).map_err(|_| invalid())?;
-    if cert.nodes != [*node] || cert.services != *scope || cert.expires_at != until {
-        return Err(invalid());
-    }
-    Ok(())
+fn invitation(c: &Connection, owner: &str, id: &str, now: u64) -> Result<db::Invitation> {
+    db::pending(c, owner, now)?
+        .into_iter()
+        .find(|i| i.view.id == id)
+        .ok_or(Error::NotFound)
 }
 
-pub fn approve(
+/// The device confirms its own website pairing. Guest access is decided separately.
+pub fn approve_pairing(
     c: &mut Connection,
     user: &User,
     id: &str,
@@ -153,65 +135,143 @@ pub fn approve(
 ) -> Result<()> {
     let tx = c.transaction()?;
     let owner = active(&tx, &user.id)?;
-    let invite = db::pending(&tx, &owner.id, now)?
-        .into_iter()
-        .find(|i| i.view.id == id)
-        .ok_or(Error::NotFound)?;
-    let view = invite.view;
-    if view.kind == InviteKind::Web {
-        let (provider, subject) = invite.site.ok_or(Error::NotFound)?;
-        if request.certificate.is_some() || owner.is_admin {
-            return Err(Error::NotFound);
-        }
-        if identities::user_for(&tx, &provider, &subject)?.as_deref() == Some(&owner.id) {
-            return Err(Error::Conflict(
-                "the website already signs into this account".into(),
-            ));
-        }
-        db::bind(&tx, &owner.id, &provider, &subject)?;
-    } else {
-        let node = owned_node(&tx, &owner, view.node_id.as_deref().ok_or(Error::NotFound)?)?;
-        let scope = check_services(&node, &view.services)?;
-        let device = devices::by_id(&tx, invite.device.as_deref().ok_or(Error::NotFound)?)?
-            .filter(|d| !d.is_node() && d.user_id != owner.id)
-            .ok_or(Error::NotFound)?;
-        let grantee = active(&tx, &device.user_id)?;
-        if view.access_until.is_some_and(|t| t <= now + 1) {
-            return Err(Error::NotFound);
-        }
-        if let Some(token) = &request.certificate {
-            check_certificate(
-                token,
-                &device.endpoint,
-                &node.endpoint,
-                &scope,
-                view.access_until,
-                now,
-            )?;
-        }
-        let previous = shares::active_for(&tx, &node.id, &grantee.id, now)?;
-        let share = if let Some(existing) = previous
-            && db::restricted(&tx, &existing.id)?
-        {
-            existing.view(&grantee.username)
-        } else {
-            grant_share(&tx, &owner, &node, &grantee, &scope, view.access_until, now)?
-        };
-        db::approve_device(
-            &tx,
-            &share.id,
-            &device,
-            &scope,
-            request.certificate.as_deref(),
-            view.access_until,
-            now,
-        )?;
-        db::record_approval(&tx, &device.id, &share.id, id)?;
-        db::remove(&tx, &owner.id, id)?;
+    let invite = invitation(&tx, &owner.id, id, now)?;
+    if invite.view.kind != InviteKind::Web || request.certificate.is_some() || owner.is_admin {
+        return Err(Error::NotFound);
     }
-    audit(&tx, now, Some(&owner.id), "family.approve", id)?;
+    let (provider, subject) = invite.site.ok_or(Error::NotFound)?;
+    if identities::user_for(&tx, &provider, &subject)?.as_deref() == Some(&owner.id) {
+        return Err(Error::Conflict(
+            "the website already signs into this account".into(),
+        ));
+    }
+    db::bind(&tx, &owner.id, &provider, &subject)?;
+    audit(&tx, now, Some(&owner.id), "family.pair", id)?;
     tx.commit()?;
     Ok(())
+}
+
+pub fn node_requests(c: &Connection, node: &Device, now: u64) -> Result<Vec<NodeInvitation>> {
+    let node = owned_node(c, &active(c, &node.user_id)?, &node.id)?;
+    Ok(db::pending(c, &node.user_id, now)?
+        .into_iter()
+        .filter_map(|invite| {
+            let v = invite.view;
+            if v.node_id.as_deref() != Some(&node.id)
+                || v.kind == InviteKind::Web
+                || v.access_until.is_some_and(|end| end <= now + 1)
+                || check_services(&node, &v.services).is_err()
+            {
+                return None;
+            }
+            Some(NodeInvitation {
+                id: v.id,
+                device_key: v.device_key?,
+                device_name: v.device_name?,
+                claimant: v.claimant?,
+                app: v.app,
+                services: v.services,
+                expires_at: v.expires_at,
+                access_until: v.access_until,
+            })
+        })
+        .collect())
+}
+
+pub fn approve_on_node(
+    c: &mut Connection,
+    node: &Device,
+    id: &str,
+    approval: &Approval,
+    now: u64,
+) -> Result<()> {
+    let tx = c.transaction()?;
+    let owner = active(&tx, &node.user_id)?;
+    let proof = approval
+        .certificate
+        .as_deref()
+        .ok_or_else(|| Error::invalid("a certificate from the node owner is required"))?;
+    let actor = format!("node:{}", node.id);
+    approve_member(
+        &tx,
+        &owner,
+        id,
+        Some((&node.id, proof)),
+        AuditActor::Service(&actor),
+        now,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn approve_member(
+    tx: &Connection,
+    owner: &User,
+    id: &str,
+    signed: Option<(&str, &str)>,
+    actor: AuditActor<'_>,
+    now: u64,
+) -> Result<()> {
+    let invite = invitation(tx, &owner.id, id, now)?;
+    let view = invite.view;
+    let node = owned_node(tx, owner, view.node_id.as_deref().ok_or(Error::NotFound)?)?;
+    let scope = check_services(&node, &view.services)?;
+    let device = devices::by_id(tx, invite.device.as_deref().ok_or(Error::NotFound)?)?
+        .filter(|d| !d.is_node() && d.user_id != owner.id && Some(d.endpoint) == view.device_key)
+        .ok_or(Error::NotFound)?;
+    let grantee = active(tx, &device.user_id)?;
+    if view.access_until.is_some_and(|t| t <= now + 1) {
+        return Err(Error::NotFound);
+    }
+    let keys = db::lock_keys(tx, &node.id)?.unwrap_or_default();
+    let certificate = match signed {
+        None if keys.is_empty() => None,
+        None => {
+            return Err(Error::Conflict(
+                "approve this request on the locked node".into(),
+            ));
+        }
+        Some((node_id, token)) => {
+            if node_id != node.id {
+                return Err(Error::NotFound);
+            }
+            let invalid =
+                || Error::invalid("certificate does not match the invitation or node lock");
+            if token.len() > 4096 || keys.is_empty() {
+                return Err(invalid());
+            }
+            let cert = verify_certificate(token, &keys).map_err(|_| invalid())?;
+            cert.check(&device.endpoint, &node.endpoint, now)
+                .map_err(|_| invalid())?;
+            if cert.nodes != [node.endpoint]
+                || cert.services != scope
+                || cert.expires_at != view.access_until
+            {
+                return Err(invalid());
+            }
+            Some(token)
+        }
+    };
+    let previous = shares::active_for(tx, &node.id, &grantee.id, now)?;
+    let share = if let Some(existing) = previous
+        && db::restricted(tx, &existing.id)?
+    {
+        existing.view(&grantee.username)
+    } else {
+        grant_share(tx, owner, &node, &grantee, &scope, view.access_until, now)?
+    };
+    db::approve_device(
+        tx,
+        &share.id,
+        &device,
+        &scope,
+        certificate,
+        view.access_until,
+        now,
+    )?;
+    db::record_approval(tx, &device.id, &share.id, id)?;
+    db::remove(tx, &owner.id, id)?;
+    audit_by(tx, now, actor, "family.approve", id)
 }
 
 fn outgoing(c: &Connection, owner: &str, now: u64) -> Result<Vec<ShareView>> {
@@ -294,12 +354,21 @@ fn incoming(c: &Connection, account: &str, now: u64) -> Result<Vec<SiteReceived>
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SiteInvite {
+    #[serde(flatten)]
+    invite: PendingInvite,
+    device_fingerprint: Option<String>,
+    approval_mode: &'static str,
+}
+
+#[derive(Serialize)]
 pub struct SiteAccount {
     id: String,
     username: String,
     direct: bool,
     nodes: Vec<SiteNode>,
-    invites: Vec<PendingInvite>,
+    invites: Vec<SiteInvite>,
     shares: Vec<ShareView>,
     received: Vec<SiteReceived>,
     quota: crate::quota::Summary,
@@ -360,6 +429,14 @@ impl Site {
         Ok((owner, direct))
     }
 
+    pub fn approve(&self, c: &mut Connection, account: &str, id: &str, now: u64) -> Result<()> {
+        let tx = c.transaction()?;
+        let (owner, _) = self.owner(&tx, account)?;
+        approve_member(&tx, &owner, id, None, self.actor(), now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get(&self, c: &Connection, now: u64) -> Result<SiteFamily> {
         let mut accounts = Vec::new();
         for (id, direct) in self.accounts(c)? {
@@ -380,12 +457,26 @@ impl Site {
             let invites = db::pending(c, &id, now)?
                 .into_iter()
                 .filter(|i| i.view.kind != InviteKind::Web)
-                .map(|i| PendingInvite {
-                    device_key: None,
-                    device_name: None,
-                    ..i.view
+                .map(|i| {
+                    let mut invite = i.view;
+                    let keys = db::lock_keys(c, invite.node_id.as_deref().ok_or(Error::NotFound)?)?;
+                    let approval_mode = match keys {
+                        None => "unknown",
+                        Some(keys) if keys.is_empty() => "website",
+                        Some(_) => "node",
+                    };
+                    let device_fingerprint = invite
+                        .device_key
+                        .take()
+                        .as_ref()
+                        .map(palveni_connect_proto::lock::fingerprint);
+                    Ok(SiteInvite {
+                        invite,
+                        device_fingerprint,
+                        approval_mode,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             accounts.push(SiteAccount {
                 username: user.username,
                 direct,

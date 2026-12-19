@@ -147,6 +147,7 @@ pub fn fast_node_options() -> NodeOptions {
 }
 
 pub struct HomeNode {
+    pub token: String,
     pub node: Node,
     pub id: String,
     pub key: EndpointKey,
@@ -184,9 +185,15 @@ pub async fn home_node_with(
         .await
         .unwrap();
     let id = credentials.device_id.clone();
+    let token = credentials.token.clone();
     let key = identity.public();
     let node = Node::start(identity, &world.url(), credentials, services, options).unwrap();
-    let home = HomeNode { node, id, key };
+    let home = HomeNode {
+        node,
+        id,
+        key,
+        token,
+    };
     // Reachable through a relay only once the control server knows its home relay.
     home.wait_for("node published its home relay", |status| {
         status.synced && status.home_relay.is_some()

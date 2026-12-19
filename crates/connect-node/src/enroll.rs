@@ -49,6 +49,22 @@ pub struct SavedNode {
 }
 
 impl SavedNode {
+    /// Only send this enrollment's credentials to the configured control server.
+    pub fn check_config(&self, config: &NodeConfig) -> anyhow::Result<()> {
+        if let Some(expected) = config.server_key
+            && self.credentials.server_key != expected
+        {
+            anyhow::bail!(
+                "this node pinned the signing key {} at enrollment, but node.toml names {expected}",
+                self.credentials.server_key
+            );
+        }
+        if self.control_url.trim_end_matches('/') != config.control_url.trim_end_matches('/') {
+            anyhow::bail!("the configured control URL differs from this node's enrollment");
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
         match std::fs::read(path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {

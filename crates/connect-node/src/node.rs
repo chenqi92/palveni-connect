@@ -671,6 +671,7 @@ impl Shared {
             self.recheck(&tunnel);
         }
         self.lock_changed.send_replace(state.generation);
+        self.sync_requested.notify_one();
         self.update_status(|status| {
             status.locked = state.is_locked();
             status.lock_generation = state.generation;
@@ -771,6 +772,7 @@ impl Shared {
             services: self.service_table().infos.clone(),
             revocation_cursor: self.cursor.load(Ordering::SeqCst),
             relay_usage: Some(self.meter.usage()),
+            lock_keys: Some(self.lock_state().keys),
         };
         let reply = control.sync(&self.credentials.token, &request).await?;
         self.meter.apply(reply.relay_quota);

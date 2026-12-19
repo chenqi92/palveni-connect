@@ -1,4 +1,4 @@
-use super::{ApiJson, AppResult, AppState, SessionUser, Shared, client_address};
+use super::{ApiJson, AppResult, AppState, NodeAuth, SessionUser, Shared, client_address};
 use crate::ops::family;
 use crate::store::AuditActor;
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use palveni_connect_proto::family::{
-    Approval, Claim, ClaimRequest, Family, InviteCode, InviteRequest,
+    Approval, Claim, ClaimRequest, Family, InviteCode, InviteRequest, NodeInvitation,
 };
 use palveni_connect_proto::time::unix_now;
 use serde::Deserialize;
@@ -21,6 +21,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/family/invites/{id}/approve", post(approve))
         .route("/v1/family/claim", post(claim))
         .route("/v1/family/web", delete(unlink))
+        .route("/v1/node/family/invites", get(node_requests))
+        .route("/v1/node/family/invites/{id}/approve", post(node_approve))
         .layer(axum::middleware::map_response(
             |mut result: axum::response::Response| async move {
                 result.headers_mut().insert(
@@ -104,7 +106,33 @@ async fn approve(
 ) -> AppResult<StatusCode> {
     state
         .store
-        .call(move |c| family::approve(c, &user, &id, &body, unix_now()))
+        .call(move |c| family::approve_pairing(c, &user, &id, &body, unix_now()))
+        .await?;
+    state.access_changed.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn node_requests(
+    State(state): Shared,
+    auth: NodeAuth,
+) -> AppResult<Json<Vec<NodeInvitation>>> {
+    Ok(Json(
+        state
+            .store
+            .call(move |c| family::node_requests(c, &auth.node, unix_now()))
+            .await?,
+    ))
+}
+
+async fn node_approve(
+    State(state): Shared,
+    auth: NodeAuth,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<Approval>,
+) -> AppResult<StatusCode> {
+    state
+        .store
+        .call(move |c| family::approve_on_node(c, &auth.node, &id, &body, unix_now()))
         .await?;
     state.access_changed.notify_one();
     Ok(StatusCode::NO_CONTENT)

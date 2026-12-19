@@ -8,11 +8,18 @@ use palveni_connect_proto::api::{
     Challenge, EnrollPoll, EnrollPollResult, EnrollStart, EnrollStarted, EnrollWithKey, ErrorBody,
     NodeCredentials, NodeSync, NodeSyncReply, ServerInfo,
 };
+#[cfg(feature = "cli")]
+use palveni_connect_proto::family::{Approval, NodeInvitation};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
+    #[error("unexpected response from the control server")]
+    UnexpectedResponse,
+    #[cfg(feature = "cli")]
+    #[error("invalid sharing request id")]
+    InvalidInvitation,
     #[error("no verified control entry is reachable")]
     Unreachable,
     /// The node token was refused: the node was removed or its owner disabled.
@@ -74,6 +81,17 @@ impl ControlClient {
         body: Option<&B>,
         token: Option<&str>,
     ) -> Result<R, ControlError> {
+        self.send(path, body, token)
+            .await?
+            .ok_or(ControlError::UnexpectedResponse)
+    }
+
+    async fn send<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        token: Option<&str>,
+    ) -> Result<Option<R>, ControlError> {
         let probe = |url: String| {
             let http = self.http.clone();
             async move {
@@ -110,8 +128,11 @@ impl ControlClient {
                 request = request.timeout(READ_TIMEOUT);
             }
             let failure = match request.send().await {
+                Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    return Ok(None);
+                }
                 Ok(response) if response.status().is_success() => match response.json().await {
-                    Ok(reply) => return Ok(reply),
+                    Ok(reply) => return Ok(Some(reply)),
                     Err(error) if repeatable => ControlError::Transport(error),
                     Err(error) => return Err(error.into()),
                 },
@@ -171,5 +192,39 @@ impl ControlClient {
 
     pub async fn sync(&self, token: &str, body: &NodeSync) -> Result<NodeSyncReply, ControlError> {
         self.post("/v1/node/sync", body, Some(token)).await
+    }
+
+    #[cfg(feature = "cli")]
+    pub async fn invitations(&self, token: &str) -> Result<Vec<NodeInvitation>, ControlError> {
+        self.request::<(), _>("/v1/node/family/invites", None, Some(token))
+            .await
+    }
+
+    #[cfg(feature = "cli")]
+    pub async fn approve_invitation(
+        &self,
+        token: &str,
+        id: &str,
+        certificate: String,
+    ) -> Result<(), ControlError> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ControlError::InvalidInvitation);
+        }
+        let path = format!("/v1/node/family/invites/{id}/approve");
+        let approval = Approval {
+            certificate: Some(certificate),
+        };
+        match self
+            .send::<_, ()>(&path, Some(&approval), Some(token))
+            .await?
+        {
+            None => Ok(()),
+            Some(()) => Err(ControlError::UnexpectedResponse),
+        }
     }
 }

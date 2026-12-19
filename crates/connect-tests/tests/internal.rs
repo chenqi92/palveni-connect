@@ -1213,10 +1213,31 @@ async fn family_website_is_delegated_management_without_sign_in_or_ownership_tra
         })
         .await
         .unwrap();
-    owner
-        .approve_invite(invite["id"].as_str().unwrap(), &approval)
-        .await
+    let invite_id = invite["id"].as_str().unwrap();
+    let view = site.call(Method::GET, &path, None).await.1;
+    let owner_view = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == owner_id)
         .unwrap();
+    let item = &owner_view["invites"][0];
+    assert_eq!(item["approvalMode"], "website");
+    assert_eq!(
+        item["deviceFingerprint"],
+        palveni_connect_proto::lock::fingerprint(&phone.identity.public())
+    );
+    assert!(item["deviceKey"].is_null());
+    assert!(item["deviceName"].is_string());
+    assert!(owner.approve_invite(invite_id, &approval).await.is_err());
+    for (prefix, want) in [
+        (&other, StatusCode::NOT_FOUND),
+        (&path, StatusCode::NO_CONTENT),
+        (&path, StatusCode::NOT_FOUND),
+    ] {
+        let url = format!("{prefix}/{owner_id}/invites/{invite_id}/approve");
+        assert_eq!(site.call(Method::POST, &url, Some(json!({}))).await.0, want);
+    }
     let share = owner.family(None).await.unwrap().shares.remove(0);
     let guest_id = guest.me().await.unwrap().id;
     let view = site.call(Method::GET, &path, None).await.1;
