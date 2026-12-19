@@ -87,6 +87,7 @@ impl World {
             enroll_with_key(c, &self.server, &request, NOW).unwrap()
         });
         let sync = NodeSync {
+            relay_usage: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
@@ -122,6 +123,7 @@ impl World {
         self.with(|c| {
             let (node, owner) = node_for_token(c, token).unwrap().unwrap();
             let sync = NodeSync {
+                relay_usage: None,
                 addr: DialInfo {
                     backup_relay_url: None,
                     relay_url: node.relay_url.clone(),
@@ -268,6 +270,7 @@ fn node_addresses_are_never_stored() {
     world.with(|c| {
         let (node, owner) = node_for_token(c, &node.token).unwrap().unwrap();
         let sync = NodeSync {
+            relay_usage: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("http://signal.test".into()),
@@ -1055,6 +1058,7 @@ fn nodes_cannot_publish_foreign_relay_urls() {
     world.with(|c| {
         let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
         let sync = NodeSync {
+            relay_usage: None,
             addr: DialInfo {
                 backup_relay_url: None,
                 relay_url: Some("https://attacker.example/".into()),
@@ -1226,6 +1230,7 @@ fn backup_routes_are_unique_live_and_never_chosen_by_untrusted_nodes() {
         world.with(|c| {
             let (node, owner) = node_for_token(c, &creds.token).unwrap().unwrap();
             let sync = NodeSync {
+                relay_usage: None,
                 addr: DialInfo {
                     relay_url: node.relay_url.clone(),
                     backup_relay_url: Some(url.into()),
@@ -1256,4 +1261,113 @@ fn backup_routes_are_unique_live_and_never_chosen_by_untrusted_nodes() {
         .node;
     assert_eq!(node.relay_url.as_deref(), Some(backup));
     assert!(node.backup_relay_url.is_none());
+}
+
+#[test]
+fn relay_quota_aggregates_nodes_ignores_retries_and_resets_by_calendar_month() {
+    use crate::quota::{configure, report, summary};
+    use palveni_connect_proto::api::{RelayQuota, RelayUsage};
+
+    let world = World::new();
+    let owner = world.user("alice");
+    let (key, first) = world.node(&owner, 23);
+    let (_, second) = world.node(&owner, 24);
+    let (_, phone) = world.client(&owner, 20);
+    world.settings(SettingsPatch {
+        data_relay_enabled: Some(true),
+        data_relay_open_to_all: Some(true),
+        ..Default::default()
+    });
+
+    let configure_limits =
+        |limit| world.with(|c| configure(c, &owner.id, Some(limit), None, NOW).unwrap());
+    let sync = |node: &str, meter: u64, bytes: u64, now: u64| {
+        world.with(|c| report(c, node, &owner.id, Some(&RelayUsage { meter, bytes }), now).unwrap())
+    };
+    let first = &first.device_id;
+    let second = &second.device_id;
+    assert_eq!(sync(first, 0, 99, NOW), RelayQuota::default());
+    assert!(world.grant(&owner, first, &phone.id, None).unwrap().relay);
+    configure_limits(Some(100));
+    assert!(!world.grant(&owner, first, &phone.id, None).unwrap().relay);
+    assert!(!world.admit(RelayTier::Data, &key));
+    assert!(world.admit(RelayTier::Signal, &key));
+
+    let a = sync(first, 0, 0, NOW).meter;
+    let b = sync(second, 0, 0, NOW).meter;
+    assert_ne!(a, 0);
+    assert!(world.grant(&owner, first, &phone.id, None).unwrap().relay);
+    assert!(world.admit(RelayTier::Data, &key));
+    for bytes in [40, 40, 20, 60] {
+        assert!(!sync(first, a, bytes, NOW).blocked);
+    }
+    let restarted = sync(first, 0, 0, NOW).meter;
+    assert_ne!(a, restarted);
+    assert!(!sync(first, a, 999, NOW).blocked);
+    assert!(!sync(first, restarted, 5, NOW).blocked);
+    assert!(sync(second, b, 35, NOW).blocked);
+    assert_eq!(
+        world.with(|c| summary(c, &owner.id, NOW).unwrap().bytes_used),
+        100
+    );
+    assert!(!world.grant(&owner, first, &phone.id, None).unwrap().relay);
+    assert!(!world.admit(RelayTier::Data, &key));
+    assert!(world.admit(RelayTier::Signal, &key));
+
+    let later = NOW + 32 * 86400;
+    world.with(|c| crate::quota::prune(c, later).unwrap());
+    assert!(!sync(first, restarted, 15, later).blocked);
+    assert_eq!(
+        world.with(|c| summary(c, &owner.id, later).unwrap().bytes_used),
+        10
+    );
+    assert_eq!(configure_limits(None).bytes_used, 0);
+    assert_eq!(sync(first, restarted, 999, later), RelayQuota::default());
+    world.with(|c| {
+        let count: usize = c
+            .query_row("SELECT COUNT(*) FROM relay_meters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    });
+}
+
+#[test]
+fn relay_quota_deduplicates_renewals_and_frees_expired_authorizations() {
+    use crate::quota::{configure, report, reserve, summary};
+    use palveni_connect_proto::api::RelayUsage;
+
+    let world = World::new();
+    let owner = world.user("owner");
+    let (_, home) = world.node(&owner, 30);
+    let (_, phone) = world.client(&owner, 31);
+    let (_, tv) = world.client(&owner, 32);
+    world.with(|c| {
+        let id = &owner.id;
+        let node = &home.device_id;
+        configure(c, id, None, Some(Some(1)), NOW).unwrap();
+        assert!(report(c, node, id, None, NOW).unwrap().blocked);
+        assert!(!reserve(c, id, node, &phone.id, NOW, NOW + 10).unwrap());
+        let usage = RelayUsage {
+            meter: 1,
+            bytes: 1000,
+        };
+        let quota = report(c, node, id, Some(&usage), NOW).unwrap();
+        assert!(!quota.blocked);
+        assert_eq!(quota.meter, 0);
+        assert!(reserve(c, id, node, &phone.id, NOW, NOW + 10).unwrap());
+        assert!(reserve(c, id, node, &phone.id, NOW + 5, NOW + 15).unwrap());
+        assert!(!reserve(c, id, node, &tv.id, NOW + 11, NOW + 21).unwrap());
+        assert!(reserve(c, id, node, &tv.id, NOW + 15, NOW + 25).unwrap());
+        let view = summary(c, id, NOW + 16).unwrap();
+        assert_eq!(view.concurrent_used, 1);
+        assert_eq!(view.bytes_used, 0);
+        assert_eq!(summary(c, id, NOW + 25).unwrap().concurrent_used, 0);
+        crate::quota::prune(c, NOW + 25).unwrap();
+        let saved: usize = c
+            .query_row("SELECT COUNT(*) FROM relay_leases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, 0);
+        assert!(report(c, node, id, None, NOW + 26).unwrap().blocked);
+        assert!(!reserve(c, id, node, &phone.id, NOW + 27, NOW + 30).unwrap());
+    });
 }

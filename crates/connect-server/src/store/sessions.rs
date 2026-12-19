@@ -1,6 +1,6 @@
 //! Login sessions. Only a hash of each bearer token is stored.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 use crate::store::users::{self, User};
@@ -11,6 +11,28 @@ use crate::store::{new_secret, secret_hash};
 /// an app in regular use is never signed out, while one left unused for a
 /// month is.
 pub const SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// Older clients request the node list without a device ID. Use the
+/// installation that proved possession on this session to scope the list.
+/// The actual tunnel grant always checks its own device independently.
+pub fn remember_device(c: &Connection, token: &str, device: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO session_devices(session,device) VALUES(?,?)
+         ON CONFLICT(session) DO UPDATE SET device=excluded.device",
+        params![secret_hash(token), device],
+    )?;
+    Ok(())
+}
+
+pub fn device(c: &Connection, token: &str) -> Result<Option<String>> {
+    // A removed device must not fall back to the unscoped legacy view.
+    Ok(c.query_row(
+        "SELECT COALESCE(device,'') FROM session_devices WHERE session=?",
+        [secret_hash(token)],
+        |row| row.get(0),
+    )
+    .optional()?)
+}
 
 /// Returns the bearer token and its expiry.
 pub fn create(c: &Connection, user_id: &str, now: u64) -> Result<(String, u64)> {

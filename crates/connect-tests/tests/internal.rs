@@ -1082,3 +1082,216 @@ async fn the_data_relay_limits_each_connection() {
     edge.shutdown().await;
     world.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn family_website_is_delegated_management_without_sign_in_or_ownership_transfer() {
+    use palveni_connect_proto::ServiceScope;
+    use palveni_connect_proto::api::ShareRequest;
+    use palveni_connect_proto::family::{Approval, ClaimRequest, InviteKind, InviteRequest};
+    let key = SecretIdentity::generate().unwrap();
+    let world = start(
+        Some(internal(&["127.0.0.1/32"])),
+        vec![site_provider(&key)],
+        both_relays(),
+    )
+    .await;
+    let site = Site::new(&world.server, &token(&world.server, "website"));
+    let path = format!("/internal/v1/family/{PROVIDER}/42");
+    let other = format!("/internal/v1/family/{PROVIDER}/43");
+    let owner = world.user("alice", false).await;
+    let guest = world.user("bob", false).await;
+    let phone = device(&guest, ConnectorOptions::default()).await;
+    let home = home_node(&world, &owner, vec![echo_service().await]).await;
+    let make = InviteRequest {
+        kind: InviteKind::Web,
+        node_id: None,
+        services: vec![],
+        access_until: None,
+    };
+    let code = owner.invite(&make).await.unwrap();
+    let link = json!({"code":code.code,"displayName":"Alice"});
+    let status = site
+        .call(Method::POST, &format!("{path}/claim"), Some(link.clone()))
+        .await
+        .0;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        site.call(Method::POST, &format!("{other}/claim"), Some(link))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, before) = site.call(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["accounts"], json!([]));
+    let approval = Approval { certificate: None };
+    owner.approve_invite(&code.id, &approval).await.unwrap();
+    let second = guest.invite(&make).await.unwrap();
+    site.call(
+        Method::POST,
+        &format!("{path}/claim"),
+        Some(json!({"code":second.code,"displayName":"Alice"})),
+    )
+    .await;
+    guest.approve_invite(&second.id, &approval).await.unwrap();
+    assert!(owner.identities().await.unwrap().is_empty());
+    let view = site.call(Method::GET, &path, None).await.1;
+    assert_eq!(view["accounts"].as_array().unwrap().len(), 2);
+    let owner_id = owner.me().await.unwrap().id;
+    let account = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == owner_id)
+        .unwrap();
+    assert_eq!(account["nodes"][0]["id"], home.id);
+    assert_eq!(account["direct"], false);
+    // A delegated manager must choose the owner and prove possession of
+    // the complete code. Short LAN enrollment is never allowed on the web.
+    let client = palveni_connect_node::control::ControlClient::new(&world.url()).unwrap();
+    let challenge = client.enroll_challenge().await.unwrap().challenge;
+    let nas = SecretIdentity::generate().unwrap();
+    use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
+    let started = client
+        .enroll_start(&palveni_connect_proto::api::EnrollStart {
+            endpoint_id: nas.public(),
+            name: "second".into(),
+            platform: None,
+            signature: sign_proof(&nas, ProofPurpose::EnrollNode, &challenge),
+            challenge,
+        })
+        .await
+        .unwrap();
+    let enroll = format!("{path}/{owner_id}/enroll");
+    let short = started.user_code.chars().take(9).collect::<String>();
+    assert_eq!(
+        site.call(Method::POST, &enroll, Some(json!({"code":short})))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, added) = site
+        .call(
+            Method::POST,
+            &enroll,
+            Some(json!({"code":started.user_code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        owner
+            .nodes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|node| node.id == added["id"])
+    );
+    assert!(guest.nodes().await.unwrap().is_empty());
+    let payload = json!({"kind":"member","nodeId":home.id,"services":["echo"]});
+    assert_eq!(
+        site.call(
+            Method::POST,
+            &format!("{other}/{owner_id}/invites"),
+            Some(payload.clone())
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, invite) = site
+        .call(
+            Method::POST,
+            &format!("{path}/{owner_id}/invites"),
+            Some(payload),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    guest
+        .claim_invite(&ClaimRequest {
+            device_id: phone.id,
+            code: invite["code"].as_str().unwrap().into(),
+        })
+        .await
+        .unwrap();
+    owner
+        .approve_invite(invite["id"].as_str().unwrap(), &approval)
+        .await
+        .unwrap();
+    let share = owner.family(None).await.unwrap().shares.remove(0);
+    let guest_id = guest.me().await.unwrap().id;
+    let view = site.call(Method::GET, &path, None).await.1;
+    let received = |id: &str| {
+        &view["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap()["received"]
+    };
+    assert_eq!(received(&owner_id), &json!([]));
+    assert_eq!(
+        received(&guest_id),
+        &json!([{
+            "id":share.id, "ownerName":"alice", "nodeName":"home", "services":["echo"]
+        }])
+    );
+    assert_eq!(
+        site.call(
+            Method::DELETE,
+            &format!("{other}/{owner_id}/shares/{}", share.id),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        site.call(
+            Method::DELETE,
+            &format!("{path}/{guest_id}/shares/{}", share.id),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(guest.nodes().await.unwrap().is_empty());
+    assert!(owner.family(None).await.unwrap().shares.is_empty());
+    let share = owner
+        .share(
+            &home.id,
+            &ShareRequest {
+                username: "bob".into(),
+                services: ServiceScope::only(["echo"]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        site.call(
+            Method::DELETE,
+            &format!("{path}/{owner_id}/shares/{}", share.id),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(guest.nodes().await.unwrap().is_empty());
+    guest.unlink_website().await.unwrap();
+    assert!(!guest.family(None).await.unwrap().web_linked);
+    assert_eq!(
+        site.call(Method::DELETE, &identity("42"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        site.call(Method::GET, &path, None).await.1["accounts"],
+        json!([])
+    );
+    assert_eq!(owner.nodes().await.unwrap().len(), 2);
+    assert!(!owner.family(None).await.unwrap().web_linked);
+    phone.connector.close().await;
+    home.node.shutdown().await;
+    world.server.shutdown().await;
+}

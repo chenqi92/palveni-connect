@@ -9,8 +9,10 @@ pub mod channels;
 pub mod devices;
 pub mod edges;
 pub mod enroll;
+pub mod family;
 pub mod identities;
 pub mod internal_tokens;
+pub mod products;
 pub mod relay_status;
 pub mod revocations;
 pub mod sessions;
@@ -36,8 +38,10 @@ use crate::error::{Error, Result};
 /// [`TO_VERSION_3`]). Version 4 added the internal API's service tokens and
 /// records who made a change without an account here (see [`TO_VERSION_4`]).
 /// Version 5 gave enrollments a full code next to the short one, and the
-/// network the node started from (see [`TO_VERSION_5`]).
-pub const SCHEMA_VERSION: i64 = 5;
+/// network the node started from (see [`TO_VERSION_5`]). Version 6 adds
+/// device-restricted shares, product policies and owner relay allowances.
+/// Older servers must refuse this database: they cannot enforce these limits.
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// The current schema. Every statement is idempotent: it creates what an
 /// existing database lacks once its tables were brought up to date by the
@@ -102,6 +106,10 @@ CREATE TABLE IF NOT EXISTS devices (
     relay_url     TEXT
 );
 CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id, kind);
+CREATE TABLE IF NOT EXISTS session_devices (
+    session TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
+    device TEXT REFERENCES devices(id) ON DELETE SET NULL
+);
 CREATE TABLE IF NOT EXISTS node_backup_relays (
     node_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
     url TEXT NOT NULL
@@ -332,6 +340,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         // Tables and indexes added without a version bump (the index of
         // accounts by creation time) still appear.
         conn.execute_batch(SCHEMA)?;
+        family::init(conn)?;
+        products::init(conn)?;
+        crate::quota::init(conn)?;
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -359,6 +370,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(TO_VERSION_5)?;
     }
     tx.execute_batch(SCHEMA)?;
+    family::init(&tx)?;
+    products::init(&tx)?;
+    crate::quota::init(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     if wipes_addresses {

@@ -21,7 +21,7 @@ use palveni_connect_server::config::{Config, EdgeConfig};
 use palveni_connect_server::console::text::date;
 use palveni_connect_server::edge::EdgeServer;
 use palveni_connect_server::store::{self as store, Store, settings, users};
-use palveni_connect_server::{ConnectServer, auth, console, ops};
+use palveni_connect_server::{ConnectServer, auth, console, ops, quota};
 
 #[derive(Parser)]
 #[command(
@@ -132,6 +132,16 @@ enum UserCommand {
         admin: bool,
     },
     List,
+    /// Show or change an owner's shared relay limits. Use 'none' to clear a limit.
+    Quota {
+        username: String,
+        /// Node-reported relay bytes per calendar month (UTC+08:00).
+        #[arg(long, value_name = "BYTES|none")]
+        monthly_bytes: Option<String>,
+        /// Unexpired relay authorizations across all node/device pairs.
+        #[arg(long, value_name = "COUNT|none")]
+        concurrent: Option<String>,
+    },
     /// Change an account.
     Set {
         username: String,
@@ -556,6 +566,35 @@ async fn user(config: &Config, command: UserCommand) -> anyhow::Result<()> {
                     palveni_connect_server::policy::data_relay_entitled(&settings, &user),
                 );
             }
+        }
+        UserCommand::Quota {
+            username,
+            monthly_bytes,
+            concurrent,
+        } => {
+            fn limit(value: String) -> anyhow::Result<Option<u64>> {
+                if value == "none" {
+                    Ok(None)
+                } else {
+                    Ok(Some(
+                        value
+                            .parse()
+                            .context("expected a nonnegative limit or none")?,
+                    ))
+                }
+            }
+            let bytes = monthly_bytes.map(limit).transpose()?;
+            let concurrent = concurrent.map(limit).transpose()?;
+            let usage = store.call_blocking(|c| {
+                let user = users::by_name(c, &username)?
+                    .ok_or(palveni_connect_server::error::Error::NotFound)?;
+                if bytes.is_some() || concurrent.is_some() {
+                    quota::configure(c, &user.id, bytes, concurrent, unix_now())
+                } else {
+                    quota::summary(c, &user.id, unix_now())
+                }
+            })?;
+            println!("{}", serde_json::to_string(&usage)?);
         }
         UserCommand::Set {
             username,

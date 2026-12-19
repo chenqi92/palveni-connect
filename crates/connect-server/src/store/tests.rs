@@ -675,6 +675,10 @@ fn check_migrated(store: &Store) {
         "external_identities",
         "ticket_uses",
         "internal_tokens",
+        "family_invites",
+        "family_devices",
+        "product_access",
+        "relay_quotas",
     ] {
         assert!(!columns(store, table).is_empty(), "{table}");
     }
@@ -887,6 +891,45 @@ fn a_version_3_database_gains_internal_tokens_and_audit_actors() {
             .len(),
         1
     );
+}
+
+#[test]
+fn upgrading_version_5_keeps_legacy_shares_account_wide_and_limits_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(V4_SCHEMA).unwrap();
+    db.execute_batch(TO_VERSION_5).unwrap();
+    db.pragma_update(None, "user_version", 5).unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO users (id, username, password_hash, created_at) VALUES
+            ('owner','owner','!',1), ('guest','guest','!',1);
+        INSERT INTO devices (id,user_id,kind,endpoint_id,name,created_at)
+            VALUES ('node','owner','node','old-endpoint','NAS',1);
+        INSERT INTO shares (id,node_id,grantee_user_id,services_json,created_at)
+            VALUES ('legacy','node','guest','["music"]',1);
+    "#,
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(user_version(&store), SCHEMA_VERSION);
+    store
+        .call_blocking(|c| {
+            let old = shares::active_for(c, "node", "guest", 3)?.unwrap();
+            assert_eq!(
+                family::visible(c, old.clone(), Some("new-phone"), 3)?,
+                Some(old)
+            );
+            assert_eq!(crate::quota::summary(c, "owner", 3)?.byte_limit, None);
+            assert_eq!(
+                products::authorize(c, "guest", "old", "new-phone", 3)?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

@@ -50,6 +50,16 @@ pub fn node_access(
     node_id: &str,
     now: u64,
 ) -> Result<Option<NodeAccess>> {
+    node_access_for_device(c, user, node_id, None, now)
+}
+
+pub(crate) fn node_access_for_device(
+    c: &Connection,
+    user: &User,
+    node_id: &str,
+    device: Option<&str>,
+    now: u64,
+) -> Result<Option<NodeAccess>> {
     // Read the caller again: `user` may have been loaded before a request
     // body arrived, and the account may have been disabled meanwhile.
     let Some(user) = users::by_id(c, &user.id)?.filter(|user| !user.disabled) else {
@@ -70,8 +80,11 @@ pub fn node_access(
             expires_at: None,
         }));
     }
+    let Some(share) = shares::active_for(c, &node.id, &user.id, now)? else {
+        return Ok(None);
+    };
     Ok(
-        shares::active_for(c, &node.id, &user.id, now)?.map(|share| NodeAccess {
+        crate::store::family::visible(c, share, device, now)?.map(|share| NodeAccess {
             node,
             owner,
             scope: share.services,
@@ -83,6 +96,15 @@ pub fn node_access(
 
 /// Every node the account may reach: its own first, then shares.
 pub fn accessible_nodes(c: &Connection, user: &User, now: u64) -> Result<Vec<NodeAccess>> {
+    accessible_nodes_for_device(c, user, None, now)
+}
+
+pub(crate) fn accessible_nodes_for_device(
+    c: &Connection,
+    user: &User,
+    device: Option<&str>,
+    now: u64,
+) -> Result<Vec<NodeAccess>> {
     if user.disabled {
         return Ok(Vec::new());
     }
@@ -97,7 +119,7 @@ pub fn accessible_nodes(c: &Connection, user: &User, now: u64) -> Result<Vec<Nod
     );
     let mut nodes = Vec::with_capacity(node_ids.len());
     for node_id in node_ids {
-        if let Some(access) = node_access(c, user, &node_id, now)? {
+        if let Some(access) = node_access_for_device(c, user, &node_id, device, now)? {
             nodes.push(access);
         }
     }
@@ -152,25 +174,42 @@ pub fn relay_admission(
         return Ok(false);
     };
     match tier {
-        RelayTier::Signal => {
-            Ok(!(device.is_node() && tunnel_may_use_relay(settings, relays, &user)))
-        }
+        RelayTier::Signal => Ok(!(device.is_node()
+            && tunnel_may_use_relay(settings, relays, &user)
+            && crate::quota::available(c, &user.id, Some(&device.id), now)?)),
         RelayTier::Data => {
-            if !settings.data_relay_enabled {
+            if !settings.data_relay_enabled
+                || (!device.is_node()
+                    && !crate::store::products::allows_relay(c, &user.id, &device.id, now)?)
+            {
                 return Ok(false);
             }
-            if data_relay_entitled(settings, &user) {
+            if data_relay_entitled(settings, &user)
+                && crate::quota::available(
+                    c,
+                    &user.id,
+                    device.is_node().then_some(&device.id),
+                    now,
+                )?
+            {
                 return Ok(true);
             }
             if device.kind != DeviceKind::Client {
                 return Ok(false);
             }
             for share in shares::active_for_grantee(c, &user.id, now)? {
+                let Some(share) = crate::store::family::visible(c, share, Some(&device.id), now)?
+                else {
+                    continue;
+                };
                 let owner = devices::by_id(c, &share.node_id)?
                     .map(|node| users::by_id(c, &node.user_id))
                     .transpose()?
                     .flatten();
-                if owner.is_some_and(|owner| data_relay_entitled(settings, &owner)) {
+                if let Some(owner) = owner
+                    && data_relay_entitled(settings, &owner)
+                    && crate::quota::available(c, &owner.id, Some(&share.node_id), now)?
+                {
                     return Ok(true);
                 }
             }
@@ -200,6 +239,7 @@ fn reachable_node_ids(c: &Connection, user_id: &str) -> Result<Vec<String>> {
 
 /// Closes every tunnel `user_id`'s devices hold to `node_id`.
 pub fn revoke_user_on_node(c: &Connection, node_id: &str, user_id: &str, now: u64) -> Result<()> {
+    crate::quota::release(c, node_id, user_id)?;
     for device in devices::list_by_kind(c, user_id, DeviceKind::Client)? {
         revocations::record(c, node_id, &device.endpoint, now)?;
     }
@@ -211,6 +251,7 @@ pub fn revoke_device_everywhere(c: &Connection, device: &Device, now: u64) -> Re
     if device.kind != DeviceKind::Client {
         return Ok(());
     }
+    crate::quota::release_device(c, &device.id)?;
     for node_id in reachable_node_ids(c, &device.user_id)? {
         revocations::record(c, &node_id, &device.endpoint, now)?;
     }
@@ -221,6 +262,7 @@ pub fn revoke_device_everywhere(c: &Connection, device: &Device, now: u64) -> Re
 pub fn revoke_user_everywhere(c: &Connection, user_id: &str, now: u64) -> Result<()> {
     let clients = devices::list_by_kind(c, user_id, DeviceKind::Client)?;
     for node_id in reachable_node_ids(c, user_id)? {
+        crate::quota::release(c, &node_id, user_id)?;
         for device in &clients {
             revocations::record(c, &node_id, &device.endpoint, now)?;
         }

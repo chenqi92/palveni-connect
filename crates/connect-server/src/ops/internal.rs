@@ -357,7 +357,12 @@ pub fn remove_identity(
     now: u64,
 ) -> Result<IdentityRemoval> {
     let tx = c.transaction()?;
-    let link = identities::get(&tx, provider, subject)?.ok_or(Error::NotFound)?;
+    crate::store::family::forget_site(&tx, provider, subject, actor, now)?;
+    let Some(link) = identities::get(&tx, provider, subject)? else {
+        // A site user can manage a household without ever signing into Connect.
+        tx.commit()?;
+        return Err(Error::NotFound);
+    };
     let user = users::by_id(&tx, &link.user_id)?.ok_or(Error::NotFound)?;
     if user.is_admin {
         return Err(Error::forbidden(ADMINISTRATORS_ON_SERVER_ONLY));

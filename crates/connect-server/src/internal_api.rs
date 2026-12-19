@@ -23,6 +23,8 @@
 //! and answers are JSON with camelCase fields; errors use the API's
 //! `{"error": "...", "message": "..."}` body.
 
+mod family;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,6 +80,7 @@ pub struct InternalState {
     provider_ids: Arc<Vec<String>>,
     pub config: InternalConfig,
     per_token: AttemptLimiter,
+    family_codes: AttemptLimiter,
     failures: AttemptLimiter,
 }
 
@@ -101,6 +104,7 @@ impl InternalState {
             ),
             identity_providers: Arc::new(identity_providers),
             config,
+            family_codes: AttemptLimiter::new(20, Duration::from_secs(600)),
             per_token: AttemptLimiter::new(REQUESTS_PER_MINUTE, Duration::from_secs(60)),
             failures: AttemptLimiter::new(FAILURES_PER_WINDOW, Duration::from_secs(600)),
         }
@@ -180,6 +184,7 @@ pub fn router(state: Arc<InternalState>) -> Router {
                 .patch(patch_identity)
                 .delete(remove_identity),
         )
+        .merge(family::routes())
         .route("/internal/v1/accounts", get(list_accounts))
         .route(
             "/internal/v1/accounts/{id}",

@@ -90,6 +90,13 @@ pub fn exchange(
     let user = apply_relay(&tx, provider, claims, user, now)?;
     identities::touch(&tx, &provider.id, &claims.sub, now)?;
     let session = open_session(&tx, &user, now)?;
+    crate::store::products::remember(
+        &tx,
+        &session.token,
+        &provider.id,
+        &claims.sub,
+        claims.app.as_deref(),
+    )?;
     tx.commit()?;
     Ok(session)
 }

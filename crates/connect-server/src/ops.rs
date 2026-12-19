@@ -231,22 +231,42 @@ pub fn enroll_approve(
 ) -> Result<DeviceView> {
     let code = EnrollCode::parse(user_code).ok_or(Error::NotFound)?;
     let tx = c.transaction()?;
-    let enrollment = enroll::by_short_code(&tx, code.short(), now)?
+    let node = approve_enrollment(
+        &tx,
+        user,
+        AuditActor::Account(Some(&user.id)),
+        code,
+        network,
+        now,
+    )?;
+    tx.commit()?;
+    Ok(node)
+}
+
+pub(crate) fn approve_enrollment(
+    tx: &Connection,
+    user: &User,
+    actor: AuditActor<'_>,
+    code: EnrollCode,
+    network: &str,
+    now: u64,
+) -> Result<DeviceView> {
+    let enrollment = enroll::by_short_code(tx, code.short(), now)?
         .filter(|enrollment| match &code {
             EnrollCode::Short(_) => true,
             EnrollCode::Full(full) => enrollment.full_code_matches(full),
         })
         .ok_or(Error::NotFound)?;
     if enrollment.status != enroll::Status::Pending {
-        return approved_before(&tx, user, &enrollment);
+        return approved_before(tx, user, &enrollment);
     }
     if !code.is_full() && !enrollment.started_from(network) {
         return Err(Error::DifferentNetwork);
     }
-    check_endpoint_free(&tx, &enrollment.endpoint)?;
-    check_node_quota(&tx, &user.id)?;
+    check_endpoint_free(tx, &enrollment.endpoint)?;
+    check_node_quota(tx, &user.id)?;
     let node = devices::insert(
-        &tx,
+        tx,
         &user.id,
         DeviceKind::Node,
         &enrollment.endpoint,
@@ -255,9 +275,8 @@ pub fn enroll_approve(
         None,
         now,
     )?;
-    enroll::mark_approved(&tx, &enrollment.id, &user.id, &node.id)?;
-    audit(&tx, now, Some(&user.id), "node.enroll.approve", &node.id)?;
-    tx.commit()?;
+    enroll::mark_approved(tx, &enrollment.id, &user.id, &node.id)?;
+    audit_by(tx, now, actor, "node.enroll.approve", &node.id)?;
     Ok(node.view())
 }
 
@@ -452,6 +471,7 @@ pub fn node_sync(
     now: u64,
 ) -> Result<NodeSyncReply> {
     validate_sync(sync)?;
+    let relay_quota = crate::quota::report(c, &node.id, &owner.id, sync.relay_usage.as_ref(), now)?;
     let settings = settings::load(c)?;
     let current = current_relays(c, relays, &settings, now)?;
     // Only relays this server lists: a node must not make the apps of the
@@ -463,8 +483,8 @@ pub fn node_sync(
             .chain(&current.data)
             .any(|relay| relay.url == *url)
     });
-    let allow_backup_relay =
-        current.signal.len() > 1 && !policy::tunnel_may_use_relay(&settings, &current, owner);
+    let allow_backup_relay = current.signal.len() > 1
+        && (relay_quota.blocked || !policy::tunnel_may_use_relay(&settings, &current, owner));
     let backup = sync.addr.backup_relay_url.as_deref().filter(|url| {
         allow_backup_relay
             && relay_url.is_some_and(|primary| primary != *url)
@@ -474,7 +494,12 @@ pub fn node_sync(
     let (revocations, cursor, more) = revocations::since(c, &node.id, sync.revocation_cursor)?;
     Ok(NodeSyncReply {
         allow_backup_relay,
-        relays: policy::home_relays(&settings, &current, owner),
+        relay_quota,
+        relays: if relay_quota.blocked {
+            current.urls(policy::RelayTier::Signal)
+        } else {
+            policy::home_relays(&settings, &current, owner)
+        },
         revocations,
         revocation_cursor: cursor,
         more,
@@ -507,7 +532,16 @@ fn node_view(access: &NodeAccess, now: u64) -> NodeView {
 }
 
 pub fn list_nodes(c: &Connection, user: &User, now: u64) -> Result<Vec<NodeView>> {
-    Ok(policy::accessible_nodes(c, user, now)?
+    list_nodes_for_device(c, user, None, now)
+}
+
+pub(crate) fn list_nodes_for_device(
+    c: &Connection,
+    user: &User,
+    device: Option<&str>,
+    now: u64,
+) -> Result<Vec<NodeView>> {
+    Ok(policy::accessible_nodes_for_device(c, user, device, now)?
         .iter()
         .map(|access| node_view(access, now))
         .collect())
@@ -523,10 +557,24 @@ pub fn issue_grant(
     request: &GrantRequest,
     now: u64,
 ) -> Result<GrantReply> {
+    issue_session_grant(c, server_key, relays, user, node_id, request, (now, ""))
+}
+
+pub(crate) fn issue_session_grant(
+    c: &Connection,
+    server_key: &SecretIdentity,
+    relays: &RelayDirectory,
+    user: &User,
+    node_id: &str,
+    request: &GrantRequest,
+    (now, token): (u64, &str),
+) -> Result<GrantReply> {
     let device = devices::by_id(c, &request.device_id)?
         .filter(|device| device.user_id == user.id && device.kind == DeviceKind::Client)
         .ok_or(Error::NotFound)?;
-    let access = policy::node_access(c, user, node_id, now)?.ok_or(Error::NotFound)?;
+    let access = policy::node_access_for_device(c, user, node_id, Some(&device.id), now)?
+        .ok_or(Error::NotFound)?;
+    let product_end = crate::store::products::authorize(c, &user.id, token, &device.id, now)?;
     if request
         .services
         .as_ref()
@@ -545,14 +593,16 @@ pub fn issue_grant(
     }
     let settings = settings::load(c)?;
     let current = current_relays(c, relays, &settings, now)?;
+    let deadline = access
+        .expires_at
+        .map_or(now + GRANT_TTL_SECS, |end| end.min(now + GRANT_TTL_SECS));
+    let deadline = product_end.map_or(deadline, |end| end.min(deadline));
     let claims = GrantClaims {
         v: GRANT_VERSION,
         iss: server_key.public(),
         jti: new_id("g"),
         iat: now,
-        exp: access
-            .expires_at
-            .map_or(now + GRANT_TTL_SECS, |end| end.min(now + GRANT_TTL_SECS)),
+        exp: deadline,
         node: access.node.endpoint,
         node_device: access.node.id.clone(),
         client: device.endpoint,
@@ -560,7 +610,15 @@ pub fn issue_grant(
         user: user.id.clone(),
         owner: access.owner.id.clone(),
         services,
-        relay: policy::tunnel_may_use_relay(&settings, &current, &access.owner),
+        relay: policy::tunnel_may_use_relay(&settings, &current, &access.owner)
+            && crate::quota::reserve(
+                c,
+                &access.owner.id,
+                &access.node.id,
+                &device.id,
+                now,
+                deadline,
+            )?,
         is_owner: access.owner.id == user.id,
     };
     let grant = claims.sign(server_key).map_err(Error::internal)?;
@@ -638,7 +696,29 @@ pub fn share_node(
     if grantee.id == owner.id {
         return Err(Error::invalid("you cannot share a node with yourself"));
     }
-    let existing = shares::list_for_node(&tx, &node.id)?;
+    let share = grant_share(
+        &tx,
+        owner,
+        &node,
+        &grantee,
+        &request.services,
+        request.expires_at,
+        now,
+    )?;
+    tx.commit()?;
+    Ok(share)
+}
+
+fn grant_share(
+    tx: &Connection,
+    owner: &User,
+    node: &Device,
+    grantee: &User,
+    services: &palveni_connect_proto::ServiceScope,
+    expires_at: Option<u64>,
+    now: u64,
+) -> Result<ShareView> {
+    let existing = shares::list_for_node(tx, &node.id)?;
     let replacing = existing
         .iter()
         .any(|(share, _)| share.grantee_id == grantee.id);
@@ -647,22 +727,15 @@ pub fn share_node(
             "a node can be shared with at most {MAX_SHARES_PER_NODE} accounts"
         )));
     }
-    let share = shares::upsert(
-        &tx,
-        &node.id,
-        &grantee.id,
-        &request.services,
-        request.expires_at,
-        now,
-    )?;
+    let share = shares::upsert(tx, &node.id, &grantee.id, services, expires_at, now)?;
     // Replacements (including renewals) must close tunnels with the old scope.
     // A first share has no old grants. Revoking it would also reject grants
     // issued in the same second as its creation.
     if replacing {
-        policy::revoke_user_on_node(&tx, &node.id, &grantee.id, now)?;
+        crate::store::family::reset_share(tx, &share.id)?;
+        policy::revoke_user_on_node(tx, &node.id, &grantee.id, now)?;
     }
-    audit(&tx, now, Some(&owner.id), "share.upsert", &share.id)?;
-    tx.commit()?;
+    audit(tx, now, Some(&owner.id), "share.upsert", &share.id)?;
     Ok(share.view(&grantee.username))
 }
 
@@ -677,15 +750,32 @@ pub fn list_shares(c: &Connection, owner: &User, node_id: &str) -> Result<Vec<Sh
 /// The owner withdraws a share, or the grantee leaves it.
 pub fn remove_share(c: &mut Connection, user: &User, share_id: &str, now: u64) -> Result<()> {
     let tx = c.transaction()?;
-    let share = shares::by_id(&tx, share_id)?.ok_or(Error::NotFound)?;
-    let node = devices::by_id(&tx, &share.node_id)?.ok_or(Error::NotFound)?;
+    remove_share_by(
+        &tx,
+        user,
+        AuditActor::Account(Some(&user.id)),
+        share_id,
+        now,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn remove_share_by(
+    tx: &Connection,
+    user: &User,
+    actor: AuditActor<'_>,
+    share_id: &str,
+    now: u64,
+) -> Result<()> {
+    let share = shares::by_id(tx, share_id)?.ok_or(Error::NotFound)?;
+    let node = devices::by_id(tx, &share.node_id)?.ok_or(Error::NotFound)?;
     if node.user_id != user.id && share.grantee_id != user.id {
         return Err(Error::NotFound);
     }
-    policy::revoke_user_on_node(&tx, &node.id, &share.grantee_id, now)?;
-    shares::delete(&tx, &share.id)?;
-    audit(&tx, now, Some(&user.id), "share.remove", &share.id)?;
-    tx.commit()?;
+    policy::revoke_user_on_node(tx, &node.id, &share.grantee_id, now)?;
+    shares::delete(tx, &share.id)?;
+    audit_by(tx, now, actor, "share.remove", &share.id)?;
     Ok(())
 }
 
@@ -903,6 +993,8 @@ pub fn current_relays(
 /// Housekeeping: expired sessions, challenges, enrollments and old revocations.
 pub fn prune(c: &Connection, now: u64) -> Result<()> {
     crate::store::edges::prune(c, now)?;
+    crate::store::family::prune(c, now)?;
+    crate::quota::prune(c, now)?;
     crate::store::identities::prune(c, now)?;
     crate::store::prune_audit(c, now)?;
     sessions::prune(c, now)?;
@@ -919,6 +1011,9 @@ mod account_tests;
 mod channel_tests;
 pub mod channels;
 pub mod edges;
+pub mod family;
+#[cfg(test)]
+mod family_tests;
 pub mod identities;
 pub mod internal;
 #[cfg(test)]

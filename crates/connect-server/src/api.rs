@@ -7,6 +7,8 @@
 //! (`pce_`, edge relays), and the one-time enrollment keys (`pck_`) and edge
 //! invitations (`pcj_`).
 
+mod family;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -203,6 +205,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/edge/heartbeat",
             post(edge_heartbeat).layer(DefaultBodyLimit::max(HEARTBEAT_BODY_LIMIT)),
         )
+        .merge(family::routes())
         .merge(crate::admin_api::routes())
         .merge(crate::web::routes())
         .fallback(|| async { ApiError(Error::NotFound) })
@@ -634,7 +637,9 @@ async fn unlink_identity(
         .call(move |c| {
             // An account made through a provider has no password: keep a way in.
             if user.password_hash == ops::identities::NO_PASSWORD
-                && crate::store::identities::list_for_user(c, &user.id)?.len() <= 1
+                && crate::store::identities::list_for_user(c, &user.id)?
+                    .iter()
+                    .all(|identity| identity.provider == provider)
             {
                 return Err(Error::invalid(
                     "this is the only way into this account; link another identity first",
@@ -694,12 +699,21 @@ async fn device_challenge(
 async fn register_device(
     State(state): Shared,
     SessionUser(user): SessionUser,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<RegisterDevice>,
 ) -> AppResult<Json<DeviceView>> {
+    let token = bearer(&headers, "pcs_")
+        .ok_or(Error::Unauthorized)?
+        .to_owned();
     state.device_limiter.attempt(&user.id)?;
     let device = state
         .store
-        .call(move |c| ops::register_device(c, &user, &body, unix_now()))
+        .call(move |c| {
+            let view = ops::register_device(c, &user, &body, unix_now())?;
+            crate::store::products::bind_device(c, &token, &view.id)?;
+            sessions::remember_device(c, &token, &view.id)?;
+            Ok(view)
+        })
         .await?;
     Ok(Json(device))
 }
@@ -845,11 +859,18 @@ async fn node_sync(
 async fn list_nodes(
     State(state): Shared,
     SessionUser(user): SessionUser,
+    headers: HeaderMap,
 ) -> AppResult<Json<Vec<NodeView>>> {
+    let token = bearer(&headers, "pcs_")
+        .ok_or(Error::Unauthorized)?
+        .to_owned();
     Ok(Json(
         state
             .store
-            .call(move |c| ops::list_nodes(c, &user, unix_now()))
+            .call(move |c| {
+                let device = sessions::device(c, &token)?;
+                ops::list_nodes_for_device(c, &user, device.as_deref(), unix_now())
+            })
             .await?,
     ))
 }
@@ -858,14 +879,28 @@ async fn issue_grant(
     State(state): Shared,
     SessionUser(user): SessionUser,
     Path(node_id): Path<String>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<GrantRequest>,
 ) -> AppResult<Json<GrantReply>> {
+    let token = bearer(&headers, "pcs_")
+        .ok_or(Error::Unauthorized)?
+        .to_owned();
     let key = state.server_key.clone();
     let relays = state.relays.clone();
     Ok(Json(
         state
             .store
-            .call(move |c| ops::issue_grant(c, &key, &relays, &user, &node_id, &body, unix_now()))
+            .call(move |c| {
+                ops::issue_session_grant(
+                    c,
+                    &key,
+                    &relays,
+                    &user,
+                    &node_id,
+                    &body,
+                    (unix_now(), &token),
+                )
+            })
             .await?,
     ))
 }

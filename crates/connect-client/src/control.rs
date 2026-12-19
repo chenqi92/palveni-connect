@@ -12,6 +12,9 @@ use palveni_connect_proto::api::{
     SettingsPatch, ShareRequest, ShareView, TicketExchange, UserView,
 };
 use palveni_connect_proto::enroll_code::EnrollCode;
+use palveni_connect_proto::family::{
+    Approval, Claim, ClaimRequest, Family, InviteCode, InviteRequest,
+};
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{EndpointKey, SecretIdentity};
 use reqwest::Method;
@@ -496,6 +499,39 @@ impl ControlApi {
     pub async fn unshare(&self, share_id: &str) -> Result<(), ClientError> {
         let path = format!("/v1/shares/{}", check_id(share_id)?);
         self.call_empty::<()>(Method::DELETE, &path, None).await
+    }
+
+    pub async fn family(&self, device: Option<&str>) -> Result<Family, ClientError> {
+        let path = match device {
+            Some(id) => format!("/v1/family?deviceId={}", check_id(id)?),
+            None => "/v1/family".to_owned(),
+        };
+        self.call::<(), _>(Method::GET, &path, None).await
+    }
+
+    pub async fn invite(&self, request: &InviteRequest) -> Result<InviteCode, ClientError> {
+        self.call(Method::POST, "/v1/family/invites", Some(request))
+            .await
+    }
+
+    pub async fn claim_invite(&self, request: &ClaimRequest) -> Result<Claim, ClientError> {
+        self.call(Method::POST, "/v1/family/claim", Some(request))
+            .await
+    }
+
+    pub async fn approve_invite(&self, id: &str, approval: &Approval) -> Result<(), ClientError> {
+        let path = format!("/v1/family/invites/{}/approve", check_id(id)?);
+        self.call_empty(Method::POST, &path, Some(approval)).await
+    }
+
+    pub async fn cancel_invite(&self, id: &str) -> Result<(), ClientError> {
+        let path = format!("/v1/family/invites/{}", check_id(id)?);
+        self.call_empty::<()>(Method::DELETE, &path, None).await
+    }
+
+    pub async fn unlink_website(&self) -> Result<(), ClientError> {
+        self.call_empty::<()>(Method::DELETE, "/v1/family/web", None)
+            .await
     }
 
     pub async fn admin_settings(&self) -> Result<Settings, ClientError> {

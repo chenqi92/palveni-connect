@@ -15,6 +15,7 @@ pub mod error;
 pub mod internal_api;
 pub mod ops;
 pub mod policy;
+pub mod quota;
 pub mod relay;
 pub mod store;
 pub mod web;

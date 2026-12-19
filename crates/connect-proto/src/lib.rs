@@ -17,6 +17,7 @@
 pub mod api;
 pub mod cert;
 pub mod enroll_code;
+pub mod family;
 pub mod grant;
 pub mod identity;
 pub mod lock;

@@ -312,6 +312,28 @@ pub struct NodeSync {
     pub services: Vec<ServiceInfo>,
     /// Last revocation sequence number the node has applied.
     pub revocation_cursor: u64,
+    /// Omitted by older nodes. An empty report advertises support before
+    /// the server requests metering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_usage: Option<RelayUsage>,
+}
+
+/// Cumulative across tunnels and relays for this node, so a lost sync
+/// response never causes the same bytes to be charged again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayUsage {
+    pub meter: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayQuota {
+    /// Zero disables counting. A changed meter starts a new counter.
+    pub meter: u64,
+    /// Keep serving direct paths even when relay credit has run out.
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +352,8 @@ pub struct NodeSyncReply {
     /// Older servers cannot advertise a second home to callers.
     #[serde(default)]
     pub allow_backup_relay: bool,
+    #[serde(default)]
+    pub relay_quota: RelayQuota,
     pub revocations: Vec<Revocation>,
     pub revocation_cursor: u64,
     /// More revocations are waiting past `revocation_cursor`: sync again

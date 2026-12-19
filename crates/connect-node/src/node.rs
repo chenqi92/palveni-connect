@@ -40,6 +40,8 @@ use crate::config::{LockConfig, ServiceConfig, validate_services};
 use crate::control::{ControlClient, ControlError};
 use crate::lock::{LockState, Reconciled};
 
+mod meter;
+
 /// Timings, limits and the lock; the defaults suit production, tests
 /// shorten the timings.
 #[derive(Debug, Clone)]
@@ -269,6 +271,7 @@ struct Shared {
     /// Control server time minus local time, in seconds.
     clock_offset: AtomicI64,
     suspended: AtomicBool,
+    meter: meter::Meter,
     tunnels: Mutex<HashMap<usize, Arc<Tunnel>>>,
     sync_requested: Notify,
     network_refresh_requested: Notify,
@@ -767,8 +770,10 @@ impl Shared {
             addr,
             services: self.service_table().infos.clone(),
             revocation_cursor: self.cursor.load(Ordering::SeqCst),
+            relay_usage: Some(self.meter.usage()),
         };
         let reply = control.sync(&self.credentials.token, &request).await?;
+        self.meter.apply(reply.relay_quota);
         self.set_clock(reply.server_time);
         self.apply_revocations(&reply.revocations);
         self.cursor.store(reply.revocation_cursor, Ordering::SeqCst);
@@ -850,6 +855,7 @@ impl Node {
             cursor: AtomicU64::new(0),
             clock_offset: AtomicI64::new(0),
             suspended: AtomicBool::new(false),
+            meter: meter::Meter::default(),
             tunnels: Mutex::new(HashMap::new()),
             sync_requested: Notify::new(),
             network_refresh_requested: Notify::new(),
@@ -1215,7 +1221,16 @@ async fn run(
         }
         endpoint.close().await;
         match outcome {
-            Outcome::Shutdown => return,
+            Outcome::Shutdown => {
+                if shared.meter.usage().bytes != 0 {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        shared.sync(&control, DialInfo::default()),
+                    )
+                    .await;
+                }
+                return;
+            }
             Outcome::Rebind(wanted) => relays = wanted,
         }
     }
@@ -1765,15 +1780,17 @@ async fn run_tunnel(
         let mut lost_since: Option<Instant> = None;
         loop {
             sleep(Duration::from_secs(1)).await;
-            if tunnel.claims().relay || has_direct_path(&tunnel.connection) {
+            let blocked = shared.meter.blocked();
+            if (!blocked && tunnel.claims().relay) || has_direct_path(&tunnel.connection) {
                 lost_since = None;
                 continue;
             }
+            let first_loss = lost_since.is_none();
             let since = *lost_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= shared.options.relay_cutoff {
+            if (blocked && first_loss) || since.elapsed() >= shared.options.relay_cutoff {
                 info!(client = %tunnel.client, "no direct path and no relay allowance, cutting streams");
                 tunnel.cut_data();
-                lost_since = None;
+                lost_since = Some(Instant::now());
             }
         }
     };
@@ -1860,7 +1877,9 @@ async fn handle_stream(
                 return;
             }
         };
-    if !claims.relay && !wait_for_direct(&shared, &tunnel, shared.options.direct_grace).await {
+    if (!claims.relay || shared.meter.blocked())
+        && !wait_for_direct(&shared, &tunnel, shared.options.direct_grace).await
+    {
         // Refresh STUN / relay path state in case an upstream NAT or PPPoE
         // lease rotated without changing the host's local interface.
         shared.request_network_refresh();
@@ -1922,17 +1941,21 @@ async fn handle_stream(
         return;
     }
     let data = tunnel.data_token();
-    let mut quic = tokio::io::join(recv, send);
+    let mut quic = meter::Metered {
+        inner: tokio::io::join(recv, send),
+        connection: &tunnel.connection,
+        meter: &shared.meter,
+    };
     let mut tcp = tcp;
     tokio::select! {
         () = data.cancelled() => {
-            let _ = quic.writer_mut().reset(VarInt::from_u32(close::INVALID_GRANT));
-            let _ = quic.reader_mut().stop(VarInt::from_u32(close::INVALID_GRANT));
+            let _ = quic.inner.writer_mut().reset(VarInt::from_u32(close::INVALID_GRANT));
+            let _ = quic.inner.reader_mut().stop(VarInt::from_u32(close::INVALID_GRANT));
         }
         () = service_cut.cancelled() => {
             debug!(%service, "the service was removed or changed, ending the stream");
-            let _ = quic.writer_mut().reset(VarInt::from_u32(close::NORMAL));
-            let _ = quic.reader_mut().stop(VarInt::from_u32(close::NORMAL));
+            let _ = quic.inner.writer_mut().reset(VarInt::from_u32(close::NORMAL));
+            let _ = quic.inner.reader_mut().stop(VarInt::from_u32(close::NORMAL));
         }
         copied = tokio::io::copy_bidirectional_with_sizes(
             &mut quic,
