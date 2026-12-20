@@ -247,6 +247,9 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Cascading deletes can spill a statement journal to /tmp even in
+        // WAL mode. A read-only container may only have a writable data volume.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         // Deleted rows (sessions, tokens, wiped addresses) are overwritten
         // with zeros instead of lingering in free space of the file.
         conn.pragma_update(None, "secure_delete", true)?;

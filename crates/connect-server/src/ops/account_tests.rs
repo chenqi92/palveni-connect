@@ -1,6 +1,7 @@
-//! Deleting an account at its own request, against an in-memory database.
+//! Deleting an account at its own request.
 
 use palveni_connect_proto::api::{AdminUserPatch, EnrollStart, ShareRequest};
+use palveni_connect_proto::family::{InviteKind, InviteRequest};
 use palveni_connect_proto::proof::{ProofPurpose, sign_proof};
 use palveni_connect_proto::{SecretIdentity, ServiceScope};
 use rusqlite::Connection;
@@ -9,7 +10,9 @@ use super::tests::{NOW, World, provider, ticket_claims};
 use super::*;
 use crate::ops::identities;
 use crate::policy::RelayTier;
-use crate::store::{identities as identity_store, recent_audit, users};
+use crate::store::{
+    Store, family as invitations, identities as identity_store, recent_audit, users,
+};
 
 /// The tables, columns and row counts that name `user_id` in an account
 /// column (`users.id`, `user_id`, `grantee_user_id`…). Read from the schema,
@@ -68,6 +71,50 @@ fn make_admin(world: &World, user: &User) -> User {
         };
         users::update(c, &user.id, &changes).unwrap()
     })
+}
+
+#[test]
+fn deleting_a_node_owner_with_a_pending_site_invite_needs_no_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect.sqlite3");
+    let world = World {
+        store: Store::open(&path).unwrap(),
+        ..World::new()
+    };
+    let owner = world.user("owner");
+    let (_, node) = world.node(&owner, 10);
+    let session = world.with(|c| {
+        let (token, _) = sessions::create(c, &owner.id, NOW).unwrap();
+        let invite = InviteRequest {
+            kind: InviteKind::Web,
+            node_id: None,
+            services: vec![],
+            access_until: None,
+        };
+        let actor = AuditActor::Account(Some(&owner.id));
+        family::create(c, &owner, actor, &invite, NOW).unwrap();
+        assert_eq!(invitations::pending(c, &owner.id, NOW).unwrap().len(), 1);
+        // A writable system temp directory on the test host would mask a spill.
+        let temp_store: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(temp_store, 2, "statement journals must stay in memory");
+        delete_account(c, &owner, NOW).unwrap();
+        token
+    });
+    drop(world);
+
+    Store::open(&path)
+        .unwrap()
+        .call_blocking(|c| {
+            assert!(users::by_id(c, &owner.id)?.is_none());
+            assert!(sessions::user_for(c, &session, NOW)?.is_none());
+            assert!(node_for_token(c, &node.token)?.is_none());
+            assert!(invitations::pending(c, &owner.id, NOW)?.is_empty());
+            let entry = recent_audit(c, 1)?.remove(0);
+            assert_eq!(entry.action, "user.delete");
+            assert_eq!(entry.user_id.as_deref(), Some(owner.id.as_str()));
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

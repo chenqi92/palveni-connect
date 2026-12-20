@@ -20,6 +20,9 @@ services:
       - "3350:3350"
       - "3351:3351"
     read_only: true
+    # 兼容需要把 SQLite 临时日志写到 /tmp 的控制端镜像。
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8388608,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
