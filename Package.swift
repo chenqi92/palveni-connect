@@ -20,8 +20,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "PalveniConnectFFI",
-            url: "https://github.com/chenqi92/palveni-connect/releases/download/v0.4.1/PalveniConnectFFI.xcframework.zip",
-            checksum: "acb0a98676c239144be6f91d672aa41e788e8873b279027d582a8f302c21872e"
+            url: "https://github.com/chenqi92/palveni-connect/releases/download/v0.4.2/PalveniConnectFFI.xcframework.zip",
+            checksum: "0dcb492e577fe208bd82e994cf43629df3ea55474e6ca48c72f59b5ed3c7aec2"
         ),
         .target(
             name: "PalveniConnect",
