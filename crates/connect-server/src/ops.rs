@@ -251,6 +251,9 @@ pub(crate) fn approve_enrollment(
     network: &str,
     now: u64,
 ) -> Result<DeviceView> {
+    if user.device_test {
+        return Err(Error::forbidden("device test accounts cannot enroll nodes"));
+    }
     let enrollment = enroll::by_short_code(tx, code.short(), now)?
         .filter(|enrollment| match &code {
             EnrollCode::Short(_) => true,
@@ -376,6 +379,9 @@ pub fn enroll_poll(
 }
 
 pub fn create_enroll_key(c: &Connection, user: &User, now: u64) -> Result<(String, u64)> {
+    if user.device_test {
+        return Err(Error::forbidden("device test accounts cannot enroll nodes"));
+    }
     let key = enroll::insert_key(c, &user.id, now)?;
     audit(c, now, Some(&user.id), "node.enroll_key.create", "")?;
     Ok(key)
@@ -406,7 +412,7 @@ pub fn enroll_with_key(
         .map(|user_id| users::by_id(&tx, &user_id))
         .transpose()?
         .flatten()
-        .filter(|owner| !owner.disabled);
+        .filter(|owner| !owner.disabled && !owner.device_test);
     let Some(owner) = owner else {
         tx.commit()?;
         return Err(Error::forbidden("the enrollment key is invalid or expired"));
@@ -435,7 +441,8 @@ pub fn node_for_token(c: &Connection, token: &str) -> Result<Option<(Device, Use
     let Some(node) = devices::node_by_token_hash(c, &secret_hash(token))? else {
         return Ok(None);
     };
-    let owner = users::by_id(c, &node.user_id)?.filter(|owner| !owner.disabled);
+    let owner =
+        users::by_id(c, &node.user_id)?.filter(|owner| !owner.disabled && !owner.device_test);
     Ok(owner.map(|owner| (node, owner)))
 }
 
@@ -614,7 +621,8 @@ pub(crate) fn issue_session_grant(
         user: user.id.clone(),
         owner: access.owner.id.clone(),
         services,
-        relay: policy::tunnel_may_use_relay(&settings, &current, &access.owner)
+        relay: !user.device_test
+            && policy::tunnel_may_use_relay(&settings, &current, &access.owner)
             && crate::quota::reserve(
                 c,
                 &access.owner.id,
@@ -695,7 +703,7 @@ pub fn share_node(
     let tx = c.transaction()?;
     let node = owned_node(&tx, owner, node_id)?;
     let grantee = users::by_name(&tx, &request.username)?
-        .filter(|grantee| !grantee.disabled)
+        .filter(|grantee| !grantee.disabled && !grantee.device_test)
         .ok_or(Error::NotFound)?;
     if grantee.id == owner.id {
         return Err(Error::invalid("you cannot share a node with yourself"));
@@ -1014,6 +1022,8 @@ mod account_tests;
 #[cfg(test)]
 mod channel_tests;
 pub mod channels;
+#[cfg(test)]
+mod device_test_tests;
 pub mod edges;
 pub mod family;
 #[cfg(test)]

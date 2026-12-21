@@ -20,7 +20,8 @@ use palveni_connect_proto::time::unix_now;
 use palveni_connect_server::config::{Config, EdgeConfig};
 use palveni_connect_server::console::text::date;
 use palveni_connect_server::edge::EdgeServer;
-use palveni_connect_server::store::{self as store, Store, settings, users};
+use palveni_connect_server::error::Error;
+use palveni_connect_server::store::{self as store, AuditActor, Store, products, settings, users};
 use palveni_connect_server::{ConnectServer, auth, console, ops, quota};
 
 #[derive(Parser)]
@@ -130,6 +131,19 @@ enum UserCommand {
         username: String,
         #[arg(long)]
         admin: bool,
+    },
+    /// Provision, renew or revoke an isolated device-test account.
+    DeviceTest {
+        #[arg(value_parser = ["primuse", "viozi", "lineby"])]
+        app: String,
+        /// Grant identifier from the issuer (32 lowercase hexadecimal digits).
+        grant_id: String,
+        /// Unix timestamp in seconds, at most 30 days from now.
+        #[arg(long, required_unless_present = "revoke", conflicts_with = "revoke")]
+        expires_at: Option<u64>,
+        /// Withdraw access without creating a missing account.
+        #[arg(long)]
+        revoke: bool,
     },
     List,
     /// Show or change an owner's shared relay limits. Use 'none' to clear a limit.
@@ -540,6 +554,52 @@ fn read_password() -> anyhow::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+fn device_test(
+    config: &Config,
+    store: &Store,
+    app: &str,
+    grant_id: &str,
+    expires_at: Option<u64>,
+    now: u64,
+) -> anyhow::Result<Option<String>> {
+    let subject = format!("device-test:{app}:{grant_id}");
+    let provider = products::TEST_PROVIDER;
+    if products::test_app(provider, &subject)? != Some(app) {
+        bail!("invalid device test subject");
+    }
+    if expires_at.is_some_and(|end| end <= now || end > now.saturating_add(products::TEST_LIFETIME))
+    {
+        bail!("expiration must be in the future and within 30 days");
+    }
+    let actor = AuditActor::Account(None);
+    let access = products::Access {
+        enabled: expires_at.is_some(),
+        expires_at,
+    };
+    Ok(store.call_blocking(|c| {
+        let user = if access.enabled {
+            let issuer = config
+                .identity_providers
+                .iter()
+                .find(|p| p.id == provider)
+                .ok_or_else(|| {
+                    Error::invalid(format!("identity provider {provider} is not configured"))
+                })?;
+            ops::identities::provision(c, actor, issuer, &subject, now)?.0
+        } else {
+            let Some(id) = store::identities::user_for(c, provider, &subject)? else {
+                return Ok(None);
+            };
+            users::by_id(c, &id)?.ok_or(Error::NotFound)?
+        };
+        if !user.device_test || user.is_admin {
+            return Err(Error::forbidden("expected a dedicated device-test account"));
+        }
+        products::set(c, actor, provider, &subject, app, &access, now)?;
+        Ok(Some(user.username))
+    })?)
+}
+
 async fn user(config: &Config, command: UserCommand) -> anyhow::Result<()> {
     let store = open_store(config)?;
     match command {
@@ -552,6 +612,16 @@ async fn user(config: &Config, command: UserCommand) -> anyhow::Result<()> {
                 store.call_blocking(|c| users::insert(c, &username, &hash, admin, unix_now()))?;
             println!("created {} ({})", user.username, user.id);
         }
+        UserCommand::DeviceTest {
+            app,
+            grant_id,
+            expires_at,
+            revoke,
+        } => match device_test(config, &store, &app, &grant_id, expires_at, unix_now())? {
+            Some(username) if revoke => println!("revoked {username}"),
+            Some(username) => println!("enabled {username}"),
+            None => println!("already revoked"),
+        },
         UserCommand::List => {
             let settings = store.call_blocking(|c| settings::load(c))?;
             for user in store.call_blocking(|c| users::list(c))? {
@@ -705,6 +775,50 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(arguments(args.iter().map(OsString::from))).unwrap()
+    }
+
+    #[test]
+    fn device_test_requires_exactly_one_action() {
+        let args = [
+            "palveni-connect",
+            "user",
+            "device-test",
+            "viozi",
+            "0123456789abcdef0123456789abcdef",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--revoke"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--expires-at", "100"])).is_ok());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--expires-at", "100", "--revoke"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn device_test_checks_deadlines_before_provisioning_and_revokes_idempotently()
+    -> anyhow::Result<()> {
+        let config: Config = toml::from_str(
+            r#"data_dir = "/unused"
+            [[identity_provider]]
+            id = "primuse-ai"
+            public_key = "7aa95f00ab307937e2086d7a1f4e3c87228ac932a670ec8e6d9102e601467fe2"
+            "#,
+        )?;
+        let store = Store::open_in_memory()?;
+        let id = "0123456789abcdef0123456789abcdef";
+        let run = |expires| device_test(&config, &store, "viozi", id, expires, 100);
+        assert!(run(Some(100)).is_err());
+        assert!(run(Some(101 + products::TEST_LIFETIME)).is_err());
+        assert!(device_test(&config, &store, "viozi", "invalid", Some(200), 100).is_err());
+        assert_eq!(run(None)?, None);
+        assert!(store.call_blocking(|c| users::list(c))?.is_empty());
+        let name = run(Some(100 + products::TEST_LIFETIME))?;
+        assert!(name.is_some());
+        assert_eq!(run(Some(200))?, name);
+        assert_eq!(run(None)?, name);
+        assert_eq!(run(None)?, name);
+        Ok(())
     }
 
     #[test]

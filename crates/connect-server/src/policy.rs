@@ -68,7 +68,9 @@ pub(crate) fn node_access_for_device(
     let Some(node) = devices::by_id(c, node_id)?.filter(Device::is_node) else {
         return Ok(None);
     };
-    let Some(owner) = users::by_id(c, &node.user_id)?.filter(|owner| !owner.disabled) else {
+    let Some(owner) =
+        users::by_id(c, &node.user_id)?.filter(|owner| !owner.disabled && !owner.device_test)
+    else {
         return Ok(None);
     };
     if owner.id == user.id {
@@ -83,6 +85,9 @@ pub(crate) fn node_access_for_device(
     let Some(share) = shares::active_for(c, &node.id, &user.id, now)? else {
         return Ok(None);
     };
+    if user.device_test && (device.is_none() || !crate::store::family::restricted(c, &share.id)?) {
+        return Ok(None);
+    }
     Ok(
         crate::store::family::visible(c, share, device, now)?.map(|share| NodeAccess {
             node,
@@ -131,7 +136,7 @@ pub(crate) fn accessible_nodes_for_device(
 /// does, and `inherit` follows the account's channel (when the channel
 /// exists, is enabled and grants it) or "open to every account".
 pub fn data_relay_entitled(settings: &Settings, user: &User) -> bool {
-    if !settings.data_relay_enabled || user.disabled {
+    if !settings.data_relay_enabled || user.disabled || user.device_test {
         return false;
     }
     match user.data_relay_mode {
@@ -173,6 +178,12 @@ pub fn relay_admission(
     let Some(user) = users::by_id(c, &device.user_id)?.filter(|user| !user.disabled) else {
         return Ok(false);
     };
+    if user.device_test {
+        // Shared nodes normally lend guests their owner's data relay allowance.
+        return Ok(tier == RelayTier::Signal
+            && !device.is_node()
+            && crate::store::products::allows_relay(c, &user.id, &device.id, now)?);
+    }
     match tier {
         RelayTier::Signal => Ok(!(device.is_node()
             && tunnel_may_use_relay(settings, relays, &user)

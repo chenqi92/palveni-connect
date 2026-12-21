@@ -1,7 +1,7 @@
 //! Signing in with tickets from identity providers, and linking identities.
 
 use palveni_connect_proto::api::{DataRelayMode, LinkedIdentity, Session};
-use palveni_connect_proto::ticket::TicketClaims;
+use palveni_connect_proto::ticket::{TicketClaims, TicketError, TicketRules, verify_ticket};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
@@ -9,10 +9,56 @@ use super::open_session;
 use crate::config::IdentityProvider;
 use crate::error::{Error, Result};
 use crate::store::users::{self, User};
-use crate::store::{AuditActor, audit, audit_by, channels, identities};
+use crate::store::{AuditActor, audit, audit_by, channels, identities, products, secret_hash};
 
 /// Accounts created through a provider cannot sign in with a password.
 pub const NO_PASSWORD: &str = "!";
+
+/// Both audiences require the same trusted key, issuer and ticket lifetime.
+/// A server that only accepts the normal audience cannot redeem test tickets.
+pub(crate) fn verify(provider: &IdentityProvider, ticket: &str, now: u64) -> Result<TicketClaims> {
+    let rules = TicketRules {
+        key: &provider.public_key,
+        issuer: provider.issuer(),
+        audience: &provider.audience,
+        max_lifetime_secs: 900,
+    };
+    let verified = match verify_ticket(ticket, &rules, now) {
+        Err(TicketError::WrongAudience) if provider.id == products::TEST_PROVIDER => {
+            let test = TicketRules {
+                audience: &format!("{}:device-test", provider.audience),
+                ..rules
+            };
+            verify_ticket(ticket, &test, now)
+        }
+        result => result,
+    };
+    verified.map_err(|error| {
+        tracing::debug!(provider = %provider.id, %error, "ticket refused");
+        Error::Unauthorized
+    })
+}
+
+fn device_test(provider: &IdentityProvider, claims: &TicketClaims) -> Result<bool> {
+    let app = products::test_app(&provider.id, &claims.sub).map_err(|_| Error::Unauthorized)?;
+    let test_plan = claims.plan.as_deref() == Some("device-test");
+    if claims.aud == provider.audience {
+        if app.is_some() || (provider.id == products::TEST_PROVIDER && test_plan) {
+            return Err(Error::Unauthorized);
+        }
+        return Ok(false);
+    }
+    if app.is_some()
+        && app == claims.app.as_deref()
+        && claims.aud == format!("{}:device-test", provider.audience)
+        && test_plan
+        && claims.tier == Some(0)
+        && claims.relay != Some(true)
+    {
+        return Ok(true);
+    }
+    Err(Error::Unauthorized)
+}
 
 /// Subjects as the internal API takes them: what tickets carry in `sub`
 /// (1-256 bytes), without control characters.
@@ -43,6 +89,7 @@ pub fn exchange(
     claims: &TicketClaims,
     now: u64,
 ) -> Result<Session> {
+    let test = device_test(provider, claims)?;
     let tx = c.transaction()?;
     if !identities::consume_ticket(&tx, &provider.id, &claims.jti, claims.exp)? {
         return Err(Error::Unauthorized);
@@ -51,8 +98,12 @@ pub fn exchange(
     // here like any other.
     let user = match identities::user_for(&tx, &provider.id, &claims.sub)? {
         Some(user_id) => users::by_id(&tx, &user_id)?
-            .filter(|user| !user.disabled)
+            .filter(|user| !user.disabled && user.device_test == test && !(test && user.is_admin))
             .ok_or(Error::Unauthorized)?,
+        None if test => {
+            tx.commit()?;
+            return Err(Error::Unauthorized);
+        }
         None if provider.allow_signup => {
             let app = claims.app.as_deref();
             match create_account(&tx, provider, app, &claims.sub, now, true)? {
@@ -88,15 +139,28 @@ pub fn exchange(
         }
     };
     let user = apply_relay(&tx, provider, claims, user, now)?;
-    identities::touch(&tx, &provider.id, &claims.sub, now)?;
-    let session = open_session(&tx, &user, now)?;
-    crate::store::products::remember(
+    let mut session = open_session(&tx, &user, now)?;
+    products::remember(
         &tx,
         &session.token,
         &provider.id,
         &claims.sub,
         claims.app.as_deref(),
     )?;
+    if test {
+        let hash = secret_hash(&session.token);
+        let Some(deadline) = products::test_deadline(&tx, &user.id, &hash, now)? else {
+            crate::store::sessions::delete(&tx, &session.token)?;
+            tx.commit()?;
+            return Err(Error::Unauthorized);
+        };
+        session.expires_at = session.expires_at.min(deadline);
+        tx.execute(
+            "UPDATE sessions SET expires_at=? WHERE token_hash=?",
+            rusqlite::params![session.expires_at, hash],
+        )?;
+    }
+    identities::touch(&tx, &provider.id, &claims.sub, now)?;
     tx.commit()?;
     Ok(session)
 }
@@ -157,13 +221,32 @@ pub fn provision(
     now: u64,
 ) -> Result<(User, bool)> {
     validate_subject(subject)?;
+    let test = products::test_app(&provider.id, subject)?.is_some();
     let tx = c.transaction()?;
     if let Some(user_id) = identities::user_for(&tx, &provider.id, subject)? {
         let user = users::by_id(&tx, &user_id)?.ok_or(Error::NotFound)?;
+        if user.device_test != test {
+            return Err(Error::forbidden(
+                "identity is not provisioned for this account type",
+            ));
+        }
         return Ok((user, false));
     }
     match create_account(&tx, provider, None, subject, now, false)? {
         Ok(user) => {
+            let user = if test {
+                products::mark_device_test(&tx, &user.id)?;
+                users::update(
+                    &tx,
+                    &user.id,
+                    &users::Changes {
+                        data_relay_mode: Some(DataRelayMode::Off),
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                user
+            };
             audit_by(
                 &tx,
                 now,
@@ -228,7 +311,8 @@ fn apply_relay(
     user: User,
     now: u64,
 ) -> Result<User> {
-    if !provider.relay_from_ticket || user.data_relay_mode == DataRelayMode::Off {
+    if user.device_test || !provider.relay_from_ticket || user.data_relay_mode == DataRelayMode::Off
+    {
         return Ok(user);
     }
     let wanted = if claims.relay == Some(true) {
@@ -262,6 +346,9 @@ pub fn link(
     claims: &TicketClaims,
     now: u64,
 ) -> Result<LinkedIdentity> {
+    if user.device_test || device_test(provider, claims)? {
+        return Err(Error::forbidden("device test identities cannot be linked"));
+    }
     let tx = c.transaction()?;
     if !identities::consume_ticket(&tx, &provider.id, &claims.jti, claims.exp)? {
         return Err(Error::Unauthorized);

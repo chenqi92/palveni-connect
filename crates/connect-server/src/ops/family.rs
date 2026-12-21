@@ -61,6 +61,11 @@ pub fn create(
         return Err(Error::invalid("invalid access expiration"));
     }
     let owner = active(c, &owner.id)?;
+    if owner.device_test {
+        return Err(Error::forbidden(
+            "device test accounts can only join invitations",
+        ));
+    }
     match request.kind {
         InviteKind::Web => {
             if !matches!(actor, AuditActor::Account(_))
@@ -136,7 +141,11 @@ pub fn approve_pairing(
     let tx = c.transaction()?;
     let owner = active(&tx, &user.id)?;
     let invite = invitation(&tx, &owner.id, id, now)?;
-    if invite.view.kind != InviteKind::Web || request.certificate.is_some() || owner.is_admin {
+    if invite.view.kind != InviteKind::Web
+        || request.certificate.is_some()
+        || owner.is_admin
+        || owner.device_test
+    {
         return Err(Error::NotFound);
     }
     let (provider, subject) = invite.site.ok_or(Error::NotFound)?;
@@ -220,6 +229,11 @@ pub(super) fn approve_member(
         .filter(|d| !d.is_node() && d.user_id != owner.id && Some(d.endpoint) == view.device_key)
         .ok_or(Error::NotFound)?;
     let grantee = active(tx, &device.user_id)?;
+    if grantee.device_test
+        && !crate::store::products::allows_relay(tx, &grantee.id, &device.id, now)?
+    {
+        return Err(Error::NotFound);
+    }
     if view.access_until.is_some_and(|t| t <= now + 1) {
         return Err(Error::NotFound);
     }
@@ -386,11 +400,21 @@ pub struct Site {
 }
 
 impl Site {
+    fn require_site_identity(&self) -> Result<()> {
+        if crate::store::products::test_app(&self.provider, &self.subject)?.is_some() {
+            return Err(Error::forbidden(
+                "device tests cannot manage website accounts",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn actor(&self) -> AuditActor<'_> {
         AuditActor::Service(&self.actor)
     }
 
     pub fn claim(&self, c: &mut Connection, code: &str, name: &str, now: u64) -> Result<Claim> {
+        self.require_site_identity()?;
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return Err(Error::invalid("invalid display name"));
@@ -403,6 +427,7 @@ impl Site {
     }
 
     fn accounts(&self, c: &Connection) -> Result<Vec<(String, bool)>> {
+        self.require_site_identity()?;
         let direct = identities::user_for(c, &self.provider, &self.subject)?;
         let mut result = Vec::new();
         if let Some(id) = &direct {
@@ -423,7 +448,7 @@ impl Site {
             .find(|(key, _)| key == id)
             .ok_or(Error::NotFound)?;
         let owner = active(c, id)?;
-        if owner.is_admin {
+        if owner.is_admin || owner.device_test {
             return Err(Error::NotFound);
         }
         Ok((owner, direct))
@@ -440,7 +465,9 @@ impl Site {
     pub fn get(&self, c: &Connection, now: u64) -> Result<SiteFamily> {
         let mut accounts = Vec::new();
         for (id, direct) in self.accounts(c)? {
-            let Some(user) = users::by_id(c, &id)?.filter(|u| !u.disabled && !u.is_admin) else {
+            let Some(user) =
+                users::by_id(c, &id)?.filter(|u| !u.disabled && !u.is_admin && !u.device_test)
+            else {
                 continue;
             };
             let nodes = devices::list_by_kind(c, &id, DeviceKind::Node)?

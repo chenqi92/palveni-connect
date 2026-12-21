@@ -7,6 +7,26 @@ use crate::error::{Error, Result};
 use crate::store::{AuditActor, audit_by, devices, identities, secret_hash, users};
 use palveni_connect_proto::api::DeviceKind;
 
+pub const TEST_PROVIDER: &str = "primuse-ai";
+pub const TEST_LIFETIME: u64 = 30 * 24 * 3600;
+
+/// Reserved subjects are usable only by explicitly provisioned test accounts.
+pub fn test_app<'a>(provider: &str, subject: &'a str) -> Result<Option<&'a str>> {
+    if provider != TEST_PROVIDER || !subject.starts_with("device-test:") {
+        return Ok(None);
+    }
+    if let Some((app, id)) = subject["device-test:".len()..].split_once(':')
+        && matches!(app, "primuse" | "viozi" | "lineby")
+        && id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Ok(Some(app));
+    }
+    Err(Error::invalid("invalid device test subject"))
+}
+
 pub fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         r"
@@ -19,6 +39,9 @@ pub fn init(c: &Connection) -> Result<()> {
             app TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS product_accounts (
+            account TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS device_test_accounts (
             account TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS product_access (
@@ -38,6 +61,32 @@ pub fn init(c: &Connection) -> Result<()> {
     ",
     )?;
     Ok(())
+}
+
+pub fn mark_device_test(c: &Connection, account: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO device_test_accounts(account) VALUES(?)",
+        [account],
+    )?;
+    Ok(())
+}
+
+/// Check the exact app and sign-in identity, even if an operator removes an
+/// entitlement after the ticket has been exchanged.
+pub fn test_deadline(
+    c: &Connection,
+    account: &str,
+    session_hash: &str,
+    now: u64,
+) -> Result<Option<u64>> {
+    Ok(c.query_row(
+        "SELECT a.expires FROM product_access a
+         JOIN session_products p ON p.provider=a.provider AND p.subject=a.subject AND p.app=a.app
+         JOIN external_identities i ON i.provider=p.provider AND i.subject=p.subject AND i.user_id=a.account
+         WHERE a.account=? AND p.session=? AND a.enabled=1 AND a.expires>? AND a.expires<=?",
+        params![account, session_hash, now, now.saturating_add(TEST_LIFETIME)],
+        |row| row.get(0),
+    ).optional()?)
 }
 
 pub fn remember(
@@ -101,6 +150,28 @@ pub fn set(
         return Err(Error::forbidden(
             "administrator accounts are managed on the server",
         ));
+    }
+    let reserved = test_app(provider, subject)?;
+    if user.device_test || reserved.is_some() {
+        if !user.device_test
+            || reserved != Some(app)
+            || (access.enabled
+                && !access
+                    .expires_at
+                    .is_some_and(|end| now < end && end <= now.saturating_add(TEST_LIFETIME)))
+        {
+            return Err(Error::invalid(
+                "device tests require the provisioned app and at most 30 days of access",
+            ));
+        }
+        if !access.enabled {
+            super::sessions::delete_for_user(&tx, &account)?;
+        } else {
+            tx.execute(
+                "UPDATE sessions SET expires_at=min(expires_at,?) WHERE user_id=?",
+                params![access.expires_at, account],
+            )?;
+        }
     }
     let first = tx.execute(
         "INSERT OR IGNORE INTO product_accounts(account) VALUES(?)",

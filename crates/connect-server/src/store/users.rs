@@ -14,6 +14,8 @@ pub struct User {
     pub password_hash: String,
     pub is_admin: bool,
     pub disabled: bool,
+    /// Provisioned for device testing, never a node owner or administrator.
+    pub device_test: bool,
     /// The registration channel the account belongs to.
     pub channel_id: Option<String>,
     pub channel_name: Option<String>,
@@ -54,7 +56,8 @@ impl User {
 /// [`from_row`] reads, from [`FROM`].
 const COLUMNS: &str = "u.id, u.username, u.password_hash, u.is_admin, u.disabled,
         u.channel_id, ch.name, COALESCE(ch.data_relay = 1 AND ch.disabled = 0, 0),
-        u.data_relay_mode, u.created_at";
+        u.data_relay_mode, u.created_at,
+        EXISTS(SELECT 1 FROM device_test_accounts t WHERE t.account=u.id)";
 const FROM: &str = "FROM users u LEFT JOIN channels ch ON ch.id = u.channel_id";
 
 fn mode_from_sql(index: usize, text: &str) -> rusqlite::Result<DataRelayMode> {
@@ -79,6 +82,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<User> {
         channel_data_relay: row.get(7)?,
         data_relay_mode: mode_from_sql(8, &row.get::<_, String>(8)?)?,
         created_at: row.get(9)?,
+        device_test: row.get(10)?,
     })
 }
 
@@ -244,12 +248,12 @@ pub fn page(c: &Connection, query: &PageQuery<'_>) -> Result<Vec<Listed>> {
     let mut statement = c.prepare(&sql)?;
     let listed = statement
         .query_map(rusqlite::params_from_iter(values), |row| {
-            let devices_seen: Option<u64> = row.get(12)?;
-            let signed_in: Option<u64> = row.get(13)?;
+            let devices_seen: Option<u64> = row.get(13)?;
+            let signed_in: Option<u64> = row.get(14)?;
             Ok(Listed {
                 user: from_row(row)?,
-                clients: row.get(10)?,
-                nodes: row.get(11)?,
+                clients: row.get(11)?,
+                nodes: row.get(12)?,
                 last_seen_at: devices_seen.max(signed_in),
             })
         })?
@@ -282,6 +286,15 @@ pub struct Changes {
 }
 
 pub fn update(c: &Connection, id: &str, changes: &Changes) -> Result<User> {
+    if (changes.is_admin == Some(true)
+        || changes
+            .data_relay_mode
+            .is_some_and(|mode| mode != DataRelayMode::Off)
+        || changes.channel_id.is_some())
+        && by_id(c, id)?.is_some_and(|user| user.device_test)
+    {
+        return Err(Error::forbidden("device test accounts cannot be upgraded"));
+    }
     let changed = c.execute(
         "UPDATE users SET
             disabled = COALESCE(?2, disabled),
@@ -305,6 +318,11 @@ pub fn update(c: &Connection, id: &str, changes: &Changes) -> Result<User> {
 }
 
 pub fn set_password_hash(c: &Connection, id: &str, password_hash: &str) -> Result<()> {
+    if by_id(c, id)?.is_some_and(|user| user.device_test) {
+        return Err(Error::forbidden(
+            "device test accounts cannot use passwords",
+        ));
+    }
     let changed = c.execute(
         "UPDATE users SET password_hash = ?2 WHERE id = ?1",
         params![id, password_hash],

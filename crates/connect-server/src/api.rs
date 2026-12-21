@@ -35,7 +35,7 @@ use palveni_connect_proto::api::{
 };
 use palveni_connect_proto::api::{LinkedIdentity, TicketExchange};
 use palveni_connect_proto::proof::ProofPurpose;
-use palveni_connect_proto::ticket::{TicketClaims, TicketRules, verify_ticket};
+use palveni_connect_proto::ticket::TicketClaims;
 use palveni_connect_proto::time::unix_now;
 use tokio::sync::Notify;
 use tracing::error;
@@ -557,9 +557,6 @@ async fn login(
     Ok(Json(session))
 }
 
-/// Tickets may claim at most this lifetime.
-const MAX_TICKET_LIFETIME_SECS: u64 = 900;
-
 fn verified_ticket(
     state: &AppState,
     body: &TicketExchange,
@@ -570,16 +567,7 @@ fn verified_ticket(
         .find(|provider| provider.id == body.provider)
         .cloned()
         .ok_or(Error::NotFound)?;
-    let rules = TicketRules {
-        key: &provider.public_key,
-        issuer: provider.issuer(),
-        audience: &provider.audience,
-        max_lifetime_secs: MAX_TICKET_LIFETIME_SECS,
-    };
-    let claims = verify_ticket(&body.ticket, &rules, unix_now()).map_err(|error| {
-        tracing::debug!(provider = %provider.id, %error, "ticket refused");
-        Error::Unauthorized
-    })?;
+    let claims = ops::identities::verify(&provider, &body.ticket, unix_now())?;
     Ok((provider, claims))
 }
 

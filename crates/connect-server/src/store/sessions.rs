@@ -60,6 +60,9 @@ pub fn user_for(c: &Connection, token: &str, now: u64) -> Result<Option<User>> {
     let Some(user) = users::by_id(c, &user_id)?.filter(|user| !user.disabled) else {
         return Ok(None);
     };
+    if user.device_test {
+        return Ok(super::products::test_deadline(c, &user_id, &hash, now)?.map(|_| user));
+    }
     if expires_at.saturating_sub(now) < SESSION_TTL_SECS / 2 {
         c.execute(
             "UPDATE sessions SET expires_at = ?2 WHERE token_hash = ?1",
