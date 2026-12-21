@@ -2,7 +2,7 @@
 
 # Palveni Connect
 
-**Reach the services in your home from your own apps: direct when the network allows it, relayed when it must be, with accounts, sharing and relays you run yourself.**
+**Reach your home services from Primuse, Viozi and LineBy through one node. Connect directly when possible and use a relay when needed and allowed.**
 
 English | [简体中文](README.zh-CN.md)
 
@@ -18,15 +18,16 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Peer to peer first.** Apps and home nodes talk directly over QUIC ([iroh](https://github.com/n0-computer/iroh)) whenever the network allows it; relays only help to set the connection up.
 - **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for setting up connections. The *data relay*, fast enough for media, stays off until the operator switches it on and grants an allowance to a registration channel or an account; it limits each connection (50 Mbit/s by default), so one person cannot take a relay's whole uplink.
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
-- **Accounts and per-service sharing.** Nodes join an account with a code shown on the node (its short form only on the node's own network) or a one-time key; sharing is per service with an optional expiry; one account can never see or reach another account's nodes.
+- **[One node for several apps](#one-node-for-several-apps)**. Enroll the node once under one owner. On the website, choose which services to share with another app or family member, set the duration and approve each device. [Share an existing node](#manage-an-existing-node-on-the-website) or [ask an AI assistant for help](#install-with-an-ai-assistant).
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
 - **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, lists, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
-- **No web front end by default.** Administration happens in a terminal console on the server itself, with live figures for every relay. A web console exists, but it is off unless the configuration allows it, and even then it opens only for an hour or four at a time from the terminal console.
-- **Home nodes you can see into.** Packages for Synology DSM and fnOS, a Compose template for UGREEN and other NAS, static Linux and universal macOS programs. Each node has a terminal console, `paln`, and an optional web page that answers only on its own machine and the home network; services take any name, in any language, and changes apply without a restart. See [Home node](#home-node).
+- **The admin web console is off by default.** Administrators manage relays and accounts from the server terminal. Even when configured, the console must be opened temporarily for 1 or 4 hours. Sharing through **My family** needs neither this console nor the node's LAN web page.
+- **[Install a home node](#home-node)** on a Synology, fnOS, UGREEN or other NAS, or on Linux, macOS, Windows or Android. Add and edit services at any time and name them in any language.
 
 ## Contents
 
+- [One node for several apps](#one-node-for-several-apps)
 - [Screenshots](#screenshots)
 - [How it works](#how-it-works)
 - [Architecture](#architecture)
@@ -41,6 +42,58 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - [Security model](#security-model)
 - [Install with an AI assistant](#install-with-an-ai-assistant)
 - [Development](#development)
+
+## One node for several apps
+
+Suppose Primuse already uses your NAS and you want Viozi to reach Jellyfin and LineBy to read books over WebDAV. **Keep the existing node and its owner account.** Add any missing services on that node, then invite each app separately. Each app signs in with its own account. Even with the same Apple Account, the apps may have different Connect accounts. If the target app is already signed in as the owner, select the existing service directly.
+
+These steps use the default server, `https://connect.palveni.com`. Use app versions with **Node Sharing**. We recommend home node [0.4.1](https://github.com/chenqi92/palveni-connect/releases/tag/v0.4.1) or later. If you run your own control server, see [Website management of home nodes](#website-management-of-home-nodes).
+
+### Add your first node
+
+1. Open **Palveni Connect** from the music sources in Primuse, media sources in Viozi or book sources in LineBy. Choose **Turn On Remote Access** or sign in with an existing account. Pick one account to own the node.
+2. [Install the home node](#home-node) on a device that stays on. Display its enrollment code on the node's Account page or press `c` on the Account tab in `paln`. In the owner's app, choose **Add Node** and enter the code within 10 minutes. Use the first 8 characters on the same network or all 16 anywhere. For a headless install, you can instead generate a one-time enrollment key (`pck_…`) under **Add Node** in the owner's app and use it on first boot within one hour.
+3. On the node's Services page, add each service with the address and port the node can reach. For example, use `127.0.0.1:8096` for Jellyfin listening on the same NAS or the other machine's LAN address and port if it runs elsewhere. Check that the app shows the node online with the right services.
+4. Select a service to add a source, or choose the node and service in an existing source's **Palveni Connect** settings. Sign in to the media or file service as usual. If you only use the owner's account, you're done.
+
+### Manage an existing node on the website
+
+1. Sign in to [Palveni Account › Palveni Connect](https://palveni.com/account?tab=connect), verify your email if prompted and open **My family**. If the owner account and node are already listed, [create an invitation](#invite-another-app-or-family-member).
+2. In the **owner's app**, open **Palveni Connect › Node Sharing › Link Website Account**. Enter the 16-character pairing code under **Link app** on the website. Return to the device that generated the code, check the website account and choose **Confirm Pairing**. Finish within 5 minutes.
+3. Refresh **My family** and look under the owner's account. One website account can manage several app accounts. Link each separately. Ownership and sign-in stay the same. For a node that hasn't joined any account yet, you can also choose **Add node** under the intended account on the site. The site always requires the node's full 16-character enrollment code.
+
+### Invite another app or family member
+
+1. **Owner, on the website** — Find the node in **My family**, choose **Share** and select only the services needed. Choose **Another app** for yourself or **Family member** for someone else. Select 1, 7 or 30 days or **Until revoked**, then **Create invitation**. Give the one-time code to the recipient privately and keep the site open for review.
+2. **Recipient, on the device you'll use** — In the target app, sign in to a different Connect account on the same server. Open **Palveni Connect › Node Sharing**, enter the full 16-character one-time invitation code from the site and choose **Request Access**. Receiving a share requires no website pairing. Keep **Waiting for owner approval** open to show your device fingerprint.
+3. **Owner, review the request** — Refresh the site. Check the applicant, app, device name, fingerprint, services and expiry. Compare the fingerprint with the one on the requesting device. For an unlocked node, choose **Approve** and confirm. For a locked node, [approve locally](#approve-on-a-locked-node). Reject any mismatch. **Confirm Pairing** in the owner's app only links the website.
+4. **Recipient, verify access** — Refresh **Node Sharing**. Once you see **Access granted**, return to the node list, select the shared service and add or link a source. Sign in with the service's own credentials. Switch to mobile data or another outside network and try playing or reading something.
+
+**Invitation and access deadlines are separate.** Both the request and approval must happen before the deadline shown on the site, up to 5 minutes for **Another app** or 24 hours for **Family member**. Each code works once for one device. Invite and approve each additional device separately. A new approval for the same device on that node replaces its previous service list and expiry. Select every service you want it to keep.
+
+| Code | Where to enter it |
+|---|---|
+| Enrollment code shown by the node | **Add node** in the owner's app or on the site, once when enrolling |
+| Pairing code from the owner's app | **Link app** on the site, then confirm on the original device |
+| Invitation code created with **Share** on the site | **Node Sharing › Request Access** in the recipient's app |
+| Registration invite from a server administrator | Connect sign-up only |
+
+### Approve on a locked node
+
+Run these commands on the node with the configuration and data directory it uses. Review the request first. Replace `fi_…` with the **invitation ID** and the path with the **private lock key file** matching a public key this node already trusts. When prompted, type the fingerprint shown on the requesting device.
+
+```sh
+palveni-node sharing list
+palveni-node sharing approve fi_… --key /path/to/owner-lock.key
+```
+
+With the [NAS Compose template](deploy/node-compose.yaml), run `docker exec -it palveni-node palveni-node sharing list`. Prefix the approval command with `docker exec -it palveni-node` too. Use a path readable inside the container for `--key`. If needed, mount just that file read-only for the approval. If you only have the public key or lack CLI access, contact the node administrator who holds the private key. Keep the lock in place. If the site reports an unknown lock status, update the node, let it come online and sync, then refresh.
+
+### Manage shares and troubleshoot
+
+- **End access.** The owner can cancel an unused invitation, reject a request or choose **Revoke access** for an active share. Recipients who link their account can choose **Shared with me › Leave share**. Revoking or leaving affects every device on the receiving account for that share. **Unlink app** ends website management only. Existing shares remain active.
+- **Missing node or service.** Check the owner account, the server selected in the target app and which device applied. Check that the node is online and the service was added and selected. Ask for a fresh invitation if the code expired or was used. If you're signed in as the owner, just refresh the node list.
+- **Listed but unreachable.** Check the service address, port, protocol and credentials, then this device's approval, share expiry and app access. Invitations grant no extra app entitlements or data relay access. If a direct path fails, check the [node owner's relay limits](#relay-usage-and-concurrency).
 
 ## Screenshots
 
@@ -66,7 +119,7 @@ sequenceDiagram
     Node->>Control: sync: my home relay, my services
     Node->>Relay: stay connected (home relay)
     App->>Control: grant for node N, services S
-    Control-->>App: signed grant (10 min) + node key and home relay
+    Control-->>App: signed grant (up to 10 min) + node key and available relays
     App->>Relay: QUIC handshake to node N (via relay)
     Relay->>Node: forwards ciphertext
     App-->>Node: inside the encrypted connection: our addresses
@@ -77,8 +130,8 @@ sequenceDiagram
 ```
 
 1. Every app install and every home node owns an Ed25519 key; the public key is its address.
-2. A home node stays connected to its home relay and tells the control server which relay that is. It never reports its network addresses: the control server does not store or hand out where a home is.
-3. To reach a node, the app asks the control server for a **grant**: a token signed by the server, valid for 10 minutes, naming the node, the app's own key, the services and whether relayed data is allowed.
+2. The home node reports its relay choices and services to the control server. It never reports its network addresses.
+3. The app requests a **grant** from the control server. After checking the account, app, device and service scope, the server signs a grant naming the node, device key, allowed services and relay permission. It lasts up to 10 minutes, capped by share and app access expiry.
 4. The app dials the node through the relay. Inside that end-to-end encrypted connection the two ends tell each other their addresses, then send packets to each other; each NAT sees outgoing traffic first and lets the replies in. QUIC switches to the direct path as soon as it works.
 5. The node checks the grant offline against the server key it pinned at enrollment, checks that it names the key the QUIC handshake just authenticated, and forwards each stream to the service it names, and only to the services listed in its configuration.
 6. If no direct path can be found (for example both sides behind strict NAT), the tunnel stays on a relay. Over the signal relay the node refuses to carry data; over the data relay (when the owner has an allowance) it runs at media speed, up to the relay's per-connection limit (50 Mbit/s by default).
@@ -102,7 +155,7 @@ flowchart LR
         M["Navidrome / Jellyfin /<br/>SMB / WebDAV"]
         N --> M
     end
-    A["Apps<br/>Primuse, Viozi, Lineby"]
+    A["Apps<br/>Primuse, Viozi, LineBy"]
     A -- "HTTPS: sign in, grants" --> C
     N -- "HTTPS: sync, revocations" --> C
     A <== "QUIC tunnel, end-to-end encrypted<br/>direct, or through a relay" ==> N
@@ -117,19 +170,19 @@ flowchart LR
 | Protocol | `palveni-connect-proto` | everywhere | identities, grants, device certificates, wire frames, API types |
 | Consoles | `palveni-connect console`, `/admin` | the control server | terminal console (always available locally), web console (off by default) |
 
-**Relay tiers.** The signal relay admits every registered endpoint and limits each connection to 8 KiB/s by default: enough to set up connections, far too little for media. The data relay limits each connection as well, to 50 Mbit/s by default (`bytes_per_second` and `burst_bytes` under `[relay.data]`, on the control server and on edges alike; `"unlimited"` turns the limit off), so a few heavy users cannot crowd out everyone else. It admits only accounts with an allowance, their own or their registration channel's (and people a node with an allowance was shared with, using the node owner's allowance), and only while the operator has switched it on. A grant carries a `relay` flag; without it the node serves streams only over a direct path. Nodes of entitled owners live on the data relay and are kept off the signal relay.
+**Relay tiers.** The signal relay limits each connection to 8 KiB/s by default, enough to set up connections. The data relay limits each connection as well, to 50 Mbit/s by default (`bytes_per_second` and `burst_bytes` under `[relay.data]`, on the control server and on edges alike; `"unlimited"` turns the limit off), so a few heavy users cannot crowd out everyone else. It admits only accounts with an allowance, their own or their registration channel's (and people a node with an allowance was shared with, using the node owner's allowance), and only while the operator has switched it on. A grant carries a `relay` flag; without it the node serves streams only over a direct path. Nodes use the data relay when available and allowed. See [Relay usage and concurrency](#relay-usage-and-concurrency).
 
-**Edges and route selection.** An edge joins once with a one-time token (`palveni-connect edge invite`), then reports every 10 seconds; only enabled edges that reported recently are listed. Endpoints measure their latency to every listed relay and home on the nearest, with hysteresis, so a node and a phone in different places each pick their own closest relay, without DNS-based routing. Apps can be given several addresses of the same control server (for example on different networks); the client asks all of them and keeps the first that answers with the expected server key.
+**Edges and route selection.** An edge joins once with a one-time token (`palveni-connect edge invite`), then reports every 10 seconds; only enabled edges that reported recently are listed. Endpoints measure their latency to every listed relay and home on the nearest, with hysteresis, so a node and a phone in different places each pick their own closest relay, without DNS-based routing. Apps and nodes [select a control entry automatically](#several-entries) for the default service and can try a backup signal relay when available.
 
-**Accounts and isolation.** Nodes join an account by code (the node shows `KX7M-4QPD-9WTH-C3NB`, the owner types it into a signed-in app, so the node never sees a password) or with a one-time key for headless installs. On the node's own network the first 8 symbols are enough; from anywhere else the app needs all 16, so guessing a short code does not take someone's node from afar (see [Joining by code](#joining-by-code)). Registering a device or a node requires a signature over a single-use challenge. Shares name services and may expire; withdrawing a share, removing a device, or disabling or deleting an account produces revocations that nodes pick up within one sync (15 seconds) and that close live tunnels. Objects you cannot access and objects that do not exist both answer 404. Bearer tokens have distinct prefixes, live in separate tables and are stored only as hashes.
+**Accounts and isolation.** Nodes join an account by code (the node shows `KX7M-4QPD-9WTH-C3NB`, the owner types it into a signed-in app, so the node never sees a password) or with a one-time key for headless installs. On the node's own network the first 8 symbols are enough; from anywhere else the app needs all 16, so guessing a short code does not take someone's node from afar (see [Joining by code](#joining-by-code)). Registering a device or a node requires a signature over a single-use challenge. Shares name services and may expire; withdrawing a share, removing a device, or disabling or deleting an account produces revocations that nodes pick up within one sync (15 seconds) and that close live tunnels. Missing nodes and nodes outside your account’s access both return 404. Expired app access or a session and device belonging to different apps can return 403 on grant requests. Bearer tokens have distinct prefixes, live in separate tables and are stored only as hashes.
 
 ## Related projects
 
 | Project | What it is | How it uses Palveni Connect |
 |---|---|---|
 | [Primuse](https://github.com/chenqi92/primuse) | Music player for iOS, macOS and Apple TV with NAS, media-server, cloud-drive and WebDAV sources | a remote-access option per source: reach a home Navidrome, Jellyfin, SMB or WebDAV server through a node |
-| Viozi | Video player (in development) | the same remote-access option for home video libraries; benefits most from direct paths and data-relay allowances |
-| Lineby | Reading app (in development) | the same client library for reaching a home library server |
+| Viozi | Video player | reach Jellyfin and other media libraries through the same node |
+| LineBy | Reading app | the same home node for reaching library services |
 | Palveni Server | Self-hosted media server | shares the Ed25519 key file format (`palveni-ed25519-secret-v1:`); do not reuse one key file for both |
 | [iroh](https://github.com/n0-computer/iroh) | QUIC transport with direct connections, relays and multipath | the transport underneath; Palveni Connect adds accounts, grants, sharing, relay tiers and edges |
 
@@ -140,7 +193,7 @@ The source address of a media server does not change. Palveni Connect becomes on
 1. **Configuration.** In the source editor, add a remote-access option "Palveni Connect" and store only the node id and the service id (for example node "Home NAS", service `navidrome`). The node keeps the real target address.
 2. **At run time.** Open a tunnel and forward the service to a loopback port, then point the existing client code at `http://127.0.0.1:<port>`. Nothing else in the networking code changes.
 3. **Route choice.** Keep preferring the LAN address at home; use the tunnel when away. `Tunnel::path()` says whether traffic is direct or relayed, so the app can lower the bitrate on a relay.
-4. **Identity.** Generate one key per app install, keep it in the keychain, and register it once per account (`ControlApi::register_device`).
+4. **Devices and sharing.** Generate a key per app install and keep it in the keychain. Register the device in the current session after sign-in (`ControlApi::register_device`) before listing its nodes. For cross-app access, [request a share](#website-management-of-home-nodes). Keep device IDs, sessions and keys separate for each app.
 
 ```toml
 # Cargo.toml
@@ -163,7 +216,9 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
     let connector =
         Connector::bind(identity, api.clone(), &device.id, &info.relays, ConnectorOptions::default())
             .await?;
-    let node = api.nodes().await?.into_iter().next().expect("a node");
+    let node = api.nodes().await?.into_iter()
+        .find(|node| node.services.iter().any(|s| s.id == "navidrome"))
+        .expect("a Navidrome service available on this device");
     let tunnel = connector
         .open(&node.id, Some(ServiceScope::only(["navidrome"])))
         .await?;
@@ -179,7 +234,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 Apps add it as a remote package pinned to a release; SwiftPM downloads the XCFramework attached to that release:
 
 ```swift
-.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.1")
+.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.1")
 ```
 
 The tvOS Simulator slice is arm64 only: Rust ships no prebuilt standard library for x86_64 tvOS simulators. A tvOS app target (and a test target hosted by it) sets `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`, or generic tvOS Simulator builds fail to link. Devices and the iOS Simulator are not affected.
@@ -187,8 +242,8 @@ The tvOS Simulator slice is arm64 only: Rust ships no prebuilt standard library 
 **Locked nodes.** A locked node admits a device only with a certificate from one of its owner's lock keys, so apps should lock every node by default:
 
 1. Make the owner's lock key once (`lock::generate_lock_key`; on Apple platforms `DeviceKeychain.lockKeyCreatingIfNeeded()`, which keeps it in the iCloud Keychain so all of the owner's devices have it). It never goes to the control server.
-2. Certify each of the owner's devices with it (`lock::certify_device`, `signDeviceCertificate`, or `ConnectClient.certifyThisDevice(with:label:)`) and present the certificates with `set_certificates`. To share a locked node, also certify the other person's device key.
-3. Lock new nodes from birth: when the app creates an enrollment key, it shows a setup command with both `PALVENI_NODE_ENROLL_KEY` and `PALVENI_NODE_LOCK_KEYS=<the lock's public key>`. A node that enrolled with the code it showed instead accepts one lock from its owner's device over the tunnel within 30 minutes: `Connector::lock_node` / `ConnectClient.lockNode`.
+2. Certify the owner's devices (`lock::certify_device`, `signDeviceCertificate` or `ConnectClient.certifyThisDevice(with:label:)`) and present certificates with `set_certificates`. The owner signs a scoped certificate when [approving a guest device on a locked node](#approve-on-a-locked-node).
+3. To lock a node from its first start, supply both `PALVENI_NODE_ENROLL_KEY` and `PALVENI_NODE_LOCK_KEYS=<lock public key>`. A node enrolled by code accepts one initial lock from its owner's device over the tunnel within 30 minutes (`Connector::lock_node` / `ConnectClient.lockNode`).
 4. `node_lock` reads a node's lock (whether it is locked, key fingerprints) through the tunnel; `change_node_lock` rotates, adds or removes keys with a request signed by a current lock key.
 
 From the command line: `palveni-connect-cli lock keygen`, `lock sign --key lock.key --device <device key>`, `lock add <certificate>`, `lock status <node>`, `lock set <node> --lock-key <key>` and `lock change <node> --key lock.key --lock-key <key>`.
@@ -206,6 +261,8 @@ To build one yourself: `docker build --target connect -t palveni-connect .` (or 
 
 Examples live in [`deploy/`](deploy): `compose.yaml`, `connect.toml`, `edge.toml`, `node.toml`.
 
+**Read-only control server containers.** Keep the persistent `/data` volume and the temporary `/tmp` mount for `connect` in [`deploy/compose.yaml`](deploy/compose.yaml). For an older Compose file, add `tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=8388608,mode=1777"]` under the `connect` service and recreate that service with the same project and volume. This gives SQLite room for temporary journals on images that need them when deleting accounts with nodes or pending pairings.
+
 ```sh
 # Control server (relays need a real TLS certificate in deploy/certs)
 docker compose -f deploy/compose.yaml up -d connect
@@ -215,10 +272,9 @@ docker compose -f deploy/compose.yaml exec connect palveni-connect console
 # Edge relay in another region (token from `palveni-connect edge invite east-1 --region east`)
 PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
 
-# Home node on a NAS (key created in an app, or with `palveni-connect-cli enroll-key`),
-# locked from its first start with the owner's lock key (the app shows both)
-PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<lock public key> \
-  docker compose -f deploy/compose.yaml --profile node up -d node
+# Home node. Edit deploy/node.toml first and list only the services you want
+docker compose -f deploy/compose.yaml --profile node up -d node
+docker compose -f deploy/compose.yaml exec node paln  # press c on Account for a code
 ```
 
 | Port | Protocol | Purpose |
@@ -237,10 +293,9 @@ The relay ports can be changed in the configuration (the relay URL carries the H
 
 ### Several entries
 
-One control server can have more than one address: when some networks cannot reach the main one, put a reverse proxy elsewhere that forwards to it. Behind every entry is the same server with the same signing key, and nodes and apps check that key, so the entry used does not matter.
-
-- **Apps**: pass the other entries with `ConnectClient.withAlternates` (in Swift, `ConnectClient.restore(controlURL:alternateURLs:keychain:)`). When the main address cannot be reached the client moves to the next one and uses the one that answered first from then on. It moves only when no connection was made, so nothing is sent twice; the session goes along, so list only entries of the same server.
-- **Home nodes**: `control_url` may be any entry; `server_key` stays the same.
+- **Default service.** Enter only `https://connect.palveni.com`. Apps and home nodes probe `/v1/info` at built-in entries and use the first responder with the pinned signing key. They probe again after a network change. Keep the canonical address and the original enrollment.
+- **Self-hosted service.** Only supplied addresses are used. Apps can specify trusted alternates for the same control server with `ConnectClient.withAlternates` (Swift `ConnectClient.restore(controlURL:alternateURLs:keychain:)`). Alternates receive the session. Reads and requests for fresh grants can retry on some network failures. Writes that may have reached the server are never replayed automatically. A home node's `control_url` must match its enrollment.
+- **Backup signaling.** Separately, when the server lists at least two signal relays and the node uses signaling, it can maintain a second signal connection. If dialing fails, the app can request a fresh grant and try the backup. This gives no additional data relay access and takes no extra concurrency slot.
 - **Proxies in a chain**: each hop passes `X-Forwarded-For` along, and the outermost one overwrites it with the real client address (never keeping what the client sent). List those proxies in `trusted_proxies` under `[api]` on the control server, so sign-in and other limits count the real client, and short node codes are checked against the client's network.
 
 ### Joining by code
@@ -256,6 +311,7 @@ One control server can have more than one address: when some networks cannot rea
 
 - **On the node's network** the first 8 symbols are enough: the phone reaches the control server from the same public IPv4 address as the node, or from the same IPv6 /64.
 - **From anywhere else** the app needs all 16. The full code appears only in the node's own output; whoever types it first gets the node, so keep it to yourself.
+- **On the website**, use all 16 characters on any network. Select the owner account in **My family** first. To use an existing node in another app, [send a sharing invitation](#invite-another-app-or-family-member).
 - **For a node you are not near**, an enrollment key (`pck_…`, created in an app or with `palveni-connect-cli enroll-key`) is still the better way: nobody needs to read a code off the node, and the setup command can lock the node from its first start.
 
 Case, spaces and dashes do not matter. A short code typed on another network is refused with 403 `different_network` (`ClientError::DifferentNetwork`; in Swift `ConnectError.DifferentNetwork`), a wrong or expired code with 404. A code that already added its node returns that node again to the same account (a retried request) and answers any other account with 409 `code_used` (`ClientError::CodeUsed`, `ConnectError.CodeUsed`): someone else got there first. The node prints the account it joined; if that is not yours, delete `node.key` and `node.json` from its data directory and enroll it again. Every attempt, short or full, counts against the same limits: per account, per address and across all accounts.
@@ -266,7 +322,7 @@ Older nodes print the 16 symbols as they receive them; typed in full, they work 
 
 ## Home node
 
-The home node, `palveni-node`, runs next to the services it offers: on a NAS, a home server, a Mac or in a container. It only forwards tunnels to the services you list, and the services' own sign-in still applies.
+Install `palveni-node` on one always-on machine that can reach your services. Pick the package for your platform from [Releases](https://github.com/chenqi92/palveni-connect/releases). When upgrading an existing node, keep its configuration and data directory. Check the owner, node ID and service list after the upgrade, then [share with another app or family member](#manage-an-existing-node-on-the-website).
 
 <p align="center">
   <img src="assets/screenshots/paln-overview.svg" alt="paln: overview" width="49%">
@@ -279,11 +335,12 @@ The home node, `palveni-node`, runs next to the services it offers: on a NAS, a 
 | fnOS | `palveninode_<version>_<x86\|arm>.fpk`, App Center › Manual install | desktop icon (fnOS sign-in, administrators only), `sudo paln` over SSH |
 | UGREEN and other NAS with Docker | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272` (setup code in the container log), `docker exec -it palveni-node paln` |
 | Linux | `palveni-node-<version>-linux-<arch>.tar.gz` (static, any distribution) | `sudo paln`; the web page when opened |
-| macOS 13+ | `palveni-node-<version>-macos-universal.tar.gz` | `paln`, `http://127.0.0.1:7272` |
+| macOS 13+ | desktop `palveni-node-<version>-macos-universal.dmg` or CLI `.tar.gz` | menu bar and window, or `paln` and the local web page |
+| Windows 10/11 x86_64 | `palveni-node-<version>-windows-x86_64-setup.exe` or portable `.zip` | open `PalveniNode.exe` for the window and system tray, or `palveni-node.exe` and `paln.exe` for the CLI |
 | Android 8.0+ (spare phone / TV box) | `palveni-node-<version>-android.apk` | Built-in app UI (overview, services, account, logs, local node lock & keep-alive center) |
 | Docker on a server | `palveni/palveni-node`, [`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`, or [`deploy/paln`](deploy/paln) on the host |
 
-A node that has not joined an account waits for it (it used to exit): `paln` and the web page show the code to enter in the app, or take a one-time key (`pck_…`). With `PALVENI_NODE_ENROLL_KEY` it joins at its first start, as before.
+A new node waits for you to display an enrollment code or enter a one-time key (`pck_…`) in `paln` or the management page. With `PALVENI_NODE_ENROLL_KEY` set, it joins on the first start. Continue with [Add your first node](#add-your-first-node).
 
 ### Synology DSM 7
 
@@ -303,7 +360,9 @@ The package runs as its own user (`run-as: package`), never as root. Its data st
 
 ### UGREEN, and any NAS with Docker
 
-In UGOS Pro: **Docker › Project › Create**, paste [`deploy/node-compose.yaml`](deploy/node-compose.yaml) (change the image version to the latest release), and deploy. The container log shows the web page's one-time setup code; open `http://<NAS>:7272`, set a password, join the account and add services. In a terminal: `docker exec -it palveni-node paln`. The same file works in Synology's Container Manager and on other NAS.
+1. In UGOS Pro, open **Docker › Project › Create** and paste [`deploy/node-compose.yaml`](deploy/node-compose.yaml). The template also works on Synology Container Manager and other Docker NAS devices. Before deploying, change the example image to a version that supports sharing approvals, e.g. `image: palveni/palveni-node:0.4.1`.
+2. Get the **web setup code** from the container log. Open `http://<NAS>:7272` on the LAN to set a password. On the Account page display the separate **node enrollment code**, follow [Add your first node](#add-your-first-node) and add services. You can also use `docker exec -it palveni-node paln`. Keep port 7272 off the public internet.
+3. To upgrade, update the image and redeploy the original project with its existing `/data` mount and control URL. Compare the node ID, owner, services and online status before and after with `docker exec palveni-node palveni-node status`.
 
 ### Linux
 
@@ -320,6 +379,8 @@ sudo paln
 The binary is static (musl): no glibc version to match. The systemd unit runs the node as its own user with a read-only system, no capabilities and a private data directory.
 
 ### macOS
+
+For the desktop app, open the `.dmg`, drag **Palveni Node** to Applications and run it. Open the window from the menu bar. To run before anyone signs in, choose the CLI installation below. Use one installation per node.
 
 ```sh
 tar xzf palveni-node-<version>-macos-universal.tar.gz && cd palveni-node-<version>-macos-universal
@@ -443,6 +504,19 @@ palveni-connect key                              # the grant signing key nodes p
 
 The commands open the database directly and work while the server runs; a running server notices changes within 15 seconds.
 
+### Relay usage and concurrency
+
+The operator enables data relaying. All nodes belonging to **one owner account** and all devices using those nodes share its allowance across apps, family members and regions. When limits are set, **My family** shows usage under the owner account.
+
+```sh
+palveni-connect user quota alice                                            # view usage and limits
+palveni-connect user quota alice --monthly-bytes 50000000000 --concurrent 3  # 50 GB, 3 grants
+palveni-connect user quota alice --concurrent none                          # remove just the concurrency limit
+```
+
+- Nodes estimate service data sent and received over the data relay each calendar month (UTC+8). Direct traffic is excluded. Each unexpired relay authorization for a node and client device pair occupies one slot. Renewals and changes of edge for that pair share the slot. Stopping playback may leave it occupied until the grant expires.
+- Omitted options keep their values. Use `none` to clear a limit or `0` to allow zero usage. Clearing the monthly limit also clears its usage counter. Update nodes and check that they sync before applying limits. If a limit is reached or a limited node can't report usage, new connections can still try a direct path.
+
 ### Accounts, channels and invite codes
 
 Registration is closed by default: nobody can create an account on their own. Accounts come from three places:
@@ -541,7 +615,7 @@ In Docker, bind `0.0.0.0:7271` inside the container and publish the port on the 
 - Every request carries a service token (`Authorization: Bearer pci_…`), created on the server with `internal-token create`, stored only as a SHA-256 hash, and revoked with `internal-token revoke`, which takes effect at once. Session, node and edge tokens do not work here, and service tokens work nowhere else.
 - Limits: request bodies up to 16 KiB, 10 seconds per request, 64 requests in flight, 600 requests per minute per token; an address that presents a bad token 30 times is refused until ten minutes after its first failure. JSON only, and no CORS: requests a browser marks (`Origin`, `Sec-Fetch-Mode`) are refused.
 - Every change goes to the audit log as `internal:<token label>`, followed by `/<id>` when the request sends `X-Palveni-Actor: <id>`, the website's own id for the person who made the change (ASCII letters, digits and `._-@:+`, at most 64 characters; anything else becomes `_`).
-- It reaches only accounts linked to an identity at a provider configured here (any other account answers 404, as an unknown one does), changes only their data-relay mode and whether they are disabled, and removes identities and accounts. Administrator accounts (refused with 403), registration and the web console stay on the server.
+- Account management covers accounts linked to configured identity providers. The family API also handles accounts whose owners explicitly delegated management. Administrator accounts, registration and the web console remain under server administration.
 
 **Endpoints.** `{provider}` is an `[[identity_provider]]` id; `{subject}` is the website's id for the person (the ticket's `sub`, percent-encoded); `{id}` is an account id (`u_…`).
 
@@ -566,6 +640,35 @@ curl -sS -X PATCH http://10.0.0.57:7271/internal/v1/identities/palveni-site/42 \
   -H "Content-Type: application/json" -d '{"dataRelayMode":"on"}'
 ```
 
+### Website management of home nodes
+
+On a self-hosted server, several apps can sign in as the same owner, register their own devices and select existing services. For per-device sharing across accounts, integrate your own website with the family API below. Primuse, Viozi and LineBy show **Link Website Account** only on the default service. Your site can directly manage ordinary accounts that sign in through it. Delegation from other accounts also requires a client supporting your site's pairing flow.
+
+We recommend upgrading the control server and home nodes together to 0.4.1 or later. Use the internal credentials above from the website backend. Append the paths below to `/internal/v1/family/{provider}/{subject}`. Use the returned Connect account ID for `{account}`. The website sign-in account (`direct: true`) appears automatically. A website identity can also manage up to 20 delegated app accounts. Each app account can delegate to one website identity at a time.
+
+| Website backend request | Purpose |
+|---|---|
+| `GET` the base path | List accounts, nodes, invitations, outgoing and received shares and relay usage |
+| `POST /claim` | Claim an app pairing code with `{"code":"…","displayName":"Alice"}`. Wait for confirmation in the original app |
+| `DELETE /{account}` | End delegation, keeping the account and shares. Excludes direct sign-in accounts |
+| `POST /{account}/enroll` | Add a new node with `{"code":"…"}` using the full 16-character enrollment code |
+| `POST /{account}/invites` | Send e.g. `{"kind":"app","nodeId":"…","services":["video"]}`. Use `member` for family. Select at least one existing service ID and optionally set `accessUntil` (Unix seconds). The one-time code is returned only on creation |
+| `POST /{account}/invites/{id}/approve` | After review, send `{}` for an unlocked node. For `approvalMode` of `node`, [approve locally](#approve-on-a-locked-node). For `unknown`, check the lock first |
+| `DELETE /{account}/invites/{id}` | Cancel an invitation or reject the request |
+| `DELETE /{account}/shares/{id}` | Revoke as owner or leave as recipient |
+
+Apps use their own sessions on the public API.
+
+- Create a pairing code with `POST /v1/family/invites` and `{"kind":"web"}`. After the site claims it, check the website user in the original app and send `{}` to `POST /v1/family/invites/{id}/approve`. This endpoint only confirms website pairing.
+- Recipients send `{"code":"…","deviceId":"…"}` to `POST /v1/family/claim`. Match the invitation ID in `claims` from `GET /v1/family?deviceId=…`. When `shareId` appears, refresh the nodes and pass the returned `certificates` to the client. Refresh certificates after restoring a session too.
+- The older `POST /v1/nodes/{id}/shares` grants account-wide access. Overwriting the same share through it clears per-device restrictions.
+
+### Access by app
+
+`app_channels` chooses a registration channel for new accounts only. To restrict an existing identity to specific apps, the website backend sends `{"enabled":true}` to `PUT /internal/v1/identities/{provider}/{subject}/apps/{app}`, optionally with `expiresAt` (Unix seconds). Send `{"enabled":false}` to disable that app.
+
+**After the first write, only explicitly enabled, unexpired apps can use this account.** Check that tickets carry the correct `app` claim and configure every app that should keep access. For both owned and shared nodes, grant issuance checks the sign-in identity, app and registered device. Ordinary self-hosted password accounts without this policy continue to work as before.
+
 ## What the server can see
 
 Palveni Connect is built so that whoever runs the control server (its owner included) or takes it over cannot read or reach people's data.
@@ -574,9 +677,10 @@ Palveni Connect is built so that whoever runs the control server (its owner incl
 |---|---|
 | usernames, password hashes, registration channels and invite codes (hashed) | anything carried by a tunnel: tunnels are end-to-end encrypted between app and node |
 | device names, platforms and public keys, of app installs and home nodes | the passwords of Navidrome, SMB, WebDAV or any other service |
-| node names, the ids, names and kinds of their services, and the relay each node homes on | where a service lives: its `target` address stays in `node.toml` on the node |
+| node names, service IDs, names, kinds and selected relays | service `target` addresses, kept in the node's configuration or service list |
 | shares: who may open which services of which node, until when | network addresses of home nodes, public or on the home network (older versions stored them; upgrading wipes them) |
-| audit entries, when devices were last seen, and totals for the consoles | lock keys and device certificates |
+| website delegations, requesting devices, public lock keys and certificates signed on locked nodes for shared devices | private node identity keys and the owner's private lock keys |
+| audit entries, last seen times, relay usage and limits | media files and library contents |
 
 Like every server, the control server and the relays see the address a connection comes from while it is open. They use it for rate limits in memory and do not store it, and logs at the default level name devices and nodes by key, never by IP address. One exception keeps no address either: while a node's code waits for approval (10 minutes at most), the database holds a hash of the node's network, keyed with a secret that exists only in the server's memory, to check where a short code is typed; it is erased when the code is approved.
 
@@ -584,7 +688,7 @@ Like every server, the control server and the relays see the address a connectio
 
 **With the node lock**, a node also requires a certificate from a lock key that only its owner holds. The control server can still withhold or revoke access, but it can no longer grant any. Apps can lock every node by default (see [Locked nodes](#using-it-from-another-project)):
 
-- **at enrollment**: the setup command the app shows carries the lock's public key (`PALVENI_NODE_LOCK_KEYS`) next to the enrollment key, so the node is locked from its first start and the control server never takes part;
+- **At enrollment.** Set `PALVENI_NODE_LOCK_KEYS` locally on the new node with public lock keys only. Check that the owner's devices can present certificates first. You'll need the corresponding private key to approve sharing requests later.
 - **on first use**: a node that enrolled with the code it showed accepts one lock over the tunnel from a device the grant names as the owner's, within 30 minutes of enrolling. For those minutes this trusts the control server to say who the owner is; after the lock is set, nothing the server signs changes it;
 - **afterwards**: only a request signed by a current lock key changes the lock, or local access to the node (`palveni-node lock set`, or `palveni-node lock reset` when the keys are lost).
 
@@ -594,8 +698,8 @@ Many people share one control server and its relays. None of them can reach anot
 
 - **Relays forward only end-to-end encrypted packets.** Tunnels are QUIC between the app and the node; a relay sees ciphertext addressed to an endpoint key and holds no key that could open it.
 - **Endpoints authenticate to relays with their own keys.** Every connection to a relay starts with the endpoint proving that it holds the key it claims. A relay hands packets for a key only to the connection that proved it, and marks everything a connection sends with that connection's key, so nobody can receive another person's traffic or send in their name; anything else pushed into a tunnel fails its encryption.
-- **Accounts cannot see each other's nodes.** A node belongs to one account. Another account reaches it only through a share: only the shared services, only until the share ends. Nodes an account may not reach and nodes that do not exist both answer 404.
-- **The node lock keeps even the operator out.** A locked node also requires a device certificate from its owner's lock key, which never reaches the server (see [What the server can see](#what-the-server-can-see)).
+- **Each node has one owner account.** Other accounts can access only the services shared with them. Devices approved through family invitations have individual scopes and deadlines.
+- **Locked nodes also check device certificates.** The owner signs locally with a trusted private lock key. The control server can deliver the certificate to the approved device. The private key stays local (see [What the server can see](#what-the-server-can-see)).
 - **The data relay runs best on separate edge hosts.** An edge holds no database and no signing key, only its own token, and asks the control server whom to admit; a lost edge host gives away neither accounts nor the power to grant access.
 - **Per-connection rate limits keep one user from starving others.** The signal relay allows 8 KiB/s per connection and the data relay 50 Mbit/s by default; a relay keeps only the newest connection of each endpoint, so parallel connections do not multiply the allowance.
 
@@ -616,8 +720,8 @@ Node lock in practice (apps do the same through the SDK):
 palveni-connect-cli lock keygen --out ~/palveni-lock.key        # on your own computer
 palveni-connect-cli lock sign --key ~/palveni-lock.key --device <device key> --days 365
 
-# a new node, locked from its first start
-PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<lock public key> palveni-node run
+# Set ENROLL_KEY locally to the one-time key and LOCK_PUBLIC_KEY to the public key printed by keygen
+PALVENI_NODE_ENROLL_KEY="${ENROLL_KEY:?}" PALVENI_NODE_LOCK_KEYS="${LOCK_PUBLIC_KEY:?}" palveni-node run
 # a node that enrolled with its code, within 30 minutes (as its owner)
 palveni-connect-cli lock set <node id> --lock-key <lock public key>
 # rotate, add or remove keys, signed with a current one
@@ -633,216 +737,201 @@ The node keeps its lock in `lock.json` in its data directory. `[lock] keys` in `
 
 ## Install with an AI assistant
 
-Pick the prompt that fits and copy it into an AI assistant that can run commands on that machine (for example over SSH). Each prompt has it ask for what it needs before changing anything.
+Copy one complete prompt. A chat assistant can guide you through sharing. For installation or host checks, use an assistant with access to the target machine. Keep passwords, enrollment keys, one-time codes, QR codes and private keys on your own devices.
 
 | What you want | Prompt |
 |---|---|
-| Reach the services at home from the app when you are out, using the control server we run, `connect.palveni.com` | A. Home node (connect.palveni.com) |
-| A home node that uses a control server you run yourself | B. Home node (your own control server) |
-| Run your own control server: accounts and the signal relay, optionally the data relay and the web console | C. Control server |
-| Add a relay in another region to an existing control server | D. Edge relay |
+| Use an existing node with another app, device or family member | [Share an existing node](#share-an-existing-node) |
+| Set up your first node on the default server | [A. Home node](#a-home-node-connectpalvenicom) |
+| Connect a home node to your own control server | [B. Self-hosted setup](#b-home-node-your-own-control-server) |
+| Run your own control server for accounts and relays | [C. Control server](#c-control-server) |
+| Add a relay in another region | [D. Edge relay](#d-edge-relay) |
 
-Two things to keep apart:
+### Share an existing node
 
-- **A home node only forwards.** It needs no public IP and opens no inbound port (unless you choose to forward one UDP port to it on your router, which makes direct connections succeed more often). It has no data relay and no web console: whether data may travel over a relay is decided by the control server, per account.
-- **The data relay and the web console belong to the control server and edge relays**, and both are off by default. The data relay fits best on an edge relay; the web console is opened only when needed, and only through an SSH tunnel.
+````text
+Help me use an existing Palveni Connect home node with another app or family member.
+See “One node for several apps” at https://github.com/chenqi92/palveni-connect.
+Whenever I need to act on the website, in an app or at a terminal, tell me where to go and
+what success looks like. Wait for me to confirm before continuing.
 
-To use `connect.palveni.com`, sign in in the app first (for example with "Sign In with Primuse AI"), then install the node.
+1. Ask which control server I use, who owns the node, the target app and device, which services
+   to share and for how long. If I'm only receiving an invitation, start at step 4. If the app
+   is already signed in as the owner, refresh and link the source without inviting myself.
+2. If you have host access, identify the existing installation and configuration. Check online
+   status, lock and services with palveni-node status and palveni-node service list inside
+   the existing container or on the node. Only add a missing service after I confirm its name,
+   kind and host:port. Preserve the installation, enrollment, service IDs, control server, data
+   volume and lock. If you lack host access, guide me through the node UI.
+3. For the default server use My family at https://palveni.com/account?tab=connect.
+   If the owner is missing, guide me to Palveni Connect > Node Sharing > Link Website Account
+   in the owner's app. I'll enter the code under Link app on the site, check the account and
+   choose Confirm Pairing on the original device within 5 minutes.
+   On the node card, choose Share, select services, Another app or Family member, and a duration.
+   Have me create the invitation. A new approval for this device replaces its permissions, so
+   check which services to keep. For a custom server, check for its own management site first.
+4. Guide me to sign in to the receiving account on the same server in the target app, open
+   Node Sharing, enter the full invitation code privately and choose Request Access. Skip Add Node.
+   Invite each device separately. Complete approval before expiry, up to 5 minutes for Another app
+   or 24 hours for Family member.
+5. Have the owner check the account, app, fingerprint on the requesting device, services and
+   expiry. The owner approves on the website for an unlocked node. For a locked node, review
+   palveni-node sharing list locally. Guide the owner to run
+   palveni-node sharing approve <invitation-ID> --key <existing-local-lock-private-key-file>
+   and type the fingerprint personally. If lock status is unknown, check the version and sync.
+   Stop if the key is unavailable or the fingerprints differ. Keep the lock in place.
+6. Have me refresh on the receiving device, verify access, add or link the source, sign in to
+   the underlying service and test playback or reading from outside the LAN. Explain how to
+   revoke or leave the share. Report completed checks and anything still unverified.
+
+Never request or repeat passwords, tokens, private keys, codes or QR images in chat.
+Leave pairing confirmation, invitation delivery and approvals to me.
+````
 
 ### A. Home node (connect.palveni.com)
 
 ````text
-Please install the Palveni Connect home node (https://github.com/chenqi92/palveni-connect) on this
-NAS (or Linux machine that stays on at home) with Docker, connected to the control server
-https://connect.palveni.com. Follow these rules:
-- Ask me first, do not guess:
-  1. which services the app should reach, with their addresses and kinds (for example Navidrome at
-     127.0.0.1:4533 is http, SMB at 192.168.1.10:445 is smb, Jellyfin at 127.0.0.1:8096 is http;
-     kinds are http, https, smb, webdav, subsonic, tcp);
-  2. the node's name;
-  3. how it joins: with a one-time join key from the app (Settings > Palveni Connect > Add Node >
-     create a join key; it starts with pck_; best when I am not near the node), or with the code
-     the node shows in its log, which I then enter in the app;
-  4. whether to lock the node from its first start (needs the lock public key the app shows);
-  5. whether my router can forward one UDP port to this machine (direct connections from outside
-     then succeed more often).
-- Never print the join key or any other secret into the chat; pass the join key only as an
-  environment variable on the first start.
-- Leave the node's web page off (it is off by default) unless I ask for it; to see the node's state
-  or its code, use docker exec -it <container> paln, or the log.
-- The node forwards only the services I list. Open no inbound port except the UDP port forward I
-  agreed to.
-- Show me every file before writing it; tell me before running commands that change the system or
-  the firewall.
+Help me install a Palveni Connect home node on my Docker NAS or always-on Linux machine.
+Repository https://github.com/chenqi92/palveni-connect, default server https://connect.palveni.com.
 
-Steps:
-1. Check that Docker works. Look up the latest version at
-   https://github.com/chenqi92/palveni-connect/releases and use the image
-   palveni/palveni-node:<version>, not latest.
-2. Open https://connect.palveni.com/v1/info and check that serverKey is
-   80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e; if it differs, stop and ask me.
-3. In a working directory, write node.toml (see deploy/node.toml in the repository):
-   control_url = "https://connect.palveni.com", data_dir = "/data", server_key = the value above,
-   name = the node's name; one [[service]] section per service (id, name, kind, target);
-   with the UDP port forward, add port = <that port>.
-4. Start the container: host network (--network host), read-only root filesystem, all capabilities
-   dropped, no-new-privileges, restart on boot; node.toml mounted read-only at
-   /etc/palveni-node/node.toml and a volume at /data. With a join key, pass
-   PALVENI_NODE_ENROLL_KEY; to lock it, pass PALVENI_NODE_LOCK_KEYS=<lock public key>.
-5. Read the log: with a join key it should say it joined and is online; with a code, tell me the
-   code (valid for 10 minutes): the first 8 symbols if my phone is on the same network as this
-   machine, otherwise all 16. I enter it under Add Node in the app; then check that the log names
-   my account as the one the node joined (if it names another, stop and tell me) and that the
-   node is online. A node that joined with a code can be locked from the app within 30 minutes.
-6. Once joined, remove the join key from the start configuration (it works once), recreate the
-   container and check the node is still online.
-Finally, report what you changed, what you verified and what you could not finish.
+1. Check Docker and look for an existing node first. If installed, check its status and services,
+   then follow “Share an existing node” in the README. Preserve its container, enrollment, volume
+   and lock. Show me your plan and redacted configuration and wait for confirmation before changes.
+2. For a new installation, ask for the node name, owner app account and each app's services,
+   kinds and host:port reachable from the node. Examples include subsonic for Navidrome, http
+   for Jellyfin and webdav for books. Only add services I request. Guide me to Palveni Connect
+   in the owner's source list to turn on remote access or sign in. Enroll the node once.
+3. Pin palveni/palveni-node to a specific release (0.4.1 or later) from the repository's Releases.
+   Use deploy/node.toml and the node service in deploy/compose.yaml as references. Set
+   control_url = "https://connect.palveni.com", data_dir = "/data", name and
+   server_key = "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e".
+   Keep automatic routing and the canonical address. Stop on a key mismatch. Write one
+   [[service]] per service with id, name, kind and target.
+4. Use host networking, a read-only root filesystem, cap_drop ALL, no-new-privileges, automatic
+   restart, persistent /data and a read-only node.toml at /etc/palveni-node/node.toml.
+   Leave the web page off by default. Open no public ports and leave the router alone.
+   Before enabling a lock, check that the owner's devices have certificates and the owner can
+   sign locally. Only public lock keys go in PALVENI_NODE_LOCK_KEYS.
+5. Let me choose one enrollment method. For a code, guide me to run docker exec -it <container> paln
+   locally after startup and press c on Account. I enter the code in Add Node in the owner's app
+   within 10 minutes (first 8 characters on the same network, all 16 elsewhere). Alternatively,
+   Add node under the intended account in My family on the site always takes the full 16.
+   For a key, let me supply the owner's app-generated pck_ key locally as PALVENI_NODE_ENROLL_KEY
+   on the first start only. Then remove the variable, recreate with the same volume and check
+   the node ID is unchanged. Never request or show codes, passwords, tokens or private keys in chat.
+6. Use docker exec <container> palveni-node status to check owner, online status, lock and services.
+   Stop on an owner mismatch. Help me add or link a source and test it from outside the LAN.
+   For other apps or family use “Share an existing node” in the README for each device. Leave
+   pairing, fingerprint checks and approval on the site or locked node to me. Report verified
+   results separately from steps still awaiting confirmation.
 ````
 
 ### B. Home node (your own control server)
 
 ````text
-Please install the Palveni Connect home node (https://github.com/chenqi92/palveni-connect) on this
-NAS (or Linux machine that stays on at home) with Docker, connected to a control server I run.
-Follow these rules:
-- Ask me first, do not guess:
-  1. the control server's address (https://…) and its signing public key (64 hex characters,
-     printed by palveni-connect key on the control server);
-  2. which services the app should reach, with addresses and kinds (http, https, smb, webdav,
-     subsonic, tcp);
-  3. the node's name;
-  4. how it joins: a one-time join key from the app (starts with pck_; point the app's server
-     address at my control server first), a key from palveni-connect-cli enroll-key (either is
-     best when I am not near the node), or the code the node shows in its log, which I enter in
-     the app;
-  5. whether to lock the node from its first start (needs a lock public key);
-  6. whether my router can forward one UDP port to this machine.
-- Never print the join key or any other secret into the chat; pass the join key only as an
-  environment variable on the first start.
-- Leave the node's web page off (it is off by default) unless I ask for it; to see the node's state
-  or its code, use docker exec -it <container> paln, or the log.
-- The node forwards only the services I list. Open no inbound port except the UDP port forward I
-  agreed to.
-- Show me every file before writing it; tell me before running commands that change the system or
-  the firewall.
+Help me configure a Palveni Connect home node on my Docker NAS or Linux host for my own server.
+Use deploy/node.toml and deploy/compose.yaml at https://github.com/chenqi92/palveni-connect.
 
-Steps:
-1. Check that Docker works. Use the image palveni/palveni-node with the control server's version,
-   not latest.
-2. Open <control server>/v1/info and check that serverKey equals the signing key I gave you; if it
-   differs, stop and ask me.
-3. Write node.toml (see deploy/node.toml): control_url, data_dir = "/data", server_key, name, one
-   [[service]] per service; with the UDP port forward, add port.
-4. Start the container: host network, read-only root filesystem, all capabilities dropped,
-   no-new-privileges, restart on boot; node.toml read-only at /etc/palveni-node/node.toml, a volume
-   at /data; pass PALVENI_NODE_ENROLL_KEY and PALVENI_NODE_LOCK_KEYS as needed.
-5. Check the log says it joined and is online (with a code, tell me the code: the first 8 symbols
-   if my phone is on the same network as this machine, otherwise all 16; I enter it in the app,
-   and you check the log names my account).
-6. Once joined, remove the join key from the start configuration, recreate the container and check
-   it is still online.
-Finally, report what you changed, what you verified and what you could not finish.
+1. Check Docker and existing installations. Ask for my control server's HTTPS URL, version and
+   signing public key from palveni-connect key. Compare it with serverKey at /v1/info. Stop on
+   a mismatch or if the existing node uses another server. Preserve data and enrollment. For a
+   matching node only check status, services and sharing. Show redacted changes for approval first.
+2. For a new node ask for the owner, node name and service kinds and host:port for each app.
+   Guide me to select the custom server and sign in on the owner's app. Pin palveni/palveni-node
+   to the server's version. For per-device sharing verify both support the 0.4.1 approval flow.
+3. In node.toml set control_url, server_key, data_dir = "/data", name and one [[service]] per
+   approved service with id, name, kind and target. Use host networking, a read-only root,
+   cap_drop ALL, no-new-privileges, automatic restart, persistent /data and a read-only config
+   at /etc/palveni-node/node.toml. Leave the web page off by default. Open no public ports.
+   Only set PALVENI_NODE_LOCK_KEYS if I request a lock and owner devices can use certificates.
+   It takes public lock keys only.
+4. Guide me to run docker exec -it <container> paln locally, press c on Account and enter the
+   code in Add Node in the owner's app within 10 minutes (first 8 characters on the same network,
+   all 16 elsewhere). Alternatively I can supply PALVENI_NODE_ENROLL_KEY locally from the app
+   or palveni-connect-cli enroll-key for the first start only. Remove it after enrollment and
+   recreate with the same volume. Never request or show codes, passwords, tokens or private keys.
+5. Check owner, online status, lock and services with docker exec <container> palveni-node status.
+   Use the same server in every app. The owner can link services directly. For other accounts,
+   check that my own site can manage the owner account, invite there and request access
+   in Node Sharing in the recipient's app. Have the owner check the fingerprint and approve
+   on my site for unlocked nodes. For a locked node, guide the owner to run palveni-node sharing list,
+   then palveni-node sharing approve <invitation-ID> --key <local-lock-private-key-file>
+   and type the fingerprint personally. If integration is missing, explain what's needed. Don't switch to the
+   official site, expose the internal API or substitute an account-wide share.
+6. Walk me through choosing each service, signing in and testing from outside the LAN. Report
+   changes, completed checks and remaining steps.
 ````
 
 ### C. Control server
 
 ````text
-Please install the Palveni Connect control server (https://github.com/chenqi92/palveni-connect),
-a self-hosted connectivity service, on this Linux server with Docker. Follow these rules:
-- Ask me first, do not guess:
-  1. the control server's public domain name and the e-mail for its TLS certificate;
-  2. registration: keep it closed (the default; only administrators create accounts), sign-up with
-     invite codes only, or open sign-up;
-  3. whether this server also runs the data relay (off by default; it fits better on an edge
-     relay), and if so the per-connection limit (50 Mbit/s by default);
-  4. whether I want the web console: off by default, opened on the server for 1 or 4 hours when
-     needed, reached only through an SSH tunnel;
-  5. whether my own website needs the internal API ([internal], on a private address only, open
-     only to the sources I name);
-  6. whether I want an edge relay or a home node set up later.
-- Never print secrets (passwords, tokens such as pcs_/pcn_/pce_/pcj_/pck_/pci_, private keys) into
-  the chat or into files other than the ones the service reads. Never disable TLS verification.
-- Unless I explicitly ask, keep the remote administration API and the web interface off
-  ([api] admin = false, web = false); if I ask for them, keep the API on 127.0.0.1 and reach it
-  through an SSH tunnel. Unless I ask, do not add an [internal] section; if I do, publish it only on
-  the private address I give and allow only the sources I give.
-- Show me every file before writing it; tell me before running commands that change the system,
-  the firewall or DNS.
+Please deploy the Palveni Connect control server on this Linux host with Docker Compose.
+Use deploy/compose.yaml and deploy/connect.toml at https://github.com/chenqi92/palveni-connect.
 
-Steps:
-1. Check that Docker and Docker Compose are installed and that TCP ports 80 (certificates and
-   captive-portal checks), 443, 3340, 3341 and UDP port 7842 are free; with the data relay also
-   TCP 3350 and 3351. Use the image palveni/palveni-connect:<version> (latest release at
-   https://github.com/chenqi92/palveni-connect/releases), not latest.
-2. Set up a working directory from the files in deploy/: connect.toml, compose.yaml and certs/.
-3. Get a TLS certificate for the domain (for example with certbot), put fullchain.pem and
-   privkey.pem in certs/ readable by UID 1000, and set up renewal that restarts the container.
-4. Fill in connect.toml: data_dir = "/data"; [api] bind = "0.0.0.0:7270" (published on the host's
-   127.0.0.1 only); the [relay.tls] certificate paths; [relay.signal] public_url =
-   "https://<domain>:3341"; add [relay.data] only if I want the data relay (public_url on 3351,
-   bytes_per_second as I answered).
-5. Put a TLS reverse proxy (Caddy or nginx) in front of 127.0.0.1:7270, serving https://<domain>.
-   If that proxy also holds port 80, send the single path /generate_204 to 127.0.0.1:3340, or the
-   app reports a captive portal. Then start it: docker compose up -d connect.
-6. Create the first administrator with
-   docker compose exec connect palveni-connect user add --admin <name>, letting me type the
-   password. Install deploy/palc on the host (sudo install -m 755 deploy/palc /usr/local/bin/palc)
-   so that typing palc opens the terminal console.
-7. Apply my answers to questions 2 to 4:
-   - registration: palveni-connect settings set --registration open|closed; for invite codes,
-     create a channel (palveni-connect channel add <name>) and issue codes
-     (palveni-connect channel invite <name> --uses 10 --days 30).
-   - data relay: palveni-connect settings set --data-relay true turns on the master switch; then
-     allow it per account or channel (palveni-connect user set <name> --data-relay on, or
-     channel set <name> --data-relay true).
-   - web console: when needed, palveni-connect settings set --web-console 1h opens it for an hour;
-     run ssh -L 7270:127.0.0.1:7270 <server> on my computer and open http://127.0.0.1:7270/admin.
-8. Verify: curl https://<domain>/v1/info returns the serverKey and the signal relay;
-   docker compose logs connect shows no errors. Print the signing public key with
-   docker compose exec connect palveni-connect key and remind me to keep it: home nodes and edge
-   relays need it.
-9. Remind me to back up the connect-data volume regularly (it holds the accounts and the signing
-   key).
-Finally, report what you changed, what you verified and what you could not finish, and tell me how
-to invite an edge relay (prompt D) and connect a home node (prompt B).
+1. Check existing installations, volumes, domain, DNS and reverse proxies. Ask for my certificate
+   email, registration policy, data relay preference, per-connection rate and owner limits.
+   Ask if I need the temporary web console, website integration or edge relays. Show me the plan
+   and redacted files before changing files, DNS or firewall settings. Back up existing deployments
+   first. Keep the original volume and signing key. Let me handle passwords, private keys, tokens
+   and codes locally. Keep them out of chat and redact logs.
+2. Check Docker and Compose. Pin palveni/palveni-connect to a specific version from Releases.
+   Check what uses TCP 80, 443, 3340, 3341 and UDP 7842 and verify reachability. Publish TCP 3350
+   and 3351 only for a data relay. Get a trusted TLS certificate. Make certs/fullchain.pem and
+   certs/privkey.pem readable by UID 1000 and arrange a container restart on renewal.
+3. Keep the read-only root, connect-data:/data and the connect service's /tmp tmpfs for SQLite
+   temporary journals. In connect.toml set data_dir = "/data" and [api] bind = "0.0.0.0:7270"
+   inside the container. Publish only to host loopback. Set [relay.tls] certificate paths and
+   [relay.signal] public_url = "https://<domain>:3341". Add [relay.data] on 3351 if requested.
+   Its default per connection is 50 Mbit/s, adjustable with bytes_per_second.
+4. Reverse proxy HTTPS to 127.0.0.1:7270. Overwrite X-Forwarded-For at the outermost proxy,
+   set [api] client_ip_header and list only verified trusted_proxies for multiple hops. Forward
+   /generate_204 on port 80 to 127.0.0.1:3340. Keep admin and web false by default. Always exclude
+   /admin and /v1/admin and their subpaths from public access. For the web console, enable both
+   flags, use an SSH tunnel and open it temporarily with settings set --web-console 1h.
+5. Only configure an identity provider and [internal] for my own site if requested. Publish on a
+   private address, restrict sources and keep service tokens on the site backend. Family management
+   needs website integration with /internal/v1/family. Owners approve locked nodes locally.
+   Check all apps to keep before enabling per-app limits. app_channels only selects registration
+   channels. The first app policy write restricts unlisted apps, so ask before writing.
+6. Validate with docker compose config --quiet and run docker compose up -d connect. Prefix the
+   following server commands with docker compose exec connect palveni-connect. On a new deployment,
+   use user add --admin <name> and let me enter the password. Use a regular account for everyday
+   access. Use console for administration or install deploy/palc. Registration defaults to closed.
+   For invite-only registration keep it closed and use channel add and channel invite.
+   Only run settings set --registration open if I request public sign-up.
+7. If requested, enable the data relay with settings set --data-relay true and allow users with
+   user set <name> --data-relay on or channel set <channel> --data-relay true. Check user quota
+   <owner> first. Set --monthly-bytes <bytes> and --concurrent <grants> only as requested.
+   All nodes, apps and guests share the owner's allowance. Direct data does not count.
+8. Compare serverKey at https://<domain>/v1/info with the public key from the key command.
+   Check the signal relay list and redacted logs. Explain how to back up connect-data, enroll
+   a node and add an edge relay. Report what you verified and what remains untested.
 ````
 
 ### D. Edge relay
 
 ````text
-Please deploy a Palveni Connect edge relay (https://github.com/chenqi92/palveni-connect) on this
-Linux server with Docker, joined to a control server I already run. Follow these rules:
-- Ask me first, do not guess:
-  1. the control server's address (https://…);
-  2. this edge relay's name and region (for example east-1, east), its public domain name and the
-     e-mail for its TLS certificate;
-  3. whether it carries the data relay (edge relays are the best place for it), and if so the
-     per-connection limit (50 Mbit/s by default);
-  4. the one-time join token (starts with pcj_): ask me to create it on the control server with
-     palveni-connect edge invite <name> --region <region> (or press i on the Edge relays page in
-     palc).
-- Never print the join token or any other secret into the chat; pass the join token only as an
-  environment variable on the first start.
-- Show me every file before writing it; tell me before running commands that change the system or
-  the firewall.
+Please add a regional Palveni Connect edge relay to my existing control server on this Docker
+Linux host. Use deploy/compose.yaml and deploy/edge.toml at https://github.com/chenqi92/palveni-connect.
 
-Steps:
-1. Check that TCP 80 (certificates), 3340, 3341 and UDP 7842 are free and open to the internet
-   (7842 is the clients' default; keep it); with the data relay also TCP 3350 and 3351. Use the
-   image palveni/palveni-connect:<version>, the control server's version.
-2. Get a TLS certificate for the domain into certs/, readable by UID 1000, with renewal that
-   restarts the container.
-3. Write edge.toml from deploy/edge.toml: control_url, [relay.tls], [relay.signal] public_url =
-   "https://<domain>:3341"; with the data relay add [relay.data] (public_url on 3351,
-   bytes_per_second as I answered), otherwise remove that section.
-4. Start it like the edge service in deploy/compose.yaml (command
-   relay --edge-config /etc/palveni-connect/edge.toml), passing PALVENI_EDGE_JOIN_TOKEN on the
-   first start. If a reverse proxy holds port 80 here, send /generate_204 to 127.0.0.1:3340.
-5. Once joined, remove the join token from the start configuration and recreate the container.
-6. Verify: the Edge relays page in palc on the control server shows it online with heartbeats;
-   curl <control server>/v1/info lists its address among the relays. Remind me that the data relay
-   is used only after the master switch is on and accounts are allowed on the control server.
-Finally, report what you changed, what you verified and what you could not finish.
+1. Check existing installations. Ask for the control server's HTTPS URL and version, edge name,
+   region, domain, certificate email and whether to offer data relay at a specified rate.
+   Show redacted settings for confirmation first. Never request, print or log tokens or private keys.
+2. Match the palveni/palveni-connect image to the control server version. Check TCP 80, 3340, 3341
+   and UDP 7842. Publish TCP 3350 and 3351 only for a data relay. Get a trusted TLS certificate
+   readable by UID 1000 and restart the container on renewal.
+3. In edge.toml set control_url, [relay.tls] and [relay.signal] public_url = "https://<domain>:3341".
+   If requested set [relay.data] on 3351 and bytes_per_second (50 Mbit/s by default).
+   If a proxy owns port 80, forward /generate_204 to 127.0.0.1:3340.
+4. On first join only, have me run palveni-connect edge invite <name> --region <region> on the
+   control server and supply the pcj_ token locally on the edge as PALVENI_EDGE_JOIN_TOKEN.
+   Start the edge service with relay --edge-config /etc/palveni-connect/edge.toml. After joining,
+   remove the variable and recreate the container with the same edge-data volume.
+5. Check heartbeats in palc on the control server and relay addresses in /v1/info. With at least
+   two available signal relays, home nodes using signaling can maintain a standby connection
+   automatically. Keep one node and its original control URL. Data relaying still depends on
+   the server switch, owner access and quotas. Report changes and distinguish online checks
+   from actual failover tests.
 ````
 
 ## Development

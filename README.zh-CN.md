@@ -2,7 +2,7 @@
 
 # Palveni Connect
 
-**从自己的 App 访问家里的服务：网络允许时直连，必要时才中转；账号、分享和中转都由你自己部署。**
+**一台家庭节点就能让 Primuse、Viozi 和 LineBy 访问家里的服务。优先直连，必要时按权限中转。**
 
 [English](README.md) | 简体中文
 
@@ -18,15 +18,16 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - **点对点优先**：网络允许时，App 和家庭节点基于 QUIC（[iroh](https://github.com/n0-computer/iroh)）直接通信，中转只负责帮忙建立连接。
 - **中转要花带宽，所以默认关闭**：限速的"信令中转"常开，只用于建立连接。带宽足够播放媒体的"数据中转"要运营方打开，并给注册渠道或账号开额度才能用；它对每条连接也限速（默认 50 Mbit/s），一个人占不满整台中转的上行带宽。
 - **凭邀请码注册**：默认不开放注册。管理员建好注册渠道，把渠道的邀请码发出去；每个渠道有自己的账号上限和数据中转策略，单个账号还能另行设置。
-- **账号与按服务分享**：节点用节点上显示的代码（短码只在节点所在的网络里有效）或一次性密钥加入账号；分享到具体服务，可设到期；一个账号看不到、也连不上别人的节点。
+- **[一个节点供多个 App 使用](#一个节点供多个-app-使用)**。节点只加入一个主人账号。想给另一个 App 或家人用，在网站选服务和期限，按设备批准访问。已有节点可以[从网站关联开始](#让网站管理已有节点)，也可以[请 AI 协助](#用-ai-助手安装)。
 - **多地区边缘中转**：新中转用一次性令牌加入；每个端点实测到所有中转的延迟，自动挂在最近的那个上。
 - **用自家网站的账号**：已经在运营方网站上有账号的人，直接用那个账号登录；网站通过只在内网应答的内部接口查找、列出、预先建好、修改、删除这些账号（尤其是数据中转权限）。详见[来自其他网站的账号](#来自其他网站的账号)。
 - **服务端碰不到你的内容，也不知道你家在哪**：隧道端到端加密，控制端不保存家庭节点的任何网络地址。"节点锁"可以由 App 给每个新节点默认加上，加锁后节点只接受主人自己的密钥签过证书的设备，光有控制端也打不开节点。详见[服务端能看到什么](#服务端能看到什么)。
-- **默认没有网页前端**：管理在服务器本机的终端界面里进行，每个中转的实时数据都能看到。网页管理界面也有，但配置文件允许之后，还要在终端界面里临时开放 1 或 4 小时才会出现。
-- **看得见、管得了的家庭节点**：有群晖 DSM 和飞牛的安装包、给绿联等 NAS 的 Compose 模板、Linux 静态程序和 macOS 通用程序。每个节点都有终端界面 `paln`，还有可选的网页管理（只在本机和局域网能打开）；服务名随意起，中文也行，改了不用重启。详见[家庭节点](#家庭节点)。
+- **控制端网页控制台默认关闭**。管理员可在服务器终端查看中转和账号。启用网页配置后，还要临时开放 1 或 4 小时。普通用户在「我的家庭」管理共享，无需开启管理员控制台或节点的局域网网页。
+- **[安装家庭节点](#家庭节点)**。可用群晖、飞牛、绿联等 NAS，也可用 Linux、macOS、Windows 或 Android 设备。服务名支持中文，可随时添加和修改。
 
 ## 目录
 
+- [一个节点供多个 App 使用](#一个节点供多个-app-使用)
 - [界面截图](#界面截图)
 - [工作原理](#工作原理)
 - [架构](#架构)
@@ -41,6 +42,58 @@ Palveni Connect 是一个可以自己部署的小型连接服务，只做一件�
 - [安全模型](#安全模型)
 - [用 AI 助手安装](#用-ai-助手安装)
 - [开发](#开发)
+
+## 一个节点供多个 App 使用
+
+假设 Primuse 已经通过家里的 NAS 听歌，现在想用 Viozi 看 Jellyfin 里的电影、用 LineBy 读 WebDAV 里的书。**保留原节点和主人账号**，在原节点补上缺少的服务，再分别给两个 App 创建邀请。同一个 Apple 账户下的不同 App 也可能使用不同的 Connect 账号。如果目标 App 登录的就是节点主人账号，直接选择已有服务即可。
+
+下面以默认服务器 `https://connect.palveni.com` 为例。请使用带「节点共享」的 App 版本，家庭节点建议用 [0.4.1](https://github.com/chenqi92/palveni-connect/releases/tag/v0.4.1) 或更新版本。自建控制端的操作见[网站接入](#网站管理家庭节点)。
+
+### 首次添加节点
+
+1. 在 Primuse 的音乐源、Viozi 的媒体源或 LineBy 的书源页打开 **Palveni Connect**，选「开启远程访问」或登录已有账号。选定其中一个账号作为节点主人。
+2. 在家中常开的设备上[安装家庭节点](#家庭节点)。打开节点管理页的「账号」显示加入码，或在 `paln` 的「账号」页按 `c`。回到主人 App 点「添加节点」，10 分钟内输入代码。同一网络可输前 8 位，其他情况用完整 16 位。无屏设备也可在主人 App 的「添加节点」里生成一次性加入密钥（`pck_…`），1 小时内传给节点首次启动。两种方式任选其一。
+3. 在节点的「服务」页添加要用的服务，填写从节点能访问的地址和端口。比如 Jellyfin 和节点在同一台 NAS 上可填 `127.0.0.1:8096`，在另一台机器上就填那台机器的局域网地址和端口。确认 App 里的节点显示在线，服务列表正确。
+4. 点服务添加源，或在已有源的 **Palveni Connect** 设置中选节点和服务，按原来的方式登录媒体库或文件服务。只在主人账号下使用，到这里就完成了。
+
+### 让网站管理已有节点
+
+1. 登录 [Palveni 个人中心 › Palveni Connect](https://palveni.com/account?tab=connect)，按提示完成邮箱验证，打开 **我的家庭**。如果主人账号和节点已列出，直接[创建邀请](#邀请其他-app-或家人)。
+2. 在节点主人的 App 中打开 **Palveni Connect › 节点共享 › 关联网站账号**。把 16 位关联码填到网站的「关联 App」，回到生成代码的设备，核对网站账号后点「确认配对」。请在 5 分钟内完成。
+3. 刷新「我的家庭」，找到主人账号下的节点。一个网站账号可以管理多个 App 账号，逐个关联即可。关联只授予网站管理权限，节点归属和登录方式保持原样。若节点还没加入任何账号，也可在网站目标账号下点「添加节点」，此处必须输入节点的完整 16 位加入码。
+
+### 邀请其他 App 或家人
+
+1. **主人在网站发邀请。** 在「我的家庭」找到节点，点「共享」，只勾选对方需要的服务。自己用选「我的其他 App」，给家人用选「家庭成员」。选择 1、7、30 天或「直到撤销」，点「创建邀请」。 把一次性邀请码私下交给接收方，保留网站页面等待申请。
+2. **接收方在要使用的设备上申请。** 在目标 App 登录同一控制端上的另一个 Connect 账号，打开 **Palveni Connect › 节点共享**，输入网站生成的完整 16 位一次性邀请码，点「申请访问」。只接收邀请无需关联网站。保留「等待主人确认」页面，方便核对设备指纹。
+3. **主人核对并批准。** 回到网站刷新，核对申请账号、App、设备名、设备指纹、服务和期限。指纹要与申请设备上显示的一致。未锁定节点点「同意」并确认，已锁定节点按[本机审批步骤](#已锁定节点如何审批)操作。信息不符就拒绝。主人 App 里的「确认配对」只用于关联网站。
+4. **接收方验证。** 刷新「节点共享」，看到「已获准访问」后返回节点列表，选共享服务添加或绑定源，用该服务自己的账号登录。切到移动网络或其他外网再打开一次，确认实际能播放或阅读。
+
+**邀请码和访问期限分开计算。** 「我的其他 App」最多 5 分钟，「家庭成员」最多 24 小时，申请和批准都要在页面显示的截止时间前完成。每个码只能由一台设备使用。另一台设备要重新邀请和批准。给同一台设备调整范围时，新批准的服务和期限会替换它在该节点上的旧权限，请一次勾全仍要保留的服务。
+
+| 手里的代码 | 在哪里用 |
+|---|---|
+| 节点显示的加入码 | 主人 App 或网站的「添加节点」，只用于首次加入账号 |
+| 主人 App 生成的关联码 | 网站「关联 App」，然后回原设备确认 |
+| 网站「共享」生成的邀请码 | 接收方 App 的「节点共享 › 申请访问」 |
+| 管理员发的注册邀请码 | 注册 Connect 账号时填写，不能用来申请节点访问 |
+
+### 已锁定节点如何审批
+
+在节点本机用运行该节点的配置和数据目录执行。先列出申请，核对信息后，将示例中的 `fi_…` 换成**邀请 ID**，将路径换成节点已信任的锁公钥所对应的**锁私钥文件**。按提示手动输入申请设备上的指纹。
+
+```sh
+palveni-node sharing list
+palveni-node sharing approve fi_… --key /path/to/owner-lock.key
+```
+
+用 [NAS Compose 模板](deploy/node-compose.yaml) 时，第一条命令是 `docker exec -it palveni-node palveni-node sharing list`。审批也要加 `docker exec -it palveni-node` 前缀，`--key` 使用容器内可读的路径。仅在审批时按需只读挂载该文件。只有锁公钥、缺少对应私钥或没有节点命令行时，请联系持有密钥的节点管理员，保留原锁。网站提示锁状态未知时，先让节点升级、上线并同步，再刷新页面。
+
+### 管理共享和排查问题
+
+- **收回权限。** 主人可以取消未使用的邀请、拒绝申请，或对已生效的共享点「撤销访问」。接收方关联自己的网站账号后，可在「收到的共享」里点「退出共享」。撤销或退出会影响该账号在这份共享下的所有设备。「解除关联」只取消网站代管，已有共享仍然有效。
+- **看不到节点或服务。** 核对主人账号、目标 App 登录的控制端和申请设备。确认节点在线、服务已添加并被勾选。代码过期或已被使用时请主人重新邀请。登录的就是主人账号时，直接刷新节点列表即可。
+- **看得到却打不开。** 先核对服务地址、端口、协议和登录凭据，再检查本机是否获批、共享是否过期、该 App 是否有使用权限。邀请不会开通其他 App 的权限或数据中转。直连失败时还要看[节点主人的中转额度](#中转用量和并发限制)。
 
 ## 界面截图
 
@@ -66,7 +119,7 @@ sequenceDiagram
     Node->>Control: 同步：我的"家"中转、我的服务
     Node->>Relay: 保持连接（它的"家"）
     App->>Control: 申请访问节点 N 的服务 S
-    Control-->>App: 签名授权（10 分钟）+ 节点公钥和"家"中转
+    Control-->>App: 签名授权（最长 10 分钟）+ 节点公钥和可用中转
     App->>Relay: 经中转向节点 N 发起 QUIC 握手
     Relay->>Node: 转发密文
     App-->>Node: 在加密连接里互相告知地址
@@ -77,8 +130,8 @@ sequenceDiagram
 ```
 
 1. 每个 App 安装、每个家庭节点都有自己的 Ed25519 密钥，公钥就是它在网络上的地址。
-2. 家庭节点常驻连着自己的"家"中转，并告诉控制端是哪一个。节点从不上报自己的网络地址：控制端既不保存、也不下发你家在哪。
-3. App 要连某个节点时，先向控制端要一张**授权**：控制端签名、10 分钟有效，写明节点、App 自己的公钥、可用的服务，以及是否允许经中转传数据。
+2. 家庭节点向控制端同步可用的中转和服务列表。节点从不上报自己的网络地址。
+3. App 向控制端申请**授权**。控制端核对账号、App、设备和服务范围后签发，写明节点、设备公钥、可用服务及能否经中转传数据。授权最长 10 分钟，受共享和 App 权限的到期时间限制。
 4. App 先经中转连到节点，两端在这条端到端加密的连接里互相告知地址，然后同时向对方发包。两边的 NAT 都先看到了"出去"的流量，于是放行对方的回包。直连一建立，QUIC 立即切过去。
 5. 节点用加入时固定下来的控制端公钥离线验证授权，并核对授权里写的正是 QUIC 握手刚刚证明过的那把客户端密钥；之后每条流只转发到它指定的服务，而且只能是配置文件里列出的服务。
 6. 建立不了直连（例如两端都在严格的 NAT 后面）时，隧道留在中转上：走信令中转时节点拒绝传数据；节点主人有额度、走数据中转时按中转对每条连接的限速跑（默认 50 Mbit/s），足够播放媒体。
@@ -102,7 +155,7 @@ flowchart LR
         M["Navidrome / Jellyfin /<br/>SMB / WebDAV"]
         N --> M
     end
-    A["App<br/>Primuse、Viozi、Lineby"]
+    A["App<br/>Primuse、Viozi、LineBy"]
     A -- "HTTPS：登录、授权" --> C
     N -- "HTTPS：同步、撤销" --> C
     A <== "QUIC 隧道，端到端加密<br/>直连或经中转" ==> N
@@ -119,32 +172,32 @@ flowchart LR
 
 **两级中转**：
 
-- 信令中转接受所有已注册的端点，每条连接默认限速 8 KiB/s，够建连、远不够传音视频。
+- 信令中转每条连接默认限速 8 KiB/s，只用于建立连接。
 - 数据中转只接受有额度的账号（账号自己的，或所在注册渠道给的）；节点主人有额度时，被分享的人访问这个节点也能用，用的是节点主人的额度。数据中转还要运营方打开开关才生效。
 - 数据中转同样对每条连接限速，默认 50 Mbit/s（控制端和边缘中转都在 `[relay.data]` 里用 `bytes_per_second`、`burst_bytes` 调整，写 `"unlimited"` 则不限），几个用量大的人挤不掉其他人。
 - 授权里带一个 `relay` 标记。没有这个标记时，节点只在直连建立后才转发数据。
-- 有额度的节点只挂在数据中转上，并被挡在信令中转之外。
+- 节点可用数据中转时优先使用数据中转。用量和并发限制见[中转用量和并发限制](#中转用量和并发限制)。
 
 **边缘与选路**：
 
 - 边缘中转用一次性令牌加入一次（`palveni-connect edge invite`），之后每 10 秒心跳一次。中转目录只列出已启用、并且最近有心跳的边缘。
 - 端点实测到每个中转的延迟，挂在最近的那个上，并带迟滞避免来回切换。不在同一个地方的节点和手机会各自选离自己最近的中转，不需要按域名做就近解析。
-- App 可以配同一个控制端的多个地址（例如不同网络上的入口）。客户端会同时请求，用最先回应、且服务端密钥一致的那个。
+- 官方服务只需配置一个地址，App 和节点会[自动选择入口](#多个入口)。信令中转有备用路径时，建连失败可改走备用信令。
 
 **账号与隔离**：
 
 - 节点加入账号有两种方式：代码方式是节点显示 `KX7M-4QPD-9WTH-C3NB`，主人在已登录的 App 里输入，节点永远见不到密码；无界面的安装用一次性密钥。和节点在同一网络里输入前 8 位就够了；在别处要输入全部 16 位，所以猜中短码也不能从远处收走别人的节点（见[用代码加入](#用代码加入)）。
 - 注册设备和节点都要对一次性挑战签名。
 - 分享到具体服务，可设到期。撤销分享、删除设备、停用或注销账号都会产生撤销记录，节点在一次同步（15 秒）内收到并断开正在用的隧道。
-- 无权访问和不存在一律返回 404。各类令牌前缀不同、分表保存、只存哈希。
+- 节点不存在或账号没有该节点的访问权时返回 404。App 权限过期或会话和设备所属 App 不符时，申请授权可能返回 403。各类令牌前缀不同、分表保存、只存哈希。
 
 ## 关联项目
 
 | 项目 | 是什么 | 如何使用 Palveni Connect |
 |---|---|---|
 | [Primuse](https://github.com/chenqi92/primuse) | iOS、macOS、Apple TV 音乐播放器，支持 NAS、媒体服务器、网盘、WebDAV 等音乐源 | 每个源多一种"远程访问方式"：经家庭节点访问家里的 Navidrome、Jellyfin、SMB、WebDAV |
-| Viozi | 视频播放器（开发中） | 同样的远程访问方式，用于家里的视频库；最依赖直连和数据中转额度 |
-| Lineby | 阅读 App（开发中） | 用同一个客户端库访问家里的书库服务 |
+| Viozi | 视频播放器 | 通过家庭节点访问家里的 Jellyfin 等媒体库 |
+| LineBy | 阅读 App | 经同一个家庭节点访问书库服务 |
 | Palveni Server | 自部署媒体服务器 | 密钥文件格式相同（`palveni-ed25519-secret-v1:`），但不要两边共用同一个密钥文件 |
 | [iroh](https://github.com/n0-computer/iroh) | 支持直连、中转、多路径的 QUIC 传输库 | 底层传输；Palveni Connect 在它之上加了账号、授权、分享、两级中转和边缘 |
 
@@ -155,7 +208,7 @@ flowchart LR
 1. **配置**：在源编辑页的远程访问里加一项"Palveni Connect"，只保存节点 id 和服务 id（例如节点"家里 NAS"、服务 `navidrome`）。真实的目标地址留在节点上。
 2. **运行时**：打开隧道，把服务转发到本机回环端口，再把现有客户端代码指向 `http://127.0.0.1:<端口>`。联网代码不用改别的。
 3. **选路**：在家时仍然优先局域网地址，出门才走隧道。`Tunnel::path()` 能告诉你当前是直连还是中转，走中转时 App 可以降低码率。
-4. **身份**：每个 App 安装生成一把密钥，放进钥匙串，每个账号注册一次（`ControlApi::register_device`）。
+4. **设备和共享**。每个 App 安装生成一把密钥，放进钥匙串。登录后在当前会话注册该设备（`ControlApi::register_device`），再获取本机可用的节点。跨 App 共享按[家庭管理接口](#网站管理家庭节点)申请，避免跨 App 复用设备 ID、会话或密钥。
 
 ```toml
 # Cargo.toml
@@ -178,7 +231,9 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
     let connector =
         Connector::bind(identity, api.clone(), &device.id, &info.relays, ConnectorOptions::default())
             .await?;
-    let node = api.nodes().await?.into_iter().next().expect("一个节点");
+    let node = api.nodes().await?.into_iter()
+        .find(|node| node.services.iter().any(|s| s.id == "navidrome"))
+        .expect("当前设备可用的 Navidrome 服务");
     let tunnel = connector
         .open(&node.id, Some(ServiceScope::only(["navidrome"])))
         .await?;
@@ -198,7 +253,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 - App 以远程包的方式引用，固定到某个发布版本；SwiftPM 会下载那个版本附带的 XCFramework：
 
   ```swift
-  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.2.1")
+  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.1")
   ```
 
 - tvOS 模拟器的切片只有 arm64：Rust 没有 x86_64 tvOS 模拟器的预编译标准库。tvOS App 的目标（以及挂在它上面的测试目标）要设 `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`，否则面向通用 tvOS 模拟器的构建会链接失败。真机和 iOS 模拟器不受影响。
@@ -206,8 +261,8 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 **节点锁**：上了锁的节点只接受带着主人锁密钥签发的证书的设备，所以 App 应当默认给每个节点上锁：
 
 1. 为主人生成一次锁密钥（`lock::generate_lock_key`；Apple 平台用 `DeviceKeychain.lockKeyCreatingIfNeeded()`，存在 iCloud 钥匙串里，主人的所有设备都能拿到）。它永远不发给控制端。
-2. 用它给主人的每台设备签证书（`lock::certify_device`、`signDeviceCertificate`，或 `ConnectClient.certifyThisDevice(with:label:)`），并用 `set_certificates` 带上。要把上锁的节点分享给别人，就给对方的设备公钥也签一张。
-3. 新节点生来就上锁：App 生成加入密钥时，给出的部署命令里同时带上 `PALVENI_NODE_ENROLL_KEY` 和 `PALVENI_NODE_LOCK_KEYS=<锁公钥>`。用节点上显示的代码加入的节点，则在加入后 30 分钟内，接受主人设备经隧道设一次锁：`Connector::lock_node` / `ConnectClient.lockNode`。
+2. 给主人的每台设备签证书（`lock::certify_device`、`signDeviceCertificate` 或 `ConnectClient.certifyThisDevice(with:label:)`），用 `set_certificates` 带上。已锁节点的共享设备由主人在[节点本机审批](#已锁定节点如何审批)时签发限定范围的证书。
+3. 如果要让新节点首次启动就上锁，把 `PALVENI_NODE_ENROLL_KEY` 和 `PALVENI_NODE_LOCK_KEYS=<锁公钥>` 一起交给节点。用代码加入的节点在加入后 30 分钟内允许主人设备经隧道设一次锁（`Connector::lock_node` / `ConnectClient.lockNode`）。
 4. `node_lock` 经隧道读取节点的锁状态（是否上锁、各锁密钥的指纹）；`change_node_lock` 用当前锁密钥签名，轮换、增加或删除锁密钥。
 
 命令行对应：`palveni-connect-cli lock keygen`、`lock sign --key lock.key --device <设备公钥>`、`lock add <证书>`、`lock status <节点>`、`lock set <节点> --lock-key <公钥>`、`lock change <节点> --key lock.key --lock-key <公钥>`。
@@ -225,6 +280,8 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 
 示例在 [`deploy/`](deploy)：`compose.yaml`、`connect.toml`、`edge.toml`、`node.toml`。
 
+**只读控制端容器。** 保留 [`deploy/compose.yaml`](deploy/compose.yaml) 中 `connect` 的 `/data` 持久卷和 `/tmp` 临时挂载。旧版 Compose 可在 `connect` 服务下补上 `tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=8388608,mode=1777"]`，用原项目和原卷重新创建该服务。这样需要写临时日志的 SQLite 镜像在注销带节点或待配对邀请的账号时也有可写空间。
+
 ```sh
 # 控制端（中转需要正式 TLS 证书，放在 deploy/certs）
 docker compose -f deploy/compose.yaml up -d connect
@@ -234,10 +291,9 @@ docker compose -f deploy/compose.yaml exec connect palveni-connect console
 # 其他地区的边缘中转（令牌来自 `palveni-connect edge invite east-1 --region east`）
 PALVENI_EDGE_JOIN_TOKEN=pcj_... docker compose -f deploy/compose.yaml --profile edge up -d edge
 
-# NAS 上的家庭节点（加入密钥在 App 里生成，或用 `palveni-connect-cli enroll-key`），
-# 第一次启动就用主人的锁密钥上锁（App 会把两者一起给出）
-PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
-  docker compose -f deploy/compose.yaml --profile node up -d node
+# 家庭节点。先编辑 deploy/node.toml，只保留要提供的服务
+docker compose -f deploy/compose.yaml --profile node up -d node
+docker compose -f deploy/compose.yaml exec node paln  # 账号页按 c 显示加入码
 ```
 
 | 端口 | 协议 | 用途 |
@@ -256,10 +312,9 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 
 ### 多个入口
 
-同一个控制端可以有不止一个入口地址：例如某些网络里连不上主地址，就在另一处放一个反向代理转给它。入口背后是同一个控制端、同一把签名密钥，节点和 App 认的是这把密钥，所以换入口不影响身份。
-
-- **App**：用 `ConnectClient.withAlternates`（Swift 里是 `ConnectClient.restore(controlURL:alternateURLs:keychain:)`）给出备用入口。主地址连不上时自动换下一个，之后先用能用的那个。只有连接都没建立时才换，所以请求不会重复发送；会话也会带到备用入口，所以只列同一个控制端的地址。
-- **家庭节点**：`control_url` 写哪个入口都可以，`server_key` 不变。
+- **官方服务**只填 `https://connect.palveni.com`。App 和家庭节点会探测内置入口的 `/v1/info`，选择先响应且签名公钥匹配的入口，切换网络后重新探测。无需手工更换域名或重新绑定节点。
+- **自建服务**只使用自行指定的地址。App 可以通过 `ConnectClient.withAlternates`（Swift 为 `ConnectClient.restore(controlURL:alternateURLs:keychain:)`）配置同一控制端的可信备用入口。会话会带到备用入口。读取和获取新授权可在部分网络故障时重试，可能已送达的写入不会自动重放。家庭节点的 `control_url` 必须与加入时一致。
+- **备用信令**与控制端地址分开。控制端列出至少两个信令中转且节点走信令时，节点可维持第二条信令连接。客户端建连失败后可取新授权尝试备用中转。备用信令不会开通数据中转，也不消耗另一份并发名额。
 - **多层代理**：每一层都要传递 `X-Forwarded-For`，最外面一层用真实客户端地址覆盖它（不要沿用客户端自己带来的值）；再在控制端 `[api]` 里把这些代理的地址列进 `trusted_proxies`，登录等限速才按真实客户端计算，节点短码也才按客户端真实所在的网络核对。
 
 ### 用代码加入
@@ -275,6 +330,7 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 
 - **和节点在同一网络里**，输入前 8 位就够了：手机和节点从同一个公网 IPv4 地址、或同一个 IPv6 /64 网段访问控制端。
 - **在别处**，App 里要输入全部 16 位。完整代码只出现在节点自己的输出里，谁先输入谁就得到这个节点，所以不要给别人看。
+- **在网站添加节点**时，无论网络都用完整 16 位。请在「我的家庭」先选定主人账号。已有节点给其他 App 用时，改用[共享邀请](#邀请其他-app-或家人)。
 - **不在节点身边时**，仍然推荐用加入密钥（`pck_…`，在 App 里或用 `palveni-connect-cli enroll-key` 生成）：不需要从节点上读代码，部署命令还能让节点从第一次启动就上锁。
 
 大小写、空格、连字符都无所谓。在别的网络里输入短码，回答是 403 `different_network`（`ClientError::DifferentNetwork`，Swift 里是 `ConnectError.DifferentNetwork`）；代码不对或已过期是 404。已经用过的代码，同一个账号再输入（例如请求重试）会再返回那个节点，别的账号输入则回答 409 `code_used`（`ClientError::CodeUsed`、`ConnectError.CodeUsed`），说明已经有人抢先用过。节点会打印它加入的账号；如果不是你的，删掉数据目录里的 `node.key` 和 `node.json`，重新加入。每次尝试不论短码还是完整代码，都按同样的限速计数：按账号、按来源地址，以及所有账号合计。
@@ -285,7 +341,7 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 
 ## 家庭节点
 
-家庭节点 `palveni-node` 和它提供的服务放在一起：NAS、家里的服务器、Mac 或容器里都行。它只把隧道转发到你列出的服务，各服务自己的登录照旧。
+把 `palveni-node` 装在一台能访问目标服务的常开设备上。从 [Releases](https://github.com/chenqi92/palveni-connect/releases) 选择对应平台的安装包。已有节点升级前保留原配置和数据目录，升级后核对主人账号、节点 ID 和服务列表，再[给其他 App 或家人共享](#让网站管理已有节点)。
 
 <p align="center">
   <img src="assets/screenshots/paln-overview-zh.svg" alt="paln：概览" width="49%">
@@ -298,11 +354,12 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 | 飞牛 fnOS | `palveninode_<版本>_<x86\|arm>.fpk`，应用中心 › 手动安装 | 桌面图标（飞牛登录，仅管理员），SSH 里 `sudo paln` |
 | 绿联和其他装了 Docker 的 NAS | [`deploy/node-compose.yaml`](deploy/node-compose.yaml) | `http://<NAS>:7272`（设置码在容器日志里），`docker exec -it palveni-node paln` |
 | Linux | `palveni-node-<版本>-linux-<架构>.tar.gz`（静态链接，各发行版通用） | `sudo paln`；打开时的网页 |
-| macOS 13+ | `palveni-node-<版本>-macos-universal.tar.gz` | `paln`、`http://127.0.0.1:7272` |
+| macOS 13+ | 桌面版 `palveni-node-<版本>-macos-universal.dmg` 或命令行版 `.tar.gz` | 菜单栏和窗口，或 `paln` 与本机网页 |
+| Windows 10/11 x86_64 | `palveni-node-<版本>-windows-x86_64-setup.exe` 或便携版 `.zip` | 运行 `PalveniNode.exe` 打开窗口和系统托盘，命令行用 `palveni-node.exe`、`paln.exe` |
 | Android 8.0+（闲置手机 / 电视盒子） | `palveni-node-<版本>-android.apk` | 应用内图形界面（概览、服务、账号、日志、节点锁与后台保活中心） |
 | 服务器上的 Docker | `palveni/palveni-node`，[`deploy/compose.yaml`](deploy/compose.yaml) | `docker compose exec node paln`，或在主机上装 [`deploy/paln`](deploy/paln) |
 
-还没加入账号的节点会常驻等待（以前是直接退出）：`paln` 和网页上能显示在 App 里输入的代码，也能填一次性密钥（`pck_…`）。设了 `PALVENI_NODE_ENROLL_KEY` 的，和以前一样在第一次启动时加入。
+未加入账号的节点会等待你在 `paln` 或管理页显示加入码，也可输入一次性加入密钥（`pck_…`）。设置了 `PALVENI_NODE_ENROLL_KEY` 时，节点在第一次启动时直接加入。后续步骤见[首次添加节点](#首次添加节点)。
 
 ### 群晖 DSM 7
 
@@ -322,7 +379,9 @@ PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> \
 
 ### 绿联，以及任何装了 Docker 的 NAS
 
-UGOS Pro 里：**Docker › 项目 › 创建**，粘贴 [`deploy/node-compose.yaml`](deploy/node-compose.yaml)（镜像版本号改成最新的 Release），部署。容器日志里有网页管理的一次性设置码；打开 `http://<NAS>:7272`，设好密码，加入账号，添加服务。终端里：`docker exec -it palveni-node paln`。群晖的 Container Manager 和其他 NAS 也能用这个文件。
+1. 在 UGOS Pro 的 **Docker › 项目 › 创建** 粘贴 [`deploy/node-compose.yaml`](deploy/node-compose.yaml)。群晖 Container Manager 和其他 Docker NAS 也能使用此模板。部署前把示例镜像换成支持共享审批的版本，例如 `image: palveni/palveni-node:0.4.1`。
+2. 从容器日志获取**网页设置码**，在局域网打开 `http://<NAS>:7272` 设置密码。在「账号」页另行显示**节点加入码**，按[首次添加节点](#首次添加节点)完成绑定，再添加服务。也可用 `docker exec -it palveni-node paln`。不要将 7272 转发到公网。
+3. 已有项目只需在原项目更新镜像并重新部署，保留 `/data` 的原挂载和控制端地址。用 `docker exec palveni-node palveni-node status` 核对升级前后的节点 ID、主人、服务和在线状态。
 
 ### Linux
 
@@ -339,6 +398,8 @@ sudo paln
 二进制是静态链接的（musl），不挑系统的 glibc 版本。systemd 单元让节点以自己的用户运行：系统只读、不带任何 capability、数据目录私有。
 
 ### macOS
+
+桌面版打开 `.dmg`，将 **Palveni Node** 拖到「应用程序」并运行，在菜单栏打开节点窗口。若希望开机后无需登录就启动，可改用下面的命令行版。两种方式选一种即可。
 
 ```sh
 tar xzf palveni-node-<版本>-macos-universal.tar.gz && cd palveni-node-<版本>-macos-universal
@@ -462,6 +523,19 @@ palveni-connect key                              # 节点固定的授权签名�
 
 这些命令直接操作数据库，服务运行时也能用；运行中的服务在 15 秒内感知变化。
 
+### 中转用量和并发限制
+
+数据中转由运营方开通。所有节点及获准使用它们的设备共用**节点主人账号**的额度。不同 App、家人或边缘地区不会各得一份。配置了限额时，网站「我的家庭」在对应账号下显示用量。
+
+```sh
+palveni-connect user quota alice                                            # 查看用量和限制
+palveni-connect user quota alice --monthly-bytes 50000000000 --concurrent 3  # 50 GB，3 组授权
+palveni-connect user quota alice --concurrent none                          # 只取消并发限制
+```
+
+- 月流量按 UTC+8 自然月统计，由节点估算经数据中转收发的服务内容。直连流量不计入。并发按未过期的「节点 + 客户端设备」授权计数，同一组合续期或换中转只算一次，关闭播放后名额可能要等授权过期才释放。
+- 省略的选项保留原值，`none` 取消对应限制，`0` 表示可用额度为零。取消月流量限制会清除该用量记录。设置配额前请升级节点，确认能正常同步用量。达到上限或受限节点无法上报时，新连接仍可尝试直连。
+
 ### 账号、注册渠道与邀请码
 
 默认不开放注册，谁都不能自己建账号。账号有三个来源：
@@ -565,7 +639,7 @@ palveni-connect internal-token create palveni-site   # 只打印这一次：交�
 - 每个请求都要带服务令牌（`Authorization: Bearer pci_…`）：在服务器上用 `internal-token create` 生成，只存 SHA-256 哈希，用 `internal-token revoke` 作废后立即失效。会话、节点、边缘的令牌在这里都不能用，服务令牌在别处也不能用。
 - 限制：请求体最多 16 KiB，每个请求最多 10 秒，同时最多 64 个请求，每个令牌每分钟最多 600 个请求；一个地址出示 30 次错误令牌后会被拒绝，直到第一次出错满 10 分钟。只收发 JSON；没有 CORS，浏览器标记过的请求（带 `Origin`、`Sec-Fetch-Mode`）一律拒绝。
 - 每一次修改都写进审计记录，操作者记为 `internal:<令牌标签>`；请求带了 `X-Palveni-Actor: <编号>`（网站自己给操作人的编号）时，后面再加 `/<编号>`。编号只保留 ASCII 字母、数字和 `._-@:+`，最多 64 个字符，其他字符换成 `_`。
-- 只能操作关联了本服务器所配身份服务的身份的账号（别的账号一律返回 404，和不存在的账号一样）：只能改数据中转模式和是否停用，以及解除身份关联、删除账号。管理员账号（返回 403）、注册开关、网页控制台仍然只能在服务器上管理。
+- 普通账号管理接口只处理关联了已配置身份服务的账号。家庭管理接口还允许网站管理用户明确配对的账号。管理员账号、注册开关和网页控制台仍在服务器上管理。
 
 **接口**：`{provider}` 是 `[[identity_provider]]` 的 id；`{subject}` 是网站对这个人的编号（即票据里的 `sub`，按 URL 编码）；`{id}` 是账号编号（`u_…`）。
 
@@ -590,6 +664,35 @@ curl -sS -X PATCH http://10.0.0.57:7271/internal/v1/identities/palveni-site/42 \
   -H "Content-Type: application/json" -d '{"dataRelayMode":"on"}'
 ```
 
+### 网站管理家庭节点
+
+对于自建控制端，多个 App 可分别登录同一主人账号，注册各自的设备并选择已有服务。跨账号逐设备共享需要运营方自己的网站接入下列家庭管理接口。Primuse、Viozi 和 LineBy 中的「关联网站账号」仅在默认服务下显示。自建网站可直接管理用本站身份登录的普通账号，代管其他账号还需要支持该网站配对流程的客户端。
+
+服务端和节点建议一起升级到 0.4.1 或更新版本。网站后端使用上面的内部接口凭据，以下相对路径都接在 `/internal/v1/family/{provider}/{subject}` 后面。`{account}` 是返回的 Connect 账号 ID。网站登录账号（`direct: true`）直接列出。一个网站身份还可受托管理最多 20 个 App 账号，每个 App 账号一次只能委托一个网站身份。
+
+| 网站后端请求 | 用途 |
+|---|---|
+| `GET` 基础路径 | 列出账号、节点、邀请、发出和收到的共享及中转用量 |
+| `POST /claim` | 传 `{"code":"…","displayName":"Alice"}` 认领 App 关联码，等原 App 确认配对 |
+| `DELETE /{account}` | 解除委托，保留账号及共享。网站直接登录的账号不适用 |
+| `POST /{account}/enroll` | 传 `{"code":"…"}` 将新节点加到指定账号，必须用完整 16 位加入码 |
+| `POST /{account}/invites` | 例如 `{"kind":"app","nodeId":"…","services":["video"]}`。家庭成员用 `member`。至少选一个现有服务 ID，可加 `accessUntil`（Unix 秒）。一次性代码仅在创建时返回 |
+| `POST /{account}/invites/{id}/approve` | 核对申请后传 `{}` 批准未锁节点的访问。`approvalMode` 为 `node` 时转到[节点本机](#已锁定节点如何审批)，为 `unknown` 时先确认锁状态 |
+| `DELETE /{account}/invites/{id}` | 取消邀请或拒绝申请 |
+| `DELETE /{account}/shares/{id}` | 主人撤销共享或接收方退出共享 |
+
+App 用自己的会话调用公开接口。
+
+- 以 `POST /v1/family/invites` 和 `{"kind":"web"}` 生成关联码。网站认领后，原 App 核对网站用户并以 `POST /v1/family/invites/{id}/approve` 和 `{}` 确认配对。该接口只确认网站配对。
+- 接收方用 `POST /v1/family/claim` 提交 `{"code":"…","deviceId":"…"}`，通过 `GET /v1/family?deviceId=…` 按邀请 ID 跟踪 `claims`。出现 `shareId` 后刷新节点并将返回的 `certificates` 交给客户端。恢复会话时也要刷新证书。
+- 旧的 `POST /v1/nodes/{id}/shares` 直接授予账号权限，重写同一份共享会清除逐设备限制。
+
+### 按 App 管理使用权限
+
+`app_channels` 只决定新账号归入哪个注册渠道。要限制某个已有身份可用的 App，网站后端可用 `PUT /internal/v1/identities/{provider}/{subject}/apps/{app}`，请求体如 `{"enabled":true}`，可加 `expiresAt`（Unix 秒）。传 `{"enabled":false}` 停用该 App。
+
+**首次写入后，该账号只允许明确开通且未过期的 App。** 先确认登录票据包含正确的 `app`，逐一配置所有需要保留的 App。自有节点和收到的共享都受限制，签发访问授权时核对登录身份、App 和注册设备。未配置此策略的普通自建密码账号可按原方式使用。
+
 ## 服务端能看到什么
 
 Palveni Connect 的设计目标是：运营控制端的人（包括服务器主人自己），以及攻破控制端的人，都看不到、也碰不到用户的数据。
@@ -598,9 +701,10 @@ Palveni Connect 的设计目标是：运营控制端的人（包括服务器主�
 |---|---|
 | 用户名、密码哈希、注册渠道和邀请码（只存哈希） | 隧道里传的任何东西：隧道在 App 和节点之间端到端加密 |
 | App 安装和家庭节点的设备名、平台和公钥 | Navidrome、SMB、WebDAV 等服务自己的密码 |
-| 节点名称、节点上各服务的 id、名称和类型，以及节点挂在哪个中转上 | 服务在哪：`target` 地址只留在节点上的 `node.toml` 里 |
+| 节点名称、服务 ID、名称、类型和选用的中转 | 服务的 `target` 地址，只留在节点的配置或服务列表里 |
 | 分享：谁能在什么期限内打开哪个节点的哪些服务 | 家庭节点的网络地址，公网的和家里局域网的都不存（旧版本存过，升级时会抹掉） |
-| 审计记录、设备最近出现的时间，以及管理界面用的汇总数字 | 锁密钥和设备证书 |
+| 网站委托关系、申请设备、锁公钥和已锁节点为共享设备签发的证书 | 节点身份私钥、主人的锁私钥 |
+| 审计记录、最近在线时间、中转用量和限额 | 媒体文件和书库内容 |
 
 和所有服务器一样，控制端和中转在连接存续期间能看到连接来自哪个地址。它们只在内存里拿来做限速，不保存；默认日志级别下，日志按公钥称呼设备和节点，从不记录 IP 地址。唯一的例外也不保存地址：节点的代码等待批准期间（最多 10 分钟），数据库里存着节点所在网络的哈希，用来核对短码是在哪里输入的；哈希的密钥只在控制端进程的内存里，代码批准后这条哈希就删掉。
 
@@ -608,7 +712,7 @@ Palveni Connect 的设计目标是：运营控制端的人（包括服务器主�
 
 **有了节点锁**，节点还要求设备持有只在主人手里的锁密钥签发的证书。控制端仍能不给、撤回访问权，但再也无法授予访问权。App 可以默认给每个节点上锁（见[节点锁](#其他项目如何接入)）：
 
-- **加入时上锁**：App 给出的部署命令里，在加入密钥旁边带上锁公钥（`PALVENI_NODE_LOCK_KEYS`），节点第一次启动就是锁着的，整个过程控制端不参与；
+- **加入时上锁**。在本机为新节点设置 `PALVENI_NODE_LOCK_KEYS`（只填锁公钥）。启动前确认主人设备能出示证书。以后给其他设备审批共享要用对应锁私钥。
 - **首次使用时上锁**：用节点上显示的代码加入的节点，在加入后 30 分钟内，接受授权里注明是主人的设备经隧道设一次锁。这 30 分钟里要信任控制端说谁是主人；锁一旦设好，控制端签发的任何东西都改不了它；
 - **之后**：只有当前锁密钥签名的请求，或在节点本机操作（`palveni-node lock set`；锁密钥丢失时用 `palveni-node lock reset`），才能改锁。
 
@@ -618,8 +722,8 @@ Palveni Connect 的设计目标是：运营控制端的人（包括服务器主�
 
 - **中转只转发端到端加密的数据包**：隧道是 App 和节点之间的 QUIC，中转看到的只是发给某个端点公钥的密文，手里也没有任何能解开它的密钥。
 - **端点用自己的密钥向中转证明身份**：每条连到中转的连接，一开始都要证明自己持有所声称的密钥。中转只把发给某把公钥的包交给证明过这把公钥的连接，并给连接发出的每个包标上这条连接自己的公钥；所以谁也收不到别人的流量，也冒充不了别人发包，硬塞进隧道的东西过不了加密校验。
-- **账号之间看不到彼此的节点**：节点只属于一个账号，别的账号只能通过分享访问：只限分享的服务，只到分享结束为止。无权访问的节点和不存在的节点都返回 404。
-- **节点锁连运营方也挡在外面**：上了锁的节点还要求设备证书，证书由主人的锁密钥签发，这把密钥从不经过服务器（见[服务端能看到什么](#服务端能看到什么)）。
+- **一个节点归一个账号所有**。其他账号只能访问获准共享的服务。通过家庭邀请获批的设备各有自己的服务范围和访问期限。
+- **已锁节点还要验证设备证书**。主人使用节点信任的锁私钥在本机签发证书，控制端可将证书交给对应设备，锁私钥留在本地（见[服务端能看到什么](#服务端能看到什么)）。
 - **数据中转最好放在单独的边缘主机上**：边缘主机上没有数据库，也没有签名密钥，只有它自己的令牌，放行谁要问控制端；丢了一台边缘主机，既泄露不了账号，也拿不到授予访问的能力。
 - **按连接限速，一个人挤不掉别人**：信令中转每条连接 8 KiB/s，数据中转默认 50 Mbit/s；中转对每个端点只保留最新的一条连接，开多条连接也不会放大额度。
 
@@ -649,8 +753,8 @@ Palveni Connect 的设计目标是：运营控制端的人（包括服务器主�
 palveni-connect-cli lock keygen --out ~/palveni-lock.key        # 在你自己的电脑上
 palveni-connect-cli lock sign --key ~/palveni-lock.key --device <设备公钥> --days 365
 
-# 新节点，第一次启动就上锁
-PALVENI_NODE_ENROLL_KEY=pck_... PALVENI_NODE_LOCK_KEYS=<锁公钥> palveni-node run
+# 在本机设置 ENROLL_KEY 为一次性加入密钥，LOCK_PUBLIC_KEY 为 keygen 输出的锁公钥
+PALVENI_NODE_ENROLL_KEY="${ENROLL_KEY:?}" PALVENI_NODE_LOCK_KEYS="${LOCK_PUBLIC_KEY:?}" palveni-node run
 # 用代码加入的节点，在 30 分钟内由主人上锁
 palveni-connect-cli lock set <节点 id> --lock-key <锁公钥>
 # 用当前锁密钥签名，轮换、增加或删除锁密钥
@@ -666,177 +770,155 @@ palveni-node lock reset          # 锁密钥丢了：解锁，30 分钟内主人
 
 ## 用 AI 助手安装
 
-按你的情况选一套提示词，复制给一个能在那台机器上执行命令的 AI 助手（例如通过 SSH 连上去的助手）。每套提示词都让它先问清楚需要的信息，再动手。
+选一段完整复制给 AI。只需要共享时，普通聊天助手也能逐步引导。安装或检查主机时，使用能操作目标机器的助手。密码、加入密钥、一次性代码、二维码和私钥都留在自己的设备上。
 
-| 你的情况 | 用哪一套 |
+| 你的情况 | 复制哪段 |
 |---|---|
-| 只想让 App 在外面也能连到家里的服务，使用我们运营的控制端 `connect.palveni.com` | A. 家庭节点（使用 connect.palveni.com） |
-| 家庭节点连到你自己部署的控制端 | B. 家庭节点（使用自建控制端） |
-| 自己部署控制端：账号、信令中转，可选数据中转和网页控制台 | C. 控制端 |
-| 给已有的控制端加一个地区的中转 | D. 边缘中转 |
+| 已有节点，要给另一个 App、新设备或家人用 | [共享已有节点](#共享已有节点) |
+| 第一次装家庭节点，使用默认控制端 | [A. 家庭节点](#a-家庭节点使用-connectpalvenicom) |
+| 家庭节点连接自己的控制端 | [B. 自建环境的家庭节点](#b-家庭节点使用自建控制端) |
+| 自建控制端，管理账号和中转 | [C. 控制端](#c-控制端) |
+| 给已有控制端增加一个地区的中转 | [D. 边缘中转](#d-边缘中转) |
 
-先分清两件事：
+### 共享已有节点
 
-- **家庭节点只做转发**。它不需要公网 IP，也不开放入站端口（除非你愿意在路由器上给它做一个 UDP 端口转发，让直连更容易成功）。节点上没有数据中转和网页控制台：能不能经中转传数据，由控制端按账号决定。
-- **数据中转和网页控制台属于控制端和边缘中转**，默认都是关的。数据中转最适合放在边缘中转上；网页控制台只在需要时临时开放，并且只经 SSH 隧道访问。
+````text
+请帮我让另一个 App 或家人使用现有的 Palveni Connect 家庭节点。
+参考 https://github.com/chenqi92/palveni-connect/blob/main/README.zh-CN.md 的「一个节点供多个 App 使用」。
+请按下面顺序协助，每次需要我在网站、App 或终端操作时，告诉我入口和成功标志，等我确认再继续。
 
-使用 `connect.palveni.com` 时，先在 App 里登录（例如「用 Primuse AI 登录」），再装节点。
+1. 先问我用默认还是自建控制端、哪个账号拥有节点、目标 App 和设备、想共享哪些服务和多久。
+   如果我只是接收邀请，直接从第 4 步开始。如果目标 App 已登录主人账号，先刷新并绑定服务，无需邀请自己。
+2. 有主机权限时，先确认现有安装方式和配置。用 palveni-node status 和 palveni-node service list
+   核对在线状态、锁和服务。Docker 在原容器里执行。缺服务时只在我确认名称、类型和 host:port 后添加。
+   不重复部署、不重新加入、不改已有服务 ID、控制端、数据卷或节点锁。没有主机权限时引导我在节点界面查看。
+3. 默认控制端用 https://palveni.com/account?tab=connect 的「我的家庭」。
+   没列出主人账号时，指导我在主人 App「Palveni Connect › 节点共享 › 关联网站账号」生成关联码，
+   在网站「关联 App」输入，回原设备核对并「确认配对」（5 分钟内）。
+   在节点上点「共享」，选择服务、我的其他 App 或家庭成员、期限，创建邀请。
+   同一设备重新审批会替换原权限，先核对所有要保留的服务。自建环境先确认运营方有对应的管理入口。
+4. 让我在目标设备的 App 登录同一控制端上的接收账号，进入「节点共享」，私下输入完整邀请码并点「申请访问」。
+   不用「添加节点」。每台设备单独邀请。我的其他 App 最多 5 分钟，家庭成员最多 24 小时，截止前完成审批。
+5. 让主人对照申请设备核对账号、App、设备指纹、服务和期限。未锁定时由主人在网站同意。
+   已锁定时在节点本机用 palveni-node sharing list 核对，指导主人亲自运行
+   palveni-node sharing approve <邀请ID> --key <本机已有的锁私钥文件路径> 并手输指纹。
+   锁状态不明就先检查版本和同步。缺少私钥或指纹不符就停下，不要解锁或代为批准。
+6. 让我在接收设备刷新，确认已获准访问，选择节点上的服务添加或绑定源，用服务自己的账号登录，
+   再换外网实际播放或阅读。说明如何撤销或退出共享，以及哪些步骤已验证、哪些还待确认。
+
+不要索要或回显密码、令牌、私钥、代码或二维码，不要代替我确认配对、发送邀请或审批。
+````
 
 ### A. 家庭节点（使用 connect.palveni.com）
 
 ````text
-请帮我在这台装有 Docker 的 NAS（或家里一直开着的 Linux 机器）上安装 Palveni Connect 的家庭节点
-（https://github.com/chenqi92/palveni-connect），连接到控制端 https://connect.palveni.com。请遵守：
-- 先问我，不要自己猜：
-  1. 要让 App 访问哪些服务、各自的地址和类型（例如 Navidrome 在 127.0.0.1:4533 是 http，
-     SMB 在 192.168.1.10:445 是 smb，Jellyfin 在 127.0.0.1:8096 是 http；类型可选 http、https、
-     smb、webdav、subsonic、tcp）；
-  2. 节点叫什么名字；
-  3. 用哪种方式加入：App 里「设置 › Palveni Connect › 添加节点 › 生成加入密钥」得到的一次性密钥
-     （pck_ 开头；我不在节点身边时优先用它），还是启动后在 App 里输入节点日志显示的代码；
-  4. 要不要从第一次启动就上节点锁（需要 App 给出的锁公钥）；
-  5. 路由器能不能给这台机器做一个 UDP 端口转发（能的话，在外面直连更容易成功）。
-- 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
-- 节点的网页管理默认关闭；除非我要求，不要打开它。要看节点状态或加入代码，用 docker exec -it <容器> paln，或看日志。
-- 节点只转发我列出的服务。除了我同意的那个 UDP 端口转发，不要开放任何入站端口。
-- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+请帮我在装有 Docker 的 NAS 或常开的 Linux 机器上安装 Palveni Connect 家庭节点。
+仓库 https://github.com/chenqi92/palveni-connect，默认控制端 https://connect.palveni.com。
 
-步骤：
-1. 确认 Docker 可用。在 https://github.com/chenqi92/palveni-connect/releases 查最新版本号，
-   镜像用 palveni/palveni-node:<版本号>，不要用 latest。
-2. 打开 https://connect.palveni.com/v1/info，核对 serverKey 等于
-   80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e；不一致就停下来问我。
-3. 建一个工作目录，写 node.toml（参照仓库 deploy/node.toml）：
-   control_url = "https://connect.palveni.com"、data_dir = "/data"、server_key = 上面的值、
-   name = 节点名；每个服务一段 [[service]]（id、name、kind、target）；
-   做了 UDP 端口转发时加 port = <那个端口>。
-4. 启动容器：宿主机网络（--network host）、只读根文件系统、去掉全部 capability、
-   no-new-privileges、开机自动重启；node.toml 只读挂载到 /etc/palveni-node/node.toml，
-   数据卷挂到 /data。用加入密钥时传 PALVENI_NODE_ENROLL_KEY；要上锁时传
-   PALVENI_NODE_LOCK_KEYS=<锁公钥>。
-5. 看容器日志：用加入密钥的，应显示已加入、在线；用代码加入的，把日志里的代码告诉我（10 分钟内有效）：
-   我的手机和这台机器在同一网络时告诉我前 8 位，否则告诉我全部 16 位。我在 App「添加节点」里输入后，
-   你确认日志里写的加入账号是我的（写的是别的账号就停下来告诉我），并确认节点已在线。
-   用代码加入的节点，30 分钟内可以在 App 里上锁。
-6. 加入成功后，把加入密钥从启动配置里去掉（它只能用一次），重建容器，确认节点仍然在线。
-最后汇报你改了什么、验证了什么，以及哪些没能完成。
+1. 先检查 Docker 和已有节点。若已安装，核对原节点的状态和服务，改按 README 中文版「共享已有节点」操作，
+   不新建第二个容器、不重新加入、不改动原数据卷或锁。先告诉我计划和脱敏配置，等我确认再修改。
+2. 新装时问我节点名称、选哪个 App 账号做主人、每个 App 所需的服务、类型和节点能访问的 host:port。
+   例如 Navidrome 用 subsonic、Jellyfin 用 http、书库用 webdav。只配置我指定的服务。
+   引导我在主人 App 的源列表里打开 Palveni Connect，开启远程访问或登录。一个节点只加入一次。
+3. 从仓库 Releases 选择明确版本的 palveni/palveni-node 镜像（0.4.1 或更新），不用 latest。
+   参照 deploy/node.toml 和 deploy/compose.yaml 的 node 服务，设置 control_url = "https://connect.palveni.com"、
+   data_dir = "/data"、name，server_key 固定为
+   "80056095987ae92843531e29264996cd3f56d1da405c3369e61942b98930e87e"。
+   使用内置自动选路，不改成备用域名。公钥不匹配就停下。每个服务用独立的 [[service]]，写 id、name、kind、target。
+4. 使用 host 网络、只读根文件系统、cap_drop ALL、no-new-privileges、自动重启，持久化 /data，
+   node.toml 只读挂到 /etc/palveni-node/node.toml。默认关闭管理网页，不开放公网端口，不修改路由器。
+   如需上锁，先确认主人设备已有证书和对应的本地签名能力，只有锁公钥可传给 PALVENI_NODE_LOCK_KEYS。
+5. 让我自行选择一种加入方式。用代码时，启动后指导我在本机执行 docker exec -it <容器> paln，
+   「账号」页按 c 显示代码，10 分钟内在主人 App「添加节点」输入（同网前 8 位，其他网络完整 16 位）。
+   也可在网站「我的家庭」目标账号下「添加节点」，始终用完整 16 位。
+   用密钥时，让我在本机把主人 App 生成的 pck_ 加入密钥仅在首次启动传入 PALVENI_NODE_ENROLL_KEY。
+   成功后移除该变量，沿用原卷重建容器，核对节点 ID 不变。不要索要或在对话中显示任何代码、密码、令牌或私钥。
+6. 用 docker exec <容器> palveni-node status 确认主人、在线状态、锁和服务列表，账号不符就停下。
+   引导我在 App 选服务添加或绑定源，并换外网验证。其他 App 或家人按 README「共享已有节点」逐台邀请，
+   由我本人配对、核对指纹并在网站或已锁节点上审批。最后分开列出已完成的检查和仍待验证的步骤。
 ````
 
 ### B. 家庭节点（使用自建控制端）
 
 ````text
-请帮我在这台装有 Docker 的 NAS（或家里一直开着的 Linux 机器）上安装 Palveni Connect 的家庭节点
-（https://github.com/chenqi92/palveni-connect），连接到我自己部署的控制端。请遵守：
-- 先问我，不要自己猜：
-  1. 控制端地址（https://…），以及控制端的签名公钥（在控制端上运行
-     palveni-connect key 得到，64 个十六进制字符）；
-  2. 要让 App 访问哪些服务、各自的地址和类型（http、https、smb、webdav、subsonic、tcp）；
-  3. 节点叫什么名字；
-  4. 用哪种方式加入：App 里生成的一次性加入密钥（pck_ 开头；App 的服务器地址要先改成我的控制端），
-     palveni-connect-cli enroll-key 生成的密钥（我不在节点身边时优先用这两种），还是启动后在 App 里
-     输入节点日志显示的代码；
-  5. 要不要从第一次启动就上节点锁（需要锁公钥）；
-  6. 路由器能不能给这台机器做一个 UDP 端口转发。
-- 不要把加入密钥或任何密钥打印到对话里；加入密钥只在第一次启动时作为环境变量传入。
-- 节点的网页管理默认关闭；除非我要求，不要打开它。要看节点状态或加入代码，用 docker exec -it <容器> paln，或看日志。
-- 节点只转发我列出的服务。除了我同意的 UDP 端口转发，不要开放任何入站端口。
-- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+请在我的 Docker NAS 或 Linux 主机上配置 Palveni Connect 家庭节点，使用我自建的控制端。
+参考 https://github.com/chenqi92/palveni-connect 的 deploy/node.toml 和 deploy/compose.yaml。
 
-步骤：
-1. 确认 Docker 可用。镜像用 palveni/palveni-node，版本号和控制端一致，不要用 latest。
-2. 打开 <控制端地址>/v1/info，核对 serverKey 等于我给的签名公钥；不一致就停下来问我。
-3. 写 node.toml（参照仓库 deploy/node.toml）：control_url、data_dir = "/data"、server_key、name、
-   每个服务一段 [[service]]；做了 UDP 端口转发时加 port。
-4. 启动容器：宿主机网络、只读根文件系统、去掉全部 capability、no-new-privileges、开机自动重启；
-   node.toml 只读挂载到 /etc/palveni-node/node.toml，数据卷挂到 /data；按需要传
-   PALVENI_NODE_ENROLL_KEY 和 PALVENI_NODE_LOCK_KEYS。
-5. 看日志确认已加入、在线（用代码加入的，把代码告诉我：我的手机和这台机器在同一网络时告诉我前 8 位，
-   否则告诉我全部 16 位；我在 App 里输入后，你确认日志里写的加入账号是我的）。
-6. 加入成功后把加入密钥从启动配置里去掉，重建容器，确认仍然在线。
-最后汇报你改了什么、验证了什么，以及哪些没能完成。
+1. 先确认 Docker、现有安装、控制端 HTTPS 地址和版本，以及我在控制端运行 palveni-connect key 得到的签名公钥。
+   核对 /v1/info 的 serverKey。公钥不符或已有节点指向其他控制端就停下，不要迁移、重新加入或清空数据。
+   已有匹配节点只检查状态、服务和共享。任何改动前展示脱敏配置并等我确认。
+2. 新装时问我主人账号、节点名、各 App 需要的服务类型和 host:port。指导我在主人 App 选自建服务器并登录。
+   镜像 palveni/palveni-node 固定为控制端对应版本。使用新版逐设备共享时，先确认两端支持 0.4.1 的审批流程。
+3. 在 node.toml 写 control_url、server_key、data_dir = "/data"、name 和我同意的 [[service]]，
+   每项含 id、name、kind、target。用 host 网络、只读根文件系统、cap_drop ALL、no-new-privileges、
+   自动重启和持久化 /data，配置只读挂到 /etc/palveni-node/node.toml。默认关闭管理网页，不开放公网端口。
+   仅在主人设备能使用证书且我要求上锁时，传 PALVENI_NODE_LOCK_KEYS，值只含锁公钥。
+4. 让我在本机用 docker exec -it <容器> paln 的「账号」页按 c，10 分钟内在主人 App「添加节点」输入代码，
+   同网可用前 8 位，其他网络用完整 16 位。也可由我本机传入 App 或 palveni-connect-cli enroll-key 生成的
+   PALVENI_NODE_ENROLL_KEY，仅首次启动使用，成功后移除并沿用原卷重建。不要索要或显示代码、密码、令牌或私钥。
+5. 用 docker exec <容器> palveni-node status 核对主人、在线状态、锁和服务。各 App 都选同一控制端。
+   主人账号直接绑定服务。跨账号先确认自建网站支持家庭管理且能管理主人账号，从该站邀请，接收方在 App「节点共享」申请。
+   由主人核对指纹。未锁定节点在自建网站批准。已锁定节点由主人亲自在本机运行 palveni-node sharing list，
+   然后用 palveni-node sharing approve <邀请ID> --key <本机锁私钥文件> 审批并手输指纹。
+   没有对应网站时说明缺少的集成，不要改用官方个人中心、公开内部接口或改成整账号授权。
+6. 引导我在每个目标 App 选服务、登录服务并从外网实测，说明改了什么、已验证什么、还有哪些步骤未完成。
 ````
 
 ### C. 控制端
 
 ````text
-请帮我在这台装有 Docker 的 Linux 服务器上安装 Palveni Connect 的控制端
-（https://github.com/chenqi92/palveni-connect），这是一个自部署的连接服务。请遵守：
-- 先问我，不要自己猜：
-  1. 控制端的公网域名、申请 TLS 证书用的邮箱；
-  2. 注册方式：保持关闭（默认，只有管理员能建账号）、只能用邀请码注册、还是开放注册；
-  3. 这台服务器是否同时提供数据中转（默认不提供；数据中转更适合放在边缘中转上）；
-     提供的话，每条连接限速多少（默认 50 Mbit/s）；
-  4. 要不要网页控制台：默认关闭，需要时在服务器上临时开放 1 或 4 小时，只经 SSH 隧道访问；
-  5. 要不要给我自己的网站开内部接口（[internal]，只监听内网地址、只允许我给出的来源）；
-  6. 之后还要不要部署边缘中转或家庭节点。
-- 不要把任何密钥信息（密码、pcs_/pcn_/pce_/pcj_/pck_/pci_ 开头的令牌、私钥）打印到对话里，
-  也不要写进服务读取之外的文件；不要关闭 TLS 校验。
-- 除非我明确要求，保持远程管理接口和网页界面关闭（[api] admin = false、web = false）；
-  如果我要求打开，接口只监听 127.0.0.1，并通过 SSH 隧道访问。除非我要求，不要写 [internal] 段；
-  如果我要求，只映射到我给出的内网地址，只允许我给出的来源地址。
-- 写入每个文件前先给我看内容；执行会改动系统、防火墙或 DNS 的命令前先告诉我。
+请在这台 Linux 服务器上用 Docker Compose 部署 Palveni Connect 控制端。
+参考 https://github.com/chenqi92/palveni-connect 的 deploy/compose.yaml 和 deploy/connect.toml。
 
-步骤：
-1. 确认已安装 Docker 和 Docker Compose，并且 TCP 端口 80（申请证书、网络门户检测）、443、3340、3341
-   和 UDP 端口 7842 没有被占用；提供数据中转时还要 TCP 3350、3351。镜像用 palveni/palveni-connect:<版本号>
-   （在 https://github.com/chenqi92/palveni-connect/releases 查最新版本），不要用 latest。
-2. 参照仓库 deploy/ 里的文件建工作目录：connect.toml、compose.yaml、certs/。
-3. 为域名申请 TLS 证书（例如用 certbot），把 fullchain.pem 和 privkey.pem 放进 certs/，
-   确保 UID 1000 可读；配置自动续期，续期后重启容器。
-4. 填 connect.toml：data_dir = "/data"；[api] bind = "0.0.0.0:7270"（只映射到宿主机的 127.0.0.1）；
-   [relay.tls] 证书路径；[relay.signal] public_url = "https://<域名>:3341"；
-   只有我要数据中转时才写 [relay.data]（public_url 用 3351，按我的回答设 bytes_per_second）。
-5. 在 127.0.0.1:7270 前面配 TLS 反向代理（Caddy 或 nginx），对外地址 https://<域名>。
-   如果 80 端口也由这个反向代理占用，把 /generate_204 这一个路径转给 127.0.0.1:3340，
-   否则 App 会误报网络门户。然后启动：docker compose up -d connect。
-6. 用 docker compose exec connect palveni-connect user add --admin <用户名> 建第一个管理员，
-   让我在提示时自己输入密码。在主机上安装仓库里的 deploy/palc
-   （sudo install -m 755 deploy/palc /usr/local/bin/palc），以后输入 palc 就能打开终端管理界面。
-7. 按我对第 2 至 4 题的回答设置：
-   - 注册：palveni-connect settings set --registration open|closed；用邀请码时先建渠道
-     （palveni-connect channel add <名字>），再发码（palveni-connect channel invite <名字> --uses 10 --days 30）。
-   - 数据中转：palveni-connect settings set --data-relay true 打开总开关，再按账号或渠道放开
-     （palveni-connect user set <用户名> --data-relay on，或 channel set <名字> --data-relay true）。
-   - 网页控制台：需要时用 palveni-connect settings set --web-console 1h 临时开放，
-     本机执行 ssh -L 7270:127.0.0.1:7270 <服务器> 后打开 http://127.0.0.1:7270/admin。
-8. 验证：curl https://<域名>/v1/info 能返回 serverKey 和信令中转地址；
-   docker compose logs connect 没有错误。用 docker compose exec connect palveni-connect key
-   打印签名公钥，提醒我保存，家庭节点和边缘中转都要用。
-9. 提醒我定期备份 connect-data 数据卷（里面有账号和签名密钥）。
-最后汇报你改了什么、验证了什么，以及哪些没能完成；并告诉我如何邀请边缘中转（提示词 D）、
-如何接入家庭节点（提示词 B）。
+1. 先检查已有安装、数据卷、域名、DNS 和反向代理。问我证书邮箱、注册方式、是否启用数据中转、
+   每条连接的限速和每个主人账号的额度、是否需要临时网页控制台、自有网站接入或边缘中转。
+   先展示计划和脱敏配置，等我确认再改文件、DNS 或防火墙。已有部署先备份，保留原数据卷和签名密钥。
+   密码、私钥、令牌和各类邀请码由我在本机处理，不能出现在对话或未脱敏的日志中。
+2. 核对 Docker 和 Compose。选仓库 Releases 里明确的 palveni/palveni-connect 版本，不用 latest。
+   核对 TCP 80、443、3340、3341 和 UDP 7842 的用途和可达性。仅提供数据中转时映射 TCP 3350、3351。
+   申请正式 TLS 证书，certs/ 下 fullchain.pem 和 privkey.pem 供 UID 1000 读取，配置续期后重启容器。
+3. 保留只读根文件系统、connect-data:/data 和 connect 服务的 /tmp tmpfs，让 SQLite 临时日志有可写空间。
+   connect.toml 设 data_dir = "/data"，容器内 [api] bind = "0.0.0.0:7270"，只发布到宿主机 127.0.0.1。
+   填 [relay.tls] 证书路径和 [relay.signal] public_url = "https://<域名>:3341"。
+   按需启用 [relay.data]，用 3351，默认每连接 50 Mbit/s，可设 bytes_per_second。
+4. 用 HTTPS 反向代理转到 127.0.0.1:7270。入口覆盖 X-Forwarded-For，设置 [api] client_ip_header，
+   多层代理只信任已核实的 trusted_proxies。80 端口的 /generate_204 转到 127.0.0.1:3340。
+   默认 admin 和 web 都为 false，公网始终排除 /admin 和 /v1/admin 及其子路径。
+   如需网页控制台，两项都启用，仅用 SSH 隧道访问，按需用 settings set --web-console 1h 临时开放。
+5. 只有我要求自有网站接入才配置身份服务和 [internal]，只映射内网地址、限制来源，服务令牌只交给网站后端。
+   家庭管理需网站对接 /internal/v1/family，已锁节点由主人本机审批。按 App 限制访问前先核对要保留的全部 App，
+   不要把 app_channels 当作授权。首次写入 App 策略会限制未列出的 App，未经确认不要写入。
+6. 先用 docker compose config --quiet 校验，再 docker compose up -d connect。
+   后续命令在 docker compose exec connect palveni-connect 后追加。首次部署用 user add --admin <用户名>
+   让我自行输入密码，日常使用另建普通账号。管理用 console，也可安装 deploy/palc。
+   注册默认关闭。只用注册邀请码时保持 closed，用 channel add 和 channel invite 建渠道、发码。
+   只有我要求公开注册时才用 settings set --registration open。
+7. 如需数据中转，用 settings set --data-relay true 开总开关，按授权用 user set <用户名> --data-relay on
+   或 channel set <渠道> --data-relay true。先查 user quota <主人账号>，仅按我指定的限额设置
+   --monthly-bytes <字节数> 和 --concurrent <授权数>。所有节点、App 和访客共用主人额度，直连不计流量。
+8. 核对 https://<域名>/v1/info 的 serverKey 与命令 key 的公钥、信令中转列表和脱敏日志。
+   说明备份 connect-data、接入节点和增加边缘中转的方法，列出已验证及尚未验证的项目。
 ````
 
 ### D. 边缘中转
 
 ````text
-请帮我在这台装有 Docker 的 Linux 服务器上部署 Palveni Connect 的边缘中转
-（https://github.com/chenqi92/palveni-connect），接到我已有的控制端。请遵守：
-- 先问我，不要自己猜：
-  1. 控制端地址（https://…）；
-  2. 这台边缘中转的名字和地区（例如 east-1、east），以及它的公网域名、申请 TLS 证书用的邮箱；
-  3. 是否在这台上提供数据中转（边缘中转最适合放数据中转），提供的话每条连接限速多少
-     （默认 50 Mbit/s）；
-  4. 一次性加入令牌（pcj_ 开头）：请我在控制端运行
-     palveni-connect edge invite <名字> --region <地区>（或在 palc 的「边缘中转」页按 i）生成。
-- 不要把加入令牌或任何密钥打印到对话里；加入令牌只在第一次启动时作为环境变量传入。
-- 写入每个文件前先给我看内容；执行会改动系统或防火墙的命令前先告诉我。
+请在这台 Docker Linux 服务器上为已有的 Palveni Connect 控制端增加一个地区的边缘中转。
+参考 https://github.com/chenqi92/palveni-connect 的 deploy/compose.yaml 和 deploy/edge.toml。
 
-步骤：
-1. 确认 TCP 80（申请证书）、3340、3341 和 UDP 7842 没有被占用并且对外放行（7842 是客户端默认的，不要改）；
-   提供数据中转时还要 TCP 3350、3351。镜像用 palveni/palveni-connect:<版本号>，
-   版本号和控制端一致。
-2. 为域名申请 TLS 证书，放进 certs/，确保 UID 1000 可读；配置自动续期，续期后重启容器。
-3. 参照仓库 deploy/edge.toml 写 edge.toml：control_url、[relay.tls]、
-   [relay.signal] public_url = "https://<域名>:3341"；提供数据中转时写 [relay.data]
-   （public_url 用 3351，按我的回答设 bytes_per_second），否则删掉这一段。
-4. 参照 deploy/compose.yaml 里的 edge 服务启动（命令 relay --edge-config /etc/palveni-connect/edge.toml），
-   第一次启动传 PALVENI_EDGE_JOIN_TOKEN。如果这台的 80 端口由反向代理占用，把 /generate_204
-   转给 127.0.0.1:3340。
-5. 加入成功后，把加入令牌从启动配置里去掉，重建容器。
-6. 验证：控制端的 palc「边缘中转」页显示这台在线、有心跳；curl <控制端地址>/v1/info 的中转列表里
-   出现这台的地址。提醒我：数据中转还要在控制端打开总开关并按账号放开才会被使用。
-最后汇报你改了什么、验证了什么，以及哪些没能完成。
+1. 先核对已有部署，问我控制端 HTTPS 地址和版本、边缘名称和地区、域名、证书邮箱、是否提供数据中转及限速。
+   先给我看脱敏配置，确认后再修改。不要索要、打印或记录令牌和私钥。
+2. 使用与控制端同版本的 palveni/palveni-connect 镜像。确认 TCP 80、3340、3341 和 UDP 7842 可用。
+   仅启用数据中转时映射 TCP 3350、3351。配置正式 TLS 证书，UID 1000 可读，自动续期后重启容器。
+3. 配置 edge.toml 的 control_url、[relay.tls]、[relay.signal] public_url = "https://<域名>:3341"。
+   如需 [relay.data] 则使用 3351 并设置 bytes_per_second（默认 50 Mbit/s）。若有反向代理，
+   将 80 端口的 /generate_204 转发至 127.0.0.1:3340。
+4. 只在首次加入时，让我在控制端运行 palveni-connect edge invite <名称> --region <地区>，
+   在边缘主机本地把 pcj_ 令牌传入 PALVENI_EDGE_JOIN_TOKEN。使用 edge 服务的 relay --edge-config
+   /etc/palveni-connect/edge.toml 启动。加入后移除变量，保留原 edge-data 卷重建容器。
+5. 核对控制端 palc 的心跳及 /v1/info 中的中转地址。信令列表至少有两个可用地址时，使用信令的家庭节点
+   可自动维持备用连接，不必再装节点或换控制端地址。数据中转仍受控制端开关、主人权限及额度限制。
+   说明完成的变更，区分上线检查和实际故障切换测试。
 ````
 
 ## 开发
