@@ -39,6 +39,16 @@ pub fn init(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS family_pending ON family_invites(owner,expires);
         CREATE INDEX IF NOT EXISTS family_requested ON family_invites(device,expires);
         CREATE INDEX IF NOT EXISTS family_expiry ON family_invites(expires);
+        CREATE TABLE IF NOT EXISTS family_access_codes (
+            id TEXT PRIMARY KEY,
+            issuer TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            recipient TEXT REFERENCES devices(id) ON DELETE CASCADE,
+            code_hash TEXT UNIQUE, presence_key TEXT NOT NULL, personal INTEGER NOT NULL,
+            targets TEXT NOT NULL, expires INTEGER NOT NULL, access_until INTEGER,
+            challenge TEXT, comparison TEXT
+        );
+        CREATE INDEX IF NOT EXISTS family_access_issuer ON family_access_codes(issuer,expires);
+        CREATE INDEX IF NOT EXISTS family_access_recipient ON family_access_codes(recipient,expires);
         CREATE TABLE IF NOT EXISTS family_shares (
             share TEXT PRIMARY KEY REFERENCES shares(id) ON DELETE CASCADE
         );
@@ -97,7 +107,7 @@ fn code_hash(code: &str) -> Result<String> {
     Ok(secret_hash(&format!("family:{full}")))
 }
 
-fn new_code() -> Result<String> {
+pub(crate) fn new_code() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(Error::internal)?;
     const SYMBOLS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -111,12 +121,7 @@ fn new_code() -> Result<String> {
         .to_owned())
 }
 
-pub fn create(
-    c: &Connection,
-    owner: &str,
-    request: &InviteRequest,
-    now: u64,
-) -> Result<InviteCode> {
+pub(crate) fn check_pending_limit(c: &Connection, owner: &str, now: u64) -> Result<()> {
     let count: usize = c.query_row(
         "SELECT count(*) FROM family_invites WHERE owner=? AND expires>?",
         params![owner, now],
@@ -125,6 +130,16 @@ pub fn create(
     if count >= MAX_PENDING {
         return Err(Error::RateLimited);
     }
+    Ok(())
+}
+
+pub fn create(
+    c: &Connection,
+    owner: &str,
+    request: &InviteRequest,
+    now: u64,
+) -> Result<InviteCode> {
+    check_pending_limit(c, owner, now)?;
     let (kind, ttl) = match request.kind {
         InviteKind::App => ("app", 300),
         InviteKind::Member => ("member", 86400),
@@ -431,6 +446,7 @@ pub fn approve_device(
 }
 
 pub fn prune(c: &Connection, now: u64) -> Result<()> {
+    c.execute("DELETE FROM family_access_codes WHERE expires<=?", [now])?;
     c.execute("DELETE FROM family_invites WHERE expires<=?", [now])?;
     c.execute("DELETE FROM family_devices WHERE expires<=?", [now])?;
     Ok(())

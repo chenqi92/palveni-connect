@@ -1,5 +1,6 @@
 use super::{ApiJson, AppResult, AppState, NodeAuth, SessionUser, Shared, client_address};
 use crate::ops::family;
+use crate::ops::family::access;
 use crate::store::AuditActor;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,6 +17,7 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/family", get(view))
+        .route("/v1/family/access", get(access_state).post(access_action))
         .route("/v1/family/invites", post(create))
         .route("/v1/family/invites/{id}", delete(cancel))
         .route("/v1/family/invites/{id}/approve", post(approve))
@@ -32,6 +34,56 @@ pub fn routes() -> Router<Arc<AppState>> {
                 result
             },
         ))
+}
+
+async fn access_state(
+    State(state): Shared,
+    SessionUser(user): SessionUser,
+    headers: HeaderMap,
+) -> AppResult<Json<access::State>> {
+    let token = super::bearer(&headers, "pcs_")
+        .ok_or(crate::error::Error::Unauthorized)?
+        .to_owned();
+    Ok(Json(
+        state
+            .store
+            .call(move |c| access::state(c, &user, &token, unix_now()))
+            .await?,
+    ))
+}
+
+async fn access_action(
+    State(state): Shared,
+    SessionUser(user): SessionUser,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ApiJson(action): ApiJson<access::Action>,
+) -> AppResult<Json<access::Reply>> {
+    let token = super::bearer(&headers, "pcs_")
+        .ok_or(crate::error::Error::Unauthorized)?
+        .to_owned();
+    let address = client_address(&state, &headers, peer);
+    let claim = matches!(action, access::Action::Claim { .. });
+    if claim {
+        state.address_limiter.attempt(&address)?;
+        state.code_limiter.attempt(&format!("claim:{}", user.id))?;
+        state.global_code_limiter.attempt("family")?;
+    } else if matches!(
+        action,
+        access::Action::Personal { .. } | access::Action::Guest { .. }
+    ) {
+        state.code_limiter.attempt(&format!("create:{}", user.id))?;
+    }
+    let result = state
+        .store
+        .call(move |c| access::act(c, &user, &token, action, unix_now()))
+        .await?;
+    if claim {
+        state.address_limiter.refund(&address);
+        state.global_code_limiter.refund("family");
+    }
+    state.access_changed.notify_one();
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]

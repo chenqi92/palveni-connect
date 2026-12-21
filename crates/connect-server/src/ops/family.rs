@@ -10,6 +10,8 @@ use palveni_connect_proto::family::{
 use rusqlite::Connection;
 use serde::Serialize;
 
+pub mod access;
+
 use super::{ONLINE_WINDOW_SECS, grant_share, owned_node};
 use crate::error::{Error, Result};
 use crate::store::{
@@ -238,6 +240,12 @@ pub(super) fn approve_member(
         return Err(Error::NotFound);
     }
     let keys = db::lock_keys(tx, &node.id)?.unwrap_or_default();
+    if id.starts_with("fa_")
+        && signed.is_none()
+        && !matches!(actor, AuditActor::Account(Some(who)) if who == owner.id)
+    {
+        return Err(Error::forbidden("this request requires a node signature"));
+    }
     let certificate = match signed {
         None if keys.is_empty() => None,
         None => {

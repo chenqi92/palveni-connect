@@ -1018,6 +1018,8 @@ pub fn prune(c: &Connection, now: u64) -> Result<()> {
 }
 
 #[cfg(test)]
+mod access_tests;
+#[cfg(test)]
 mod account_tests;
 #[cfg(test)]
 mod channel_tests;

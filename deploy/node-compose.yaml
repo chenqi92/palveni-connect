@@ -13,7 +13,7 @@
 # 不要在路由器上转发 7272 端口。
 services:
   node:
-    image: palveni/palveni-node:0.2.7   # 或 ghcr.io/chenqi92/palveni-node:<版本>
+    image: palveni/palveni-node:0.4.1   # 或 ghcr.io/chenqi92/palveni-node:<版本>
     container_name: palveni-node
     restart: unless-stopped
     # 直连打洞要用宿主机网络；转发的目标通常也在局域网里。网页管理端口 7272 随之在宿主机上。

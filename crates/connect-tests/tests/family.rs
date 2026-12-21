@@ -204,6 +204,124 @@ async fn family_locked_node_needs_owner_approval_and_limited_device_certificate(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn app_code_requires_verified_owner_then_revokes_only_the_approved_device() {
+    use palveni_connect_proto::SecretIdentity;
+    use serde_json::{Value, json};
+
+    let world = World::start(both_relays()).await;
+    let owner = world.user("owner", false).await;
+    let recipient = world.user("recipient", false).await;
+    let home = home_node(
+        &world,
+        &owner,
+        vec![echo_service().await, bulk_service(1000).await],
+    )
+    .await;
+    let origin = device(&owner, ConnectorOptions::default()).await;
+    let receiving = device(&recipient, ConnectorOptions::default()).await;
+    let presence = SecretIdentity::generate().unwrap();
+    let http = reqwest::Client::new();
+    let path = format!("{}/v1/family/access", world.url());
+    let owner_token = owner.session_token().unwrap();
+    let recipient_token = recipient.session_token().unwrap();
+    let post = async |token: &str, body: Value| {
+        http.post(&path)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let read = async |token: &str| {
+        http.get(&path)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let mine = read(&owner_token).await;
+    assert_eq!(mine["nodes"][0]["locked"], false);
+    let code = post(
+        &owner_token,
+        json!({"op":"guest","nodeId":home.id,
+        "presenceKey":presence.public(),"days":1,"services":["echo"]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    let claim = json!({"op":"claim","code":code["code"]});
+    let (left, right) = tokio::join!(
+        post(&recipient_token, claim.clone()),
+        post(&recipient_token, claim)
+    );
+    assert_ne!(left.status().is_success(), right.status().is_success());
+    assert!(recipient.nodes().await.unwrap().is_empty());
+    let request = &read(&owner_token).await["outgoing"][0];
+    let check = &read(&recipient_token).await["incoming"][0];
+    assert_eq!(check["comparison"], request["comparison"]);
+    assert_eq!(request["id"], code["id"]);
+    let message = format!(
+        "palveni-connect/access/v1|SH|{}|{}|{}|{}",
+        code["id"].as_str().unwrap(),
+        receiving.identity.public(),
+        check["comparison"].as_str().unwrap(),
+        request["challenge"].as_str().unwrap()
+    );
+    let sign = |key: &SecretIdentity| {
+        key.sign(message.as_bytes())
+            .iter()
+            .fold(String::new(), |mut s, b| {
+                use std::fmt::Write;
+                write!(&mut s, "{b:02x}").unwrap();
+                s
+            })
+    };
+    let confirm = json!({"op":"confirm","id":request["id"],"signature":sign(&origin.identity),
+        "presenceSignature":sign(&presence)});
+    assert!(
+        !post(&recipient_token, confirm.clone())
+            .await
+            .status()
+            .is_success()
+    );
+    post(&owner_token, confirm)
+        .await
+        .error_for_status()
+        .unwrap();
+    let nodes = recipient.nodes().await.unwrap();
+    assert_eq!(nodes[0].services.len(), 1);
+    assert_eq!(nodes[0].services[0].id, "echo");
+    let tunnel = within("app grant", receiving.connector.open(&home.id, None))
+        .await
+        .unwrap();
+    let forward = tunnel
+        .forward("echo", "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(echo_via(forward.local_addr(), b"access").await, b"access");
+    assert!(tunnel.open_stream("bulk").await.is_err());
+    let grant = &read(&owner_token).await["grants"][0];
+    post(&owner_token, json!({"op":"revoke","id":grant["id"]}))
+        .await
+        .error_for_status()
+        .unwrap();
+    within("app access revoked", tunnel.closed()).await;
+    assert!(recipient.nodes().await.unwrap().is_empty());
+    origin.connector.close().await;
+    receiving.connector.close().await;
+    home.node.shutdown().await;
+    world.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn family_approval_is_device_specific_even_without_a_node_lock() {
     let world = World::start(both_relays()).await;
     let owner = world.user("owner", false).await;

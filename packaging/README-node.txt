@@ -20,7 +20,27 @@ Quick start
 
 Use the same node in another app
 --------------------------------
-Keep the original enrollment. For the default service open
+Keep the original enrollment. If the other app already uses the owner's
+Connect account, refresh and select the service. Otherwise, sign in on
+the same server with the recipient's own account.
+
+Use control server 0.4.2 or later and compatible apps. Check the server's
+/v1/info version. Updating only the home node does not enable app codes.
+On the default service, turn on remote access in each app. A generated
+username needs no separate password. For a custom server use the account
+provided by its operator. Open Node Sharing.
+Use Connect My Other App or Device (ME-, 5 minutes) only for your own
+devices and all current services on your nodes. For specific services,
+choose Share with Someone Else (SH-, 24 hours), a node and a duration.
+Scan or enter the full code and choose Request Access. Match the six
+digits, device, services and expiry. Authenticate on the issuing device.
+Locked nodes also need local approval using the commands below. Cancel
+unexpected requests. If you approved by mistake, revoke the device on
+each affected node in Authorized Devices and cancel pending approvals.
+The code does not transfer your login, subscription or media passwords.
+
+For website invitations (including control server 0.4.1), on the default
+service open
 https://palveni.com/account?tab=connect and look under My family.
 If needed, choose Node Sharing > Link Website Account in the owner's app,
 enter the pairing code under Link app on the site, then confirm in that app.
@@ -72,7 +92,14 @@ PalveniNode.exe 即可在系统托盘与图形界面中管理节点、服务与�
    palveni-node --config node.toml service add 家里的音乐 --target 127.0.0.1:4533
    在 App 里选择服务并登录。
 
-给其他 App 或家人使用时保留原节点。默认服务在 https://palveni.com/account?tab=connect
+给其他 App 或家人使用时保留原节点。登录同一主人账号可直接选已有服务。
+跨账号时，接收方先在同一控制端登录自己的账号。两端 App 和控制端都支持接入码时，
+进入「节点共享」。本人设备可用「接入我的其他 App 或设备」（ME-，5 分钟）访问自有节点的
+全部现有服务。给别人或只开部分服务时选「分享给其他人」（SH-，24 小时），选节点、服务和期限。
+接收方扫码或输入完整代码，点「申请访问」。主人核对双方六位数字、设备、服务和期限，
+在发码设备完成系统验证。已锁节点另需在节点本机审批，命令见上文。
+
+走网站邀请时（含控制端 0.4.1），默认服务在 https://palveni.com/account?tab=connect
 的「我的家庭」管理。若还没列出主人账号，在主人 App「节点共享 › 关联网站账号」生成关联码，
 网站点「关联 App」输入后，回到原 App 确认配对。在节点点「共享」，选择服务、对象和期限。
 接收方用另一账号在「节点共享 › 申请访问」输入邀请码。逐台邀请，核对设备指纹、服务和期限。

@@ -18,7 +18,7 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 - **Peer to peer first.** Apps and home nodes talk directly over QUIC ([iroh](https://github.com/n0-computer/iroh)) whenever the network allows it; relays only help to set the connection up.
 - **Relaying costs bandwidth, so it is off by default.** A rate-limited *signal relay* is always there for setting up connections. The *data relay*, fast enough for media, stays off until the operator switches it on and grants an allowance to a registration channel or an account; it limits each connection (50 Mbit/s by default), so one person cannot take a relay's whole uplink.
 - **Invite-only sign-up.** Registration is closed by default. Administrators create registration channels and hand out their invite codes; each channel has its own account limit and data-relay policy, which can be overridden per account.
-- **[One node for several apps](#one-node-for-several-apps)**. Enroll the node once under one owner. On the website, choose which services to share with another app or family member, set the duration and approve each device. [Share an existing node](#manage-an-existing-node-on-the-website) or [ask an AI assistant for help](#install-with-an-ai-assistant).
+- **[One node for several apps](#one-node-for-several-apps)**. Enroll the node once under one owner. [Use an app access code](#connect-or-share-in-the-app), [invite a device on the website](#manage-an-existing-node-on-the-website) or [ask an AI assistant for help](#install-with-an-ai-assistant).
 - **Edges in several regions.** Extra relays join with a one-time token; every endpoint measures its latency to all of them and homes on the nearest.
 - **Accounts from your own site.** People who already have an account on the operator's website sign in with it; the website finds, lists, prepares, changes and removes their accounts (above all their data-relay access) through an internal API that only answers on the private network. See [Accounts from another site](#accounts-from-another-site).
 - **The server never holds your content, nor where your home is.** Tunnels are end-to-end encrypted, and the control server keeps no network addresses of home nodes. The *node lock*, which apps can set on every new node, makes a node accept only devices certified by keys its owner holds, so the control server alone cannot open it. See [What the server can see](#what-the-server-can-see).
@@ -28,6 +28,8 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 ## Contents
 
 - [One node for several apps](#one-node-for-several-apps)
+  - [Default server](#default-server) · [Self-hosted control server](#self-hosted-control-server)
+  - [Scan or enter a code](#connect-or-share-in-the-app) · [Sent a code by mistake?](#manage-shares-and-troubleshoot)
 - [Screenshots](#screenshots)
 - [How it works](#how-it-works)
 - [Architecture](#architecture)
@@ -45,9 +47,39 @@ Palveni Connect is a small, self-hostable connection service with one job: letti
 
 ## One node for several apps
 
-Suppose Primuse already uses your NAS and you want Viozi to reach Jellyfin and LineBy to read books over WebDAV. **Keep the existing node and its owner account.** Add any missing services on that node, then invite each app separately. Each app signs in with its own account. Even with the same Apple Account, the apps may have different Connect accounts. If the target app is already signed in as the owner, select the existing service directly.
+Suppose Primuse already uses your NAS and you want Viozi to reach Jellyfin and LineBy to read books over WebDAV. **Keep the existing node and its owner account.** Add any missing services on that node, then connect each app separately. We recommend home node [0.4.1](https://github.com/chenqi92/palveni-connect/releases/tag/v0.4.1) or later. The default control server is `https://connect.palveni.com`.
 
-These steps use the default server, `https://connect.palveni.com`. Use app versions with **Node Sharing**. We recommend home node [0.4.1](https://github.com/chenqi92/palveni-connect/releases/tag/v0.4.1) or later. If you run your own control server, see [Website management of home nodes](#website-management-of-home-nodes).
+**Can someone sign in as me with a code?** No. Scanning only fills the field. After they apply, you still have to approve the request. The receiving device keeps its own account and can connect only to approved services. Ownership, account management rights, app subscriptions and media passwords stay with you. Relayed traffic uses the node owner's allowance.
+
+Check the **control server address** in the app. If you installed a home node on your NAS and kept the default address, follow [Default server](#default-server). If your node and apps use a separate server run by you or another operator, follow [Self-hosted control server](#self-hosted-control-server). Codes work only within one control server. New here? [Add your first node](#add-your-first-node).
+
+### Default server
+
+1. **Keep the original app signed in.** In Primuse, check that you own the node and it has the services you need. In Viozi or LineBy, choose **Turn On Remote Access**. Existing users can also use their usual sign-in method.
+2. **Refresh the target app's node list first.** If the service is there, select it. A generated username is normal. The identity service issues a ticket for each app. Connect creates the account on first sign-in and reuses that identity later. No separate password is needed. Apps using the same Apple Account can have different Connect accounts.
+3. **Need access?** Open **Node Sharing** in the original app to [issue a code and approve the request](#connect-or-share-in-the-app). To give Viozi access only to Jellyfin, use **Share with Someone Else** and select just Jellyfin. On a single phone, copy the code and switch apps.
+4. **No option to issue a code?** [Invite the device](#invite-another-app-or-family-member) from **My family** in [Palveni Account](https://palveni.com/account?tab=connect). If the owner account is missing, [link it first](#manage-an-existing-node-on-the-website). Pairing lets the website manage nodes and sharing while each app keeps its sign-in. Keep the website pairing code private.
+
+### Self-hosted control server
+
+1. Select the same server the node joined in both apps. On a custom server, Primuse, Viozi and LineBy use the username and password supplied by the operator. The official website and one-tap sign-in do not manage this server.
+2. **Already signed in as the owner in both apps?** Refresh and select the service. Skip invitations and enrollment. Use this account only on your own devices because it has management privileges. Locked nodes still require trusted device certificates.
+3. **Using separate accounts or inviting family?** Have the recipient sign in to their own regular account. The owner can [choose services, issue a code and approve](#connect-or-share-in-the-app) without setting up a website. Ask the operator for a separate account if needed. Keep the owner's password private.
+4. **Older control server?** Use the operator's family management site if available. Otherwise ask the operator to update the control server, keeping its data volume, configuration and node ownership. Updating only the NAS node will not enable app codes.
+
+### Connect or share in the app
+
+**Requirements** — Use control server **0.4.2 or later** and two apps with access code support. Server releases, the hosted service and the apps update separately. Check the `version` field at `/v1/info` on your control server and look for the corresponding options under **Node Sharing** in each app.
+
+If the options are missing, check that you own a node with services and use a regular account. Admin and device test accounts cannot issue codes. For older sessions missing a device binding, sign in again and register this device.
+
+1. **Choose the scope** in **Palveni Connect › Node Sharing** on the owner's iPhone, iPad or Mac. Each code works once for one device.
+   - **Connect My Other App or Device** (`ME-`, 5 minutes) covers all current services on all your own nodes with services. It excludes nodes shared with you and anything added later. Use this only for your own devices.
+   - **Share with Someone Else** (`SH-`, 24 hours) lets you expand one node, select specific services and choose 1, 7 or 30 days or **Until revoked**. Choose **Create Sharing Code**. Use this for your own apps too if you want to limit access. A fixed duration starts at code creation.
+2. **Request access.** Sign in with the recipient's own account on the same server. Open **Node Sharing**, choose **Scan QR Code** or enter the entire code including its prefix, then select **Request Access**. Scanning only fills the field. Enter the code manually on Apple TV, when switching apps on one phone or if the camera is unavailable. Leave **Add Node** alone.
+3. **Verify on the original device.** Keep Node Sharing open on both sides. Match the six digits, account, app, device, services and expiry. Approve personal access only for a device you control. Select **Verify and Allow** and authenticate on the issuing device using Face ID, Touch ID or its passcode or password. Both modes require verification. No Connect password is needed. Cancel unfamiliar, misdirected or mismatched requests. If verification is unavailable, set up device authentication or use a website invitation.
+4. **Locked nodes require local approval too.** Before the code expires, [approve on each locked node](#approve-on-a-locked-node), checking the request ID and recipient fingerprint. Unlocked nodes become available after the original device approves. If lock status is unknown, bring the node online and let it sync.
+5. **Check or revoke access.** Refresh, return to the node list, select a service and sign in with its own credentials. Under **Authorized Devices**, the owner can choose **Revoke Device Access** for one device on one node. Other devices retain their grants. Approving again replaces that device's scope and duration on that node. Select every service you want to keep.
 
 ### Add your first node
 
@@ -73,6 +105,7 @@ These steps use the default server, `https://connect.palveni.com`. Use app versi
 
 | Code | Where to enter it |
 |---|---|
+| App-generated personal code (`ME-`) or sharing code (`SH-`) | Scan or enter it in **Node Sharing**, then verify on the issuing device |
 | Enrollment code shown by the node | **Add node** in the owner's app or on the site, once when enrolling |
 | Pairing code from the owner's app | **Link app** on the site, then confirm on the original device |
 | Invitation code created with **Share** on the site | **Node Sharing › Request Access** in the recipient's app |
@@ -80,7 +113,7 @@ These steps use the default server, `https://connect.palveni.com`. Use app versi
 
 ### Approve on a locked node
 
-Run these commands on the node with the configuration and data directory it uses. Review the request first. Replace `fi_…` with the **invitation ID** and the path with the **private lock key file** matching a public key this node already trusts. When prompted, type the fingerprint shown on the requesting device.
+Run these commands on the node with the configuration and data directory it uses. Review the request first. Replace `fi_…` with the complete **invitation ID** from the list (app requests start with `fa_`) and the path with the **private lock key file** matching a public key this node already trusts. When prompted, type the fingerprint shown on the requesting device.
 
 ```sh
 palveni-node sharing list
@@ -91,7 +124,16 @@ With the [NAS Compose template](deploy/node-compose.yaml), run `docker exec -it 
 
 ### Manage shares and troubleshoot
 
-- **End access.** The owner can cancel an unused invitation, reject a request or choose **Revoke access** for an active share. Recipients who link their account can choose **Shared with me › Leave share**. Revoking or leaving affects every device on the receiving account for that share. **Unlink app** ends website management only. Existing shares remain active.
+| What happened | What to do |
+|---|---|
+| Sent the wrong code or got an unfamiliar request | Choose **Cancel** on the issuing device. For website invitations use **Cancel invitation** or **Reject**. Verify the receiving device yourself. System authentication confirms your approval but cannot identify the intended recipient for you. Decline any mismatch. |
+| Already approved by mistake | In **Node Sharing › Authorized Devices**, revoke the device on each affected node. Cancel any remaining local approvals separately. The server stops issuing grants and the node closes affected connections on its next sync. Revocation cannot recall downloaded files. |
+| Still waiting after scanning | Choose **Request Access** on the receiving device. Refresh and verify on the device that issued the code. Set up a device passcode if needed. If you lose access to that device, let the code expire and issue another from an authorized device. |
+| Invalid code or adding a second device | Check the server, code type and prefix. A claimed, canceled or expired code cannot be reused. Issue a fresh code and finish approval before the deadline. Code expiry does not end an approved grant. |
+| Only some personal nodes work | Unlocked nodes can work immediately after approval. [Approve each locked node locally](#approve-on-a-locked-node). Services added later need a new approval. |
+| Need to limit file access | Give each person an account in the media or file service with the appropriate folders and read/write permissions. A service without its own sign-in may expose content as soon as a device can connect. |
+
+- **End access on the website.** The owner can cancel an unused invitation, reject a request or choose **Revoke access** for an active share. Recipients who link their account can choose **Shared with me › Leave share**. Revoking or leaving affects every device on the receiving account for that share. **Unlink app** ends website management only. Existing shares remain active.
 - **Missing node or service.** Check the owner account, the server selected in the target app and which device applied. Check that the node is online and the service was added and selected. Ask for a fresh invitation if the code expired or was used. If you're signed in as the owner, just refresh the node list.
 - **Listed but unreachable.** Check the service address, port, protocol and credentials, then this device's approval, share expiry and app access. Invitations grant no extra app entitlements or data relay access. If a direct path fails, check the [node owner's relay limits](#relay-usage-and-concurrency).
 
@@ -642,7 +684,7 @@ curl -sS -X PATCH http://10.0.0.57:7271/internal/v1/identities/palveni-site/42 \
 
 ### Website management of home nodes
 
-On a self-hosted server, several apps can sign in as the same owner, register their own devices and select existing services. For per-device sharing across accounts, integrate your own website with the family API below. Primuse, Viozi and LineBy show **Link Website Account** only on the default service. Your site can directly manage ordinary accounts that sign in through it. Delegation from other accounts also requires a client supporting your site's pairing flow.
+On a self-hosted server, several apps can sign in as the same owner, register their own devices and select existing services. App access codes work without a website. For website management, integrate your own site with the family API below. Primuse, Viozi and LineBy show **Link Website Account** only on the default service. Your site can directly manage ordinary accounts that sign in through it. Delegation from other accounts also requires a client supporting your site's pairing flow.
 
 We recommend upgrading the control server and home nodes together to 0.4.1 or later. Use the internal credentials above from the website backend. Append the paths below to `/internal/v1/family/{provider}/{subject}`. Use the returned Connect account ID for `{account}`. The website sign-in account (`direct: true`) appears automatically. A website identity can also manage up to 20 delegated app accounts. Each app account can delegate to one website identity at a time.
 
@@ -658,6 +700,8 @@ We recommend upgrading the control server and home nodes together to 0.4.1 or la
 | `DELETE /{account}/shares/{id}` | Revoke as owner or leave as recipient |
 
 Apps use their own sessions on the public API.
+
+- On updated servers, `GET /v1/family/access` returns owned nodes, outgoing requests, incoming checks and device grants. Use `POST /v1/family/access` with `op` set to `personal` or `guest` to issue a code, `claim` to request access, `confirm` to approve, `cancel` to cancel or `revoke` to withdraw a device grant. Claims and approvals are bound to the session's registered device. Approval requires signatures from the issuing device and an independent key protected by system authentication. The owner session stays on the original device.
 
 - Create a pairing code with `POST /v1/family/invites` and `{"kind":"web"}`. After the site claims it, check the website user in the original app and send `{}` to `POST /v1/family/invites/{id}/approve`. This endpoint only confirms website pairing.
 - Recipients send `{"code":"…","deviceId":"…"}` to `POST /v1/family/claim`. Match the invitation ID in `claims` from `GET /v1/family?deviceId=…`. When `shareId` appears, refresh the nodes and pass the returned `certificates` to the client. Refresh certificates after restoring a session too.
@@ -758,34 +802,46 @@ what success looks like. Wait for me to confirm before continuing.
 1. Ask which control server I use, who owns the node, the target app and device, which services
    to share and for how long. If I'm only receiving an invitation, start at step 4. If the app
    is already signed in as the owner, refresh and link the source without inviting myself.
+   Check the control server address in the app. A NAS node with the default address still uses
+   the default service. Both apps must use the same control server.
 2. If you have host access, identify the existing installation and configuration. Check online
    status, lock and services with palveni-node status and palveni-node service list inside
    the existing container or on the node. Only add a missing service after I confirm its name,
    kind and host:port. Preserve the installation, enrollment, service IDs, control server, data
    volume and lock. If you lack host access, guide me through the node UI.
-3. For the default server use My family at https://palveni.com/account?tab=connect.
-   If the owner is missing, guide me to Palveni Connect > Node Sharing > Link Website Account
-   in the owner's app. I'll enter the code under Link app on the site, check the account and
-   choose Confirm Pairing on the original device within 5 minutes.
-   On the node card, choose Share, select services, Another app or Family member, and a duration.
-   Have me create the invitation. A new approval for this device replaces its permissions, so
-   check which services to keep. For a custom server, check for its own management site first.
-4. Guide me to sign in to the receiving account on the same server in the target app, open
-   Node Sharing, enter the full invitation code privately and choose Request Access. Skip Add Node.
-   Invite each device separately. Complete approval before expiry, up to 5 minutes for Another app
-   or 24 hours for Family member.
-5. Have the owner check the account, app, fingerprint on the requesting device, services and
-   expiry. The owner approves on the website for an unlocked node. For a locked node, review
-   palveni-node sharing list locally. Guide the owner to run
+3. Check that /v1/info reports control server version 0.4.2 or newer and both apps have the
+   required options. Updating only the home node is insufficient.
+   On either server type, choose Connect My Other App or Device (ME-, 5 minutes) only for my
+   own device if I want all current services on all nodes I own. Otherwise choose Share with
+   Someone Else (SH-, 24 hours), one node, specific services and a duration. Reapproval replaces
+   the old scope on that device and node. Check which services to keep.
+   On older versions, use a website invitation. For the default service open My family at
+   https://palveni.com/account?tab=connect. If delegation is needed, use Node Sharing >
+   Link Website Account, Link app on the site, and confirm pairing on the original device.
+   Use Share to pick services, recipient type and duration. A custom server uses its own site.
+   If that interface is missing, refer me to the operator. Never ask for the owner's password
+   or try to pair a custom server account with the official website.
+4. Have the recipient sign in to the same server with their own account. On the default service
+   they can turn on access without setting a password for the generated username. On a custom server
+   these apps use an operator-issued username and password. Request a separate account if needed.
+   In Node Sharing, scan or enter the prefixed code or enter the 16-character website invitation, then choose
+   Request Access. One code per device. Skip Add Node. Owners already signed in can use services directly.
+5. For an app code, have me match the six digits, account, app, device, services and expiry on both
+   sides, choose Verify and Allow on the issuing device and personally complete system authentication.
+   For website invitations, have the owner check the fingerprint and scope and approve unlocked nodes
+   on the site. Cancel unknown, misdirected or mismatched requests. For either path on locked nodes,
+   check palveni-node sharing list locally. Guide the owner to run
    palveni-node sharing approve <invitation-ID> --key <existing-local-lock-private-key-file>
-   and type the fingerprint personally. If lock status is unknown, check the version and sync.
-   Stop if the key is unavailable or the fingerprints differ. Keep the lock in place.
+   and type the fingerprint personally. Stop on an unknown lock state, missing key or mismatched
+   fingerprint. Preserve the lock.
 6. Have me refresh on the receiving device, verify access, add or link the source, sign in to
-   the underlying service and test playback or reading from outside the LAN. Explain how to
-   revoke or leave the share. Report completed checks and anything still unverified.
+   the underlying service and test playback or reading from outside the LAN. Check file permissions
+   in that service. Cancel misdirected codes. After a mistaken approval, revoke the device per node in
+   the app and cancel pending requests. Website revocation affects every device on that share.
+   Report completed checks and anything still unverified.
 
-Never request or repeat passwords, tokens, private keys, codes or QR images in chat.
-Leave pairing confirmation, invitation delivery and approvals to me.
+Never request or repeat passwords, tokens, private keys, codes, verification digits or QR images in chat.
+Leave system authentication, pairing confirmation, invitation delivery and approvals to me.
 ````
 
 ### A. Home node (connect.palveni.com)
@@ -822,7 +878,7 @@ Repository https://github.com/chenqi92/palveni-connect, default server https://c
 6. Use docker exec <container> palveni-node status to check owner, online status, lock and services.
    Stop on an owner mismatch. Help me add or link a source and test it from outside the LAN.
    For other apps or family use “Share an existing node” in the README for each device. Leave
-   pairing, fingerprint checks and approval on the site or locked node to me. Report verified
+   approval on the issuing device or website and any locked node to me. Report verified
    results separately from steps still awaiting confirmation.
 ````
 
@@ -838,7 +894,8 @@ Use deploy/node.toml and deploy/compose.yaml at https://github.com/chenqi92/palv
    matching node only check status, services and sharing. Show redacted changes for approval first.
 2. For a new node ask for the owner, node name and service kinds and host:port for each app.
    Guide me to select the custom server and sign in on the owner's app. Pin palveni/palveni-node
-   to the server's version. For per-device sharing verify both support the 0.4.1 approval flow.
+   to the server's version. Website invitations require 0.4.1 or later for per-device approval.
+   App codes also require control server 0.4.2 or later and two compatible apps.
 3. In node.toml set control_url, server_key, data_dir = "/data", name and one [[service]] per
    approved service with id, name, kind and target. Use host networking, a read-only root,
    cap_drop ALL, no-new-privileges, automatic restart, persistent /data and a read-only config
@@ -852,12 +909,13 @@ Use deploy/node.toml and deploy/compose.yaml at https://github.com/chenqi92/palv
    recreate with the same volume. Never request or show codes, passwords, tokens or private keys.
 5. Check owner, online status, lock and services with docker exec <container> palveni-node status.
    Use the same server in every app. The owner can link services directly. For other accounts,
-   check that my own site can manage the owner account, invite there and request access
-   in Node Sharing in the recipient's app. Have the owner check the fingerprint and approve
-   on my site for unlocked nodes. For a locked node, guide the owner to run palveni-node sharing list,
+   follow “Share an existing node” to choose a personal or restricted app code. Let the owner
+   verify the request and authenticate on the issuing device. Older servers use the operator's
+   own website for invitations, fingerprint checks and approval of unlocked nodes.
+   Either path requires the owner to approve locked nodes locally with palveni-node sharing list,
    then palveni-node sharing approve <invitation-ID> --key <local-lock-private-key-file>
-   and type the fingerprint personally. If integration is missing, explain what's needed. Don't switch to the
-   official site, expose the internal API or substitute an account-wide share.
+   and type the fingerprint personally. If neither path is available, explain what is missing.
+   Don't use the official website, expose the internal API or substitute an account-wide share.
 6. Walk me through choosing each service, signing in and testing from outside the LAN. Report
    changes, completed checks and remaining steps.
 ````
