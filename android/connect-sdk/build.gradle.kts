@@ -21,7 +21,7 @@ fun readWorkspaceVersion(): String {
 val sdkVersion = readWorkspaceVersion()
 val sdkGroupId = providers.gradleProperty("mavenGroupId").orNull?.trim()?.takeIf { it.isNotEmpty() }
     ?: System.getenv("MAVEN_GROUP_ID")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: "com.kkape"
+    ?: "com.palveni"
 val sdkArtifactId = providers.gradleProperty("mavenArtifactId").orNull?.trim()?.takeIf { it.isNotEmpty() }
     ?: System.getenv("MAVEN_ARTIFACT_ID")?.trim()?.takeIf { it.isNotEmpty() }
     ?: "palveni-connect-android"
@@ -108,7 +108,7 @@ afterEvaluate {
                         developer {
                             id.set("chenqi92")
                             name.set("chenqi92")
-                            email.set("hi@kkape.com")
+                            email.set("hi@yzs.ai")
                         }
                     }
 

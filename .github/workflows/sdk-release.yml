@@ -1,6 +1,6 @@
 # 构建并发布客户端 SDK：
 #   1. Android Client SDK (AAR)：arm64-v8a + armeabi-v7a + x86_64，支持发布至 Maven Central
-#      (Sonatype Central Portal，默认 groupId com.kkape，沿用 MAVEN_USERNAME / MAVEN_PASSWORD /
+#      (Sonatype Central Portal，默认 groupId com.palveni，沿用 MAVEN_USERNAME / MAVEN_PASSWORD /
 #      GPG_PRIVATE_KEY / GPG_PASSPHRASE) 与 GitHub Packages。
 #   2. Python Client SDK (PyPI: palveni-connect)：构建 Linux (x86_64 / aarch64)、
 #      macOS (universal2: arm64 + x86_64)、Windows (win_amd64) 预编译 Wheel 及源码包 sdist，
@@ -30,10 +30,10 @@ on:
         type: boolean
         default: true
       maven_group_id:
-        description: "Maven groupId（默认 com.kkape）"
+        description: "Maven groupId（默认 com.palveni）"
         required: false
         type: string
-        default: "com.kkape"
+        default: "com.palveni"
   workflow_call:
     inputs:
       version:
@@ -51,7 +51,7 @@ on:
       maven_group_id:
         type: string
         required: false
-        default: "com.kkape"
+        default: "com.palveni"
 
 permissions:
   contents: read
@@ -85,7 +85,7 @@ jobs:
             echo "::error::版本号格式必须为 1.2.3（不带 v），当前为: $v"
             exit 1
           fi
-          grp="${INPUT_GROUP:-com.kkape}"
+          grp="${INPUT_GROUP:-com.palveni}"
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
           echo "maven_group=$grp" >> "$GITHUB_OUTPUT"

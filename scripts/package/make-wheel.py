@@ -50,7 +50,7 @@ def build_wheel(
             "Summary: Python client SDK for opening encrypted QUIC tunnels to Palveni Connect home nodes",
             "Home-page: https://github.com/chenqi92/palveni-connect",
             "Author: chenqi92",
-            "Author-email: hi@kkape.com",
+            "Author-email: hi@yzs.ai",
             "License: MIT",
             "Requires-Python: >=3.9",
             "Classifier: Development Status :: 4 - Beta",

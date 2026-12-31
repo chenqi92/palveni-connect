@@ -10,7 +10,7 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
 authors = [
-    {name = "chenqi92", email = "hi@kkape.com"}
+    {name = "chenqi92", email = "hi@yzs.ai"}
 ]
 keywords = ["palveni", "quic", "tunnel", "iroh", "p2p", "nat-traversal"]
 classifiers = [
