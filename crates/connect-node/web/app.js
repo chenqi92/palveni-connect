@@ -402,35 +402,9 @@
     return svg;
   }
 
-  let gradientCount = 0;
-  function brandMark() {
-    const id = 'pn-g' + (++gradientCount);
-    const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 32 32');
-    svg.setAttribute('class', 'brand-mark');
-    svg.setAttribute('aria-hidden', 'true');
-    const make = (tag, attributes, parent) => {
-      const element = document.createElementNS(SVG_NS, tag);
-      for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
-      (parent || svg).append(element);
-      return element;
-    };
-    const defs = make('defs', {});
-    const gradient = make('linearGradient', { id, x1: 0, y1: 0, x2: 1, y2: 1 }, defs);
-    make('stop', { offset: 0, 'stop-color': '#f0a35e' }, gradient);
-    make('stop', { offset: 0.45, 'stop-color': '#d97757' }, gradient);
-    make('stop', { offset: 1, 'stop-color': '#7b8cde' }, gradient);
-    make('rect', { width: 32, height: 32, rx: 9, fill: '#17171e' });
-    make('path', { d: 'M9 21.5 16 9.5l7 12', fill: 'none', stroke: `url(#${id})`, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
-    make('path', { d: 'M9 21.5h14', fill: 'none', stroke: `url(#${id})`, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': '2.2 3.2' });
-    make('circle', { cx: 16, cy: 9.5, r: 3, fill: '#f0a35e' });
-    make('circle', { cx: 9, cy: 21.5, r: 3, fill: '#d97757' });
-    make('circle', { cx: 23, cy: 21.5, r: 3, fill: '#7b8cde' });
-    return svg;
-  }
-
   function brand() {
-    return h('div', { class: 'brand' }, brandMark(),
+    return h('div', { class: 'brand' },
+      h('img', { class: 'brand-mark', src: 'icon.svg', alt: '' }),
       h('div', null, h('div', { class: 'brand-name' }, 'PALVENI NODE'), h('div', { class: 'brand-sub' }, t('node'))));
   }
 
@@ -529,7 +503,7 @@
     ];
     return {
       status: {
-        version: '0.2.7', nodeKey: '5f0c9d2a41b7e86c3d10a9f2e47b6c58d93a0e1f2b4c6d8e0a1b3c5d7e9f1a2b', name: 'home-nas',
+        version: '0.4.3', nodeKey: '5f0c9d2a41b7e86c3d10a9f2e47b6c58d93a0e1f2b4c6d8e0a1b3c5d7e9f1a2b', name: 'home-nas',
         controlUrl: 'https://connect.example.com', dataDir: '/var/packages/PalveniNode/var',
         account: { ownerName: 'alice', controlUrl: 'https://connect.example.com', deviceId: 'dev_01', enrolledAt: at(9 * 86400), enrolledWith: 'code' },
         enrolling: null, enrollError: null, running: true, online: true, suspended: false, lastSyncAt: at(6),
@@ -537,7 +511,7 @@
         network: { relays: [], udpV4: true, udpV6: true, mappingVaries: false, measuredAt: at(20) },
         lock: { locked: true, keys: ['7aa9-5f00-ab30-7937'], generation: 2, firstLockUntil: null },
         services: 4, web: { enabled: true, openUntil: null, listening: ['0.0.0.0:7272', '[::]:7272'], passwordSet: true, gateway: false },
-        update: { currentVersion: '0.2.7', latestVersion: null, updateAvailable: false, canSelfUpdate: true, installKind: 'standalone', manualCommand: null, assetUrl: null, pendingRestartVersion: null },
+        update: { currentVersion: '0.4.3', latestVersion: null, updateAvailable: false, canSelfUpdate: true, installKind: 'standalone', manualCommand: null, assetUrl: null, pendingRestartVersion: null },
         now: now(),
       },
       services: () => [
@@ -576,12 +550,12 @@
     if (path === 'v1/services' && method === 'GET') return DEMO.services();
     if (path === 'v1/services/probe') return DEMO.found;
     if (path === 'v1/update/check') {
-      DEMO.status.update = Object.assign({}, DEMO.status.update, { latestVersion: '0.2.8', updateAvailable: true });
+      DEMO.status.update = Object.assign({}, DEMO.status.update, { latestVersion: '0.4.4', updateAvailable: true });
       return DEMO.status.update;
     }
     if (path === 'v1/update/apply') {
-      DEMO.status.version = '0.2.8';
-      DEMO.status.update = Object.assign({}, DEMO.status.update, { currentVersion: '0.2.8', updateAvailable: false, pendingRestartVersion: '0.2.8' });
+      DEMO.status.version = '0.4.4';
+      DEMO.status.update = Object.assign({}, DEMO.status.update, { currentVersion: '0.4.4', updateAvailable: false, pendingRestartVersion: '0.4.4' });
       return DEMO.status.update;
     }
     if (path.startsWith('v1/logs')) return DEMO.logs;

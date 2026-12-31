@@ -585,7 +585,7 @@ HICON create_badged_tray_icon(HINSTANCE hinst, BadgeState state) {
 
     int r = cx >= 24 ? 4 : 3;
     int cx_dot = cx - r - 1;
-    int cy_dot = cy - r - 1;
+    int cy_dot = r;
     uint32_t* px = static_cast<uint32_t*>(bits);
     for (int y = 0; y < cy; ++y) {
         for (int x = 0; x < cx; ++x) {
@@ -595,7 +595,7 @@ HICON create_badged_tray_icon(HINSTANCE hinst, BadgeState state) {
             if (d2 <= r * r) {
                 px[y * cx + x] = dot_argb;
             } else if (d2 <= (r + 1) * (r + 1)) {
-                px[y * cx + x] = 0xFF16161Cu;
+                px[y * cx + x] = 0xFF0E1015u;
             }
         }
     }

@@ -81,7 +81,7 @@ button, input { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------- brand */
 
 .brand { display: flex; align-items: center; gap: 12px; }
-.brand-mark { width: 36px; height: 36px; flex: none; filter: drop-shadow(0 6px 16px rgba(217, 119, 87, 0.35)); }
+.brand-mark { width: 36px; height: 36px; flex: none; filter: drop-shadow(0 5px 12px rgba(57, 124, 246, 0.22)); }
 .brand-name {
   font-weight: 800; letter-spacing: 0.03em; font-size: 14px; white-space: nowrap;
   background: var(--brand); -webkit-background-clip: text; background-clip: text; color: transparent;

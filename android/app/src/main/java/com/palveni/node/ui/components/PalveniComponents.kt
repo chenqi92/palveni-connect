@@ -1,7 +1,7 @@
 package com.palveni.node.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,21 +24,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.palveni.node.R
 import com.palveni.node.ui.i18n.AppStrings
 import com.palveni.node.ui.theme.LocalPalveniPalette
 
@@ -69,42 +63,11 @@ fun PalveniCard(
 
 @Composable
 fun BrandMark(size: Dp = 32.dp) {
-    val palette = LocalPalveniPalette.current
-    Canvas(modifier = Modifier.size(size)) {
-        val w = this.size.width
-        val h = this.size.height
-        val s = w / 32f
-        drawRoundRect(
-            color = Color(0xFF16161C),
-            cornerRadius = CornerRadius(8f * s, 8f * s)
-        )
-        val gradient = Brush.linearGradient(
-            colors = listOf(palette.amber, palette.accent, palette.peri),
-            start = Offset.Zero,
-            end = Offset(w, h)
-        )
-        val tri = Path().apply {
-            moveTo(9f * s, 21.5f * s)
-            lineTo(16f * s, 9.5f * s)
-            lineTo(23f * s, 21.5f * s)
-        }
-        drawPath(
-            path = tri,
-            brush = gradient,
-            style = Stroke(width = 2.4f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        )
-        drawLine(
-            brush = gradient,
-            start = Offset(9f * s, 21.5f * s),
-            end = Offset(23f * s, 21.5f * s),
-            strokeWidth = 2.4f * s,
-            cap = StrokeCap.Round,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.2f * s, 3.2f * s))
-        )
-        drawCircle(color = palette.amber, radius = 3f * s, center = Offset(16f * s, 9.5f * s))
-        drawCircle(color = palette.accent, radius = 3f * s, center = Offset(9f * s, 21.5f * s))
-        drawCircle(color = palette.peri, radius = 3f * s, center = Offset(23f * s, 21.5f * s))
-    }
+    Image(
+        painter = painterResource(R.drawable.ic_brand),
+        contentDescription = null,
+        modifier = Modifier.size(size)
+    )
 }
 
 @Composable

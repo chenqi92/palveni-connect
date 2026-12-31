@@ -158,38 +158,12 @@ final class StatusBarController: NSObject {
 
     private static func makeMenuBarIcon(state: NodeBadgeState) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { _ in
-            let fg = NSColor.labelColor
-            let top = NSPoint(x: 9.0, y: 14.2)
-            let left = NSPoint(x: 4.0, y: 5.2)
-            let right = NSPoint(x: 14.0, y: 5.2)
-
-            let edges = NSBezierPath()
-            edges.move(to: left)
-            edges.line(to: top)
-            edges.line(to: right)
-            edges.lineWidth = 1.6
-            edges.lineCapStyle = .round
-            edges.lineJoinStyle = .round
-            fg.withAlphaComponent(state == .stopped ? 0.45 : 0.92).setStroke()
-            edges.stroke()
-
-            let base = NSBezierPath()
-            base.move(to: left)
-            base.line(to: right)
-            base.lineWidth = 1.4
-            base.setLineDash([2.0, 2.2], count: 2, phase: 0)
-            fg.withAlphaComponent(state == .stopped ? 0.35 : 0.75).setStroke()
-            base.stroke()
-
-            for pt in [top, left] {
-                let r: CGFloat = 2.1
-                let dot = NSBezierPath(
-                    ovalIn: NSRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-                )
-                fg.withAlphaComponent(state == .stopped ? 0.45 : 0.95).setFill()
-                dot.fill()
-            }
+        let appIcon = NSApp.applicationIconImage
+        let image = NSImage(size: size, flipped: false) { bounds in
+            appIcon?.draw(
+                in: bounds, from: .zero, operation: .sourceOver,
+                fraction: state == .stopped ? 0.6 : 1
+            )
 
             let statusColor: NSColor
             switch state {
@@ -200,14 +174,13 @@ final class StatusBarController: NSObject {
             case .suspended:
                 statusColor = .systemRed
             case .stopped:
-                statusColor = fg.withAlphaComponent(0.45)
+                statusColor = .systemGray
             }
-            let sr: CGFloat = 2.6
-            let ring = NSBezierPath(
-                ovalIn: NSRect(x: right.x - sr, y: right.y - sr, width: sr * 2, height: sr * 2)
-            )
+            let dot = NSRect(x: 11.5, y: 11.5, width: 6, height: 6)
+            NSColor(white: 0.06, alpha: 1).setFill()
+            NSBezierPath(ovalIn: dot.insetBy(dx: -0.75, dy: -0.75)).fill()
             statusColor.setFill()
-            ring.fill()
+            NSBezierPath(ovalIn: dot).fill()
             return true
         }
         image.isTemplate = false

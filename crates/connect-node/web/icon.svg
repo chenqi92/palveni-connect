@@ -1,1 +1,109 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f0a35e"/><stop offset=".45" stop-color="#d97757"/><stop offset="1" stop-color="#7b8cde"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="#16161c"/><path d="M9 21.5 16 9.5l7 12" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 21.5h14" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="2.2 3.2"/><circle cx="16" cy="9.5" r="3" fill="#f0a35e"/><circle cx="9" cy="21.5" r="3" fill="#d97757"/><circle cx="23" cy="21.5" r="3" fill="#7b8cde"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="24" y1="12" x2="224" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#282937"/>
+      <stop offset="0.52" stop-color="#11131E"/>
+      <stop offset="1" stop-color="#080A12"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(192 192) scale(110)">
+      <stop offset="0" stop-color="#3563FF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#3563FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="20" y1="12" x2="220" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.29"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="P" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#FAC7E4"/>
+      <stop offset="0.36" stop-color="#F47DC0"/>
+      <stop offset="0.77" stop-color="#CC7CDB"/>
+      <stop offset="1" stop-color="#9D73E5"/>
+    </linearGradient>
+    <linearGradient id="L" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#F7C892"/>
+      <stop offset="0.36" stop-color="#ED7E02"/>
+      <stop offset="0.77" stop-color="#F19227"/>
+      <stop offset="1" stop-color="#E69A48"/>
+    </linearGradient>
+    <linearGradient id="E" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#FCECC6"/>
+      <stop offset="0.36" stop-color="#F9D27A"/>
+      <stop offset="0.77" stop-color="#F5B67C"/>
+      <stop offset="1" stop-color="#E39278"/>
+    </linearGradient>
+    <linearGradient id="I" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#ADE7CD"/>
+      <stop offset="0.36" stop-color="#40C88B"/>
+      <stop offset="0.77" stop-color="#77D896"/>
+      <stop offset="1" stop-color="#9FD799"/>
+    </linearGradient>
+    <linearGradient id="A" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#9BE0ED"/>
+      <stop offset="0.36" stop-color="#16B8D4"/>
+      <stop offset="0.77" stop-color="#46CBE3"/>
+      <stop offset="1" stop-color="#6CCDE2"/>
+    </linearGradient>
+    <linearGradient id="N" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#C7ECFE"/>
+      <stop offset="0.36" stop-color="#7DD3FC"/>
+      <stop offset="0.77" stop-color="#6EBBFB"/>
+      <stop offset="1" stop-color="#5B9AEC"/>
+    </linearGradient>
+    <linearGradient id="V" x1=".11" y1=".32" x2=".88" y2=".77">
+      <stop offset="0" stop-color="#DAD6FF"/>
+      <stop offset="0.36" stop-color="#A8A0FF"/>
+      <stop offset="0.77" stop-color="#8A96FF"/>
+      <stop offset="1" stop-color="#6984F0"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="169" y1="161" x2="217" y2="223" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#52E6FB"/>
+      <stop offset=".38" stop-color="#208CFF"/>
+      <stop offset=".72" stop-color="#424CEB"/>
+      <stop offset="1" stop-color="#835BF5"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="178" y1="156" x2="205" y2="227" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".8"/>
+      <stop offset=".6" stop-color="#A1C6FF" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#D9C5FF" stop-opacity=".58"/>
+    </linearGradient>
+  </defs>
+
+  <g id="tile">
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+    <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#glow)"/>
+    <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" stroke="url(#rim)" stroke-width="1.5"/>
+  </g>
+
+  <g id="emblem" transform="translate(113 114) scale(0.865)">
+    <g transform="rotate(0)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#P)"/>
+    </g>
+    <g transform="rotate(51.429)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#L)"/>
+    </g>
+    <g transform="rotate(102.857)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#E)"/>
+    </g>
+    <g transform="rotate(154.286)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#I)"/>
+    </g>
+    <g transform="rotate(205.714)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#A)"/>
+    </g>
+    <g transform="rotate(257.143)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#N)"/>
+    </g>
+    <g transform="rotate(308.571)">
+      <path fill-rule="evenodd" d="M0-98C0-64 27-50 17-29C14-23 12-20 4-16C-5-26-25-39 0-98Z" fill="url(#V)"/>
+    </g>
+  </g>
+
+  <g id="connect">
+    <circle cx="192" cy="194" r="40" fill="#080E24" fill-opacity=".64"/>
+    <circle cx="192" cy="192" r="37.5" fill="url(#badge)"/>
+    <circle cx="192" cy="192" r="36.5" stroke="url(#edge)" stroke-width="2"/>
+    <path transform="translate(192 192) rotate(-45)" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"
+          d="M-5-11H-15A11 11 0 0 0-15 11H-5 M5-11H15A11 11 0 0 1 15 11H5 M-10 0H10"/>
+  </g>
+</svg>

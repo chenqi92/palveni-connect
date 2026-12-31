@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="packaging/icons/icon_256.png" alt="" width="96" height="96">
+
 # Palveni Connect
 
 **一台家庭节点就能让 Primuse、Viozi 和 LineBy 访问家里的服务。优先直连，必要时按权限中转。**
@@ -295,7 +297,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 - App 以远程包的方式引用，固定到某个发布版本；SwiftPM 会下载那个版本附带的 XCFramework：
 
   ```swift
-  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.1")
+  .package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.3")
   ```
 
 - tvOS 模拟器的切片只有 arm64：Rust 没有 x86_64 tvOS 模拟器的预编译标准库。tvOS App 的目标（以及挂在它上面的测试目标）要设 `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`，否则面向通用 tvOS 模拟器的构建会链接失败。真机和 iOS 模拟器不受影响。
@@ -421,7 +423,7 @@ docker compose -f deploy/compose.yaml exec node paln  # 账号页按 c 显示加
 
 ### 绿联，以及任何装了 Docker 的 NAS
 
-1. 在 UGOS Pro 的 **Docker › 项目 › 创建** 粘贴 [`deploy/node-compose.yaml`](deploy/node-compose.yaml)。群晖 Container Manager 和其他 Docker NAS 也能使用此模板。部署前把示例镜像换成支持共享审批的版本，例如 `image: palveni/palveni-node:0.4.1`。
+1. 在 UGOS Pro 的 **Docker › 项目 › 创建** 粘贴 [`deploy/node-compose.yaml`](deploy/node-compose.yaml)。群晖 Container Manager 和其他 Docker NAS 也能使用此模板。部署前把示例镜像换成支持共享审批的版本，例如 `image: palveni/palveni-node:0.4.3`。
 2. 从容器日志获取**网页设置码**，在局域网打开 `http://<NAS>:7272` 设置密码。在「账号」页另行显示**节点加入码**，按[首次添加节点](#首次添加节点)完成绑定，再添加服务。也可用 `docker exec -it palveni-node paln`。不要将 7272 转发到公网。
 3. 已有项目只需在原项目更新镜像并重新部署，保留 `/data` 的原挂载和控制端地址。用 `docker exec palveni-node palveni-node status` 核对升级前后的节点 ID、主人、服务和在线状态。
 

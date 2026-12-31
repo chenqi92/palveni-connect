@@ -6,5 +6,7 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
     <color name="launch_bg">#0C0C10</color>
-    <color name="ic_launcher_background">#16161C</color>
+    <color name="ic_launcher_background">#121318</color>
+    <!-- Fit the mark in the central 64 dp of a 108 dp adaptive icon. -->
+    <fraction name="launcher_inset">20.37%</fraction>
 </resources>

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="packaging/icons/icon_256.png" alt="" width="96" height="96">
+
 # Palveni Connect
 
 **Reach your home services from Primuse, Viozi and LineBy through one node. Connect directly when possible and use a relay when needed and allowed.**
@@ -276,7 +278,7 @@ async fn open_navidrome(identity: &SecretIdentity) -> anyhow::Result<()> {
 Apps add it as a remote package pinned to a release; SwiftPM downloads the XCFramework attached to that release:
 
 ```swift
-.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.1")
+.package(url: "https://github.com/chenqi92/palveni-connect", exact: "0.4.3")
 ```
 
 The tvOS Simulator slice is arm64 only: Rust ships no prebuilt standard library for x86_64 tvOS simulators. A tvOS app target (and a test target hosted by it) sets `EXCLUDED_ARCHS[sdk=appletvsimulator*] = x86_64`, or generic tvOS Simulator builds fail to link. Devices and the iOS Simulator are not affected.
@@ -402,7 +404,7 @@ The package runs as its own user (`run-as: package`), never as root. Its data st
 
 ### UGREEN, and any NAS with Docker
 
-1. In UGOS Pro, open **Docker › Project › Create** and paste [`deploy/node-compose.yaml`](deploy/node-compose.yaml). The template also works on Synology Container Manager and other Docker NAS devices. Before deploying, change the example image to a version that supports sharing approvals, e.g. `image: palveni/palveni-node:0.4.1`.
+1. In UGOS Pro, open **Docker › Project › Create** and paste [`deploy/node-compose.yaml`](deploy/node-compose.yaml). The template also works on Synology Container Manager and other Docker NAS devices. Before deploying, change the example image to a version that supports sharing approvals, e.g. `image: palveni/palveni-node:0.4.3`.
 2. Get the **web setup code** from the container log. Open `http://<NAS>:7272` on the LAN to set a password. On the Account page display the separate **node enrollment code**, follow [Add your first node](#add-your-first-node) and add services. You can also use `docker exec -it palveni-node paln`. Keep port 7272 off the public internet.
 3. To upgrade, update the image and redeploy the original project with its existing `/data` mount and control URL. Compare the node ID, owner, services and online status before and after with `docker exec palveni-node palveni-node status`.
 

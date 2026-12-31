@@ -58,105 +58,30 @@ echo "==> Generating AppIcon.icns"
 ICONSET="$WORK/AppIcon.iconset"
 rm -rf "$ICONSET" "$WORK/AppIcon.icns"
 mkdir -p "$ICONSET"
-xcrun swift - "$ICONSET" <<'SWIFT'
+xcrun swift - "$ICONSET" "$ROOT/packaging/icons/palveni-node.svg" <<'SWIFT'
 import AppKit
-import CoreGraphics
-import Foundation
 
 let outDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+guard let icon = NSImage(contentsOfFile: CommandLine.arguments[2])?.representations.first else {
+    fatalError("Cannot load Palveni Node icon")
+}
 
 func renderIcon(px: Int) -> Data {
-    let s = CGFloat(px)
-    let scale = s / 32.0
-    let cs = CGColorSpaceCreateDeviceRGB()
-    let ctx = CGContext(
-        data: nil,
-        width: px,
-        height: px,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: cs,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
     )!
-    // Flip Y so coordinates match packaging/icons/palveni-node.svg (viewBox 0 0 32 32).
-    ctx.translateBy(x: 0, y: s)
-    ctx.scaleBy(x: scale, y: -scale)
-
-    // macOS squircle inset padding so icon sits harmoniously in Dock.
-    ctx.translateBy(x: 16, y: 16)
-    ctx.scaleBy(x: 0.88, y: 0.88)
-    ctx.translateBy(x: -16, y: -16)
-
-    let bgPath = CGPath(
-        roundedRect: CGRect(x: 0, y: 0, width: 32, height: 32),
-        cornerWidth: 7.4,
-        cornerHeight: 7.4,
-        transform: nil
-    )
-    ctx.addPath(bgPath)
-    ctx.setFillColor(CGColor(srgbRed: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x1c / 255.0, alpha: 1.0))
-    ctx.fillPath()
-
-    let c0 = CGColor(srgbRed: 0xf0 / 255.0, green: 0xa3 / 255.0, blue: 0x5e / 255.0, alpha: 1.0)
-    let c1 = CGColor(srgbRed: 0xd9 / 255.0, green: 0x77 / 255.0, blue: 0x57 / 255.0, alpha: 1.0)
-    let c2 = CGColor(srgbRed: 0x7b / 255.0, green: 0x8c / 255.0, blue: 0xde / 255.0, alpha: 1.0)
-    let grad = CGGradient(
-        colorsSpace: cs,
-        colors: [c0, c1, c2] as CFArray,
-        locations: [0.0, 0.45, 1.0]
-    )!
-
-    // Upper chevron path: M9 21.5 L16 9.5 L23 21.5
-    ctx.saveGState()
-    let upper = CGMutablePath()
-    upper.move(to: CGPoint(x: 9.0, y: 21.5))
-    upper.addLine(to: CGPoint(x: 16.0, y: 9.5))
-    upper.addLine(to: CGPoint(x: 23.0, y: 21.5))
-    ctx.addPath(upper)
-    ctx.setLineWidth(2.4)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 6, y: 8), end: CGPoint(x: 26, y: 24), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-    ctx.restoreGState()
-
-    // Dashed base path: M9 21.5 H23
-    ctx.saveGState()
-    let base = CGMutablePath()
-    base.move(to: CGPoint(x: 9.0, y: 21.5))
-    base.addLine(to: CGPoint(x: 23.0, y: 21.5))
-    let strokedBase = base.copy(
-        strokingWithWidth: 2.4,
-        lineCap: .round,
-        lineJoin: .round,
-        miterLimit: 4,
-        transform: .identity
-    )
-    // Apply dash explicitly via context
-    ctx.addPath(base)
-    ctx.setLineWidth(2.4)
-    ctx.setLineCap(.round)
-    ctx.setLineDash(phase: 0, lengths: [2.2, 3.2])
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    _ = strokedBase
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 9, y: 21.5), end: CGPoint(x: 23, y: 21.5), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-    ctx.restoreGState()
-
-    let dots: [(CGPoint, CGColor)] = [
-        (CGPoint(x: 16.0, y: 9.5), c0),
-        (CGPoint(x: 9.0, y: 21.5), c1),
-        (CGPoint(x: 23.0, y: 21.5), c2),
-    ]
-    for (pt, color) in dots {
-        ctx.setFillColor(color)
-        ctx.fillEllipse(in: CGRect(x: pt.x - 3.0, y: pt.y - 3.0, width: 6.0, height: 6.0))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    let bounds = NSRect(x: 0, y: 0, width: px, height: px)
+    // Keep the Dock tile at 88% of the canvas, including the SVG's own inset.
+    let inset = bounds.width * (1 - 0.88 * 256 / 240) / 2
+    guard icon.draw(in: bounds.insetBy(dx: inset, dy: inset)) else {
+        fatalError("Cannot render Palveni Node icon at \(px)px")
     }
-
-    let cgImg = ctx.makeImage()!
-    let rep = NSBitmapImageRep(cgImage: cgImg)
-    return rep.representation(using: .png, properties: [:])!
+    NSGraphicsContext.restoreGraphicsState()
+    return bitmap.representation(using: .png, properties: [:])!
 }
 
 let entries: [(String, Int)] = [

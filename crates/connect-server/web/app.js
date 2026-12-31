@@ -529,35 +529,9 @@
     return svg;
   }
 
-  let gradientCount = 0;
-  function brandMark(className) {
-    const id = 'pc-g' + (++gradientCount);
-    const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 32 32');
-    svg.setAttribute('class', className || 'brand-mark');
-    svg.setAttribute('aria-hidden', 'true');
-    const make = (tag, attributes, parent) => {
-      const element = document.createElementNS(SVG_NS, tag);
-      for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
-      (parent || svg).append(element);
-      return element;
-    };
-    const defs = make('defs', {});
-    const gradient = make('linearGradient', { id, x1: 0, y1: 0, x2: 1, y2: 1 }, defs);
-    make('stop', { offset: 0, 'stop-color': '#f0a35e' }, gradient);
-    make('stop', { offset: 0.45, 'stop-color': '#d97757' }, gradient);
-    make('stop', { offset: 1, 'stop-color': '#7b8cde' }, gradient);
-    make('rect', { width: 32, height: 32, rx: 9, fill: '#17171e' });
-    make('path', { d: 'M9 21.5 16 9.5l7 12', fill: 'none', stroke: `url(#${id})`, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
-    make('path', { d: 'M9 21.5h14', fill: 'none', stroke: `url(#${id})`, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': '2.2 3.2' });
-    make('circle', { cx: 16, cy: 9.5, r: 3, fill: '#f0a35e' });
-    make('circle', { cx: 9, cy: 21.5, r: 3, fill: '#d97757' });
-    make('circle', { cx: 23, cy: 21.5, r: 3, fill: '#7b8cde' });
-    return svg;
-  }
-
   function brand(sub) {
-    return h('div', { class: 'brand' }, brandMark(),
+    return h('div', { class: 'brand' },
+      h('img', { class: 'brand-mark', src: '/admin/icon.svg', alt: '' }),
       h('div', null, h('div', { class: 'brand-name' }, 'PALVENI CONNECT'), h('div', { class: 'brand-sub' }, sub)));
   }
 
