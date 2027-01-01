@@ -6,7 +6,7 @@
 
 # ---- 1. 编译 ----
 # 版本与 rust-toolchain.toml 保持一致。
-FROM rust:1.100-bookworm AS build
+FROM rust:1.101-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml ./
 COPY crates/ crates/
